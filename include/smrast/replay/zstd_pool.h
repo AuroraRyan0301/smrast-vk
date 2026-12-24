@@ -18,7 +18,10 @@ using PfnZstdDecompress    = size_t(*)(void*, size_t, const void*, size_t);
 using PfnZstdCreateDCtx    = void*(*)();
 using PfnZstdFreeDCtx      = size_t(*)(void*);
 using PfnZstdDCtxSetParam  = size_t(*)(void*, int, int);
+struct ZstdInBuf  { const void* src; size_t size; size_t pos; };
+struct ZstdOutBuf { void* dst; size_t size; size_t pos; };
 using PfnZstdDecompressCtx = size_t(*)(void*, void*, size_t, const void*, size_t);
+using PfnZstdDecompressStr = size_t(*)(void*, ZstdOutBuf*, ZstdInBuf*);
 using PfnZstdContentSize   = unsigned long long(*)(const void*, size_t);
 using PfnZstdIsErr         = unsigned(*)(size_t);
 
@@ -30,11 +33,41 @@ struct ZstdDec {
     PfnZstdFreeDCtx free_dctx = nullptr;
     PfnZstdDCtxSetParam dctx_set_param = nullptr;
     PfnZstdDecompressCtx decompress_dctx = nullptr;
+    PfnZstdDecompressStr decompress_stream = nullptr;
     PfnZstdContentSize content_size = nullptr;
     PfnZstdIsErr is_err = nullptr;
 
     bool init();
     bool read_file(const std::string& path, std::vector<uint8_t>& out) const;
+    bool decompress_buffer(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out,
+                           size_t max_bytes = 4096ull * 1024ull * 1024ull) const;
+};
+
+using PfnZstdCompress      = size_t(*)(void*, size_t, const void*, size_t, int);
+using PfnZstdCompressBound = size_t(*)(size_t);
+using PfnZstdCreateCCtx    = void*(*)();
+using PfnZstdFreeCCtx      = size_t(*)(void*);
+using PfnZstdCCtxSetParam  = size_t(*)(void*, int, int);
+using PfnZstdCompress2     = size_t(*)(void*, void*, size_t, const void*, size_t);
+
+struct ZstdEnc {
+    static constexpr int kCCompressionLevel = 100; // ZSTD_c_compressionLevel
+    static constexpr int kCNbWorkers        = 400; // ZSTD_c_nbWorkers
+    void* lib = nullptr;
+    void* cctx = nullptr;
+    PfnZstdCompress compress = nullptr;
+    PfnZstdCompressBound compress_bound = nullptr;
+    PfnZstdCreateCCtx create_cctx = nullptr;
+    PfnZstdFreeCCtx free_cctx = nullptr;
+    PfnZstdCCtxSetParam cctx_set_param = nullptr;
+    PfnZstdCompress2 compress2 = nullptr;
+    PfnZstdIsErr is_err = nullptr;
+    int level = 1;
+    int workers = 4;
+
+    ~ZstdEnc();
+    bool init(int comp_level = 1, int nb_workers = 4);
+    bool compress_buffer(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) const;
 };
 
 std::string find_pool_file_exact(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext);

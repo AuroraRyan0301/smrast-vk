@@ -24,7 +24,8 @@ bool ZstdDec::init() {
     create_dctx     = (PfnZstdCreateDCtx)dlsym(lib, "ZSTD_createDCtx");
     free_dctx       = (PfnZstdFreeDCtx)dlsym(lib, "ZSTD_freeDCtx");
     dctx_set_param  = (PfnZstdDCtxSetParam)dlsym(lib, "ZSTD_DCtx_setParameter");
-    decompress_dctx = (PfnZstdDecompressCtx)dlsym(lib, "ZSTD_decompressDCtx");
+    decompress_dctx   = (PfnZstdDecompressCtx)dlsym(lib, "ZSTD_decompressDCtx");
+    decompress_stream = (PfnZstdDecompressStr)dlsym(lib, "ZSTD_decompressStream");
     content_size    = (PfnZstdContentSize)dlsym(lib, "ZSTD_getFrameContentSize");
     is_err          = (PfnZstdIsErr)dlsym(lib, "ZSTD_isError");
     return decompress && content_size && is_err;
@@ -49,9 +50,46 @@ bool ZstdDec::read_file(const std::string& path, std::vector<uint8_t>& out) cons
     bool is_zst = (raw.size() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD);
     if (!is_zst) { out.assign(raw.begin(), raw.end()); return true; }
     if (!decompress) return false;
+    constexpr size_t kMaxDecompBytes = 4096ull * 1024ull * 1024ull;
     unsigned long long dsz = content_size(raw.data(), raw.size());
-    if (dsz == (unsigned long long)-1 || dsz == (unsigned long long)-2 || dsz > 4096ull * 1024ull * 1024ull) {
+    if (dsz == (unsigned long long)-2 || (dsz != (unsigned long long)-1 && dsz > kMaxDecompBytes)) {
         return false;
+    }
+    if (dsz == (unsigned long long)-1) {
+        if (!create_dctx || !decompress_stream) return false;
+        struct TlsStrDCtx {
+            void* ctx = nullptr;
+            PfnZstdFreeDCtx fn = nullptr;
+            ~TlsStrDCtx() { if (ctx && fn) fn(ctx); }
+        };
+        thread_local TlsStrDCtx tls;
+        if (!tls.ctx) {
+            tls.ctx = create_dctx();
+            tls.fn = free_dctx;
+            if (tls.ctx && dctx_set_param) (void)dctx_set_param(tls.ctx, kDWindowLogMax, 29);
+        }
+        if (!tls.ctx) return false;
+        out.clear();
+        size_t cap = std::max<size_t>(raw.size() * 4u, 256u * 1024u);
+        if (cap > kMaxDecompBytes) cap = kMaxDecompBytes;
+        out.resize(cap);
+        ZstdInBuf inb{raw.data(), raw.size(), 0u};
+        ZstdOutBuf outb{out.data(), out.size(), 0u};
+        size_t ret = 0u;
+        while (inb.pos < inb.size) {
+            if (outb.pos == outb.size) {
+                if (out.size() >= kMaxDecompBytes) return false;
+                const size_t next_sz = std::min<size_t>(out.size() * 2u, kMaxDecompBytes);
+                out.resize(next_sz);
+                outb.dst = out.data();
+                outb.size = out.size();
+            }
+            ret = decompress_stream(tls.ctx, &outb, &inb);
+            if (is_err(ret)) return false;
+        }
+        if (ret != 0u) return false;
+        out.resize(outb.pos);
+        return true;
     }
     out.resize((size_t)dsz);
     size_t res = 0;
@@ -73,6 +111,78 @@ bool ZstdDec::read_file(const std::string& path, std::vector<uint8_t>& out) cons
         res = decompress(out.data(), out.size(), raw.data(), raw.size());
     }
     if (is_err(res) || res != out.size()) return false;
+    return true;
+}
+
+bool ZstdDec::decompress_buffer(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out,
+                                size_t max_bytes) const {
+    if (!src || src_len == 0u) { out.clear(); return true; }
+    if (!decompress || !content_size || !is_err) return false;
+    const unsigned long long dsz = content_size(src, src_len);
+    if (dsz == (unsigned long long)-1 || dsz == (unsigned long long)-2 || dsz > max_bytes) return false;
+    out.resize(static_cast<size_t>(dsz));
+    if (dsz == 0ull) return true;
+    size_t res = 0u;
+    if (create_dctx && decompress_dctx) {
+        struct TlsDCtx {
+            void* ctx = nullptr;
+            PfnZstdFreeDCtx fn = nullptr;
+            ~TlsDCtx() { if (ctx && fn) fn(ctx); }
+        };
+        thread_local TlsDCtx tls;
+        if (!tls.ctx) {
+            tls.ctx = create_dctx();
+            tls.fn = free_dctx;
+            if (tls.ctx && dctx_set_param) (void)dctx_set_param(tls.ctx, kDWindowLogMax, 29);
+        }
+        res = tls.ctx ? decompress_dctx(tls.ctx, out.data(), out.size(), src, src_len)
+                      : decompress(out.data(), out.size(), src, src_len);
+    } else {
+        res = decompress(out.data(), out.size(), src, src_len);
+    }
+    return !is_err(res) && res == out.size();
+}
+
+ZstdEnc::~ZstdEnc() {
+    if (cctx && free_cctx) free_cctx(cctx);
+    cctx = nullptr;
+}
+
+bool ZstdEnc::init(int comp_level, int nb_workers) {
+    level = comp_level;
+    workers = nb_workers;
+    lib = dlopen("libzstd.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    compress       = (PfnZstdCompress)dlsym(lib, "ZSTD_compress");
+    compress_bound = (PfnZstdCompressBound)dlsym(lib, "ZSTD_compressBound");
+    create_cctx    = (PfnZstdCreateCCtx)dlsym(lib, "ZSTD_createCCtx");
+    free_cctx      = (PfnZstdFreeCCtx)dlsym(lib, "ZSTD_freeCCtx");
+    cctx_set_param = (PfnZstdCCtxSetParam)dlsym(lib, "ZSTD_CCtx_setParameter");
+    compress2      = (PfnZstdCompress2)dlsym(lib, "ZSTD_compress2");
+    is_err         = (PfnZstdIsErr)dlsym(lib, "ZSTD_isError");
+    if (!compress || !compress_bound || !is_err) return false;
+    if (create_cctx && compress2) {
+        cctx = create_cctx();
+        if (cctx && cctx_set_param) {
+            (void)cctx_set_param(cctx, kCCompressionLevel, level);
+            if (workers > 1) (void)cctx_set_param(cctx, kCNbWorkers, workers);
+        }
+    }
+    return true;
+}
+
+bool ZstdEnc::compress_buffer(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) const {
+    if (!compress || !compress_bound || !is_err) return false;
+    const size_t bound = compress_bound(src_len);
+    out.resize(bound);
+    size_t res = 0u;
+    if (cctx && compress2) {
+        res = compress2(cctx, out.data(), out.size(), src, src_len);
+    } else {
+        res = compress(out.data(), out.size(), src, src_len, level);
+    }
+    if (is_err(res)) return false;
+    out.resize(res);
     return true;
 }
 

@@ -100,6 +100,8 @@ public:
     // Enqueue a submit. If its lane has no earlier blocked submit AND all its waits are satisfied by
     // already-submitted signals, it is returned immediately in `out_ready` (0 buffering overhead!).
     // Otherwise it is buffered until future-frame producer signals satisfy it.
+    uint32_t binary_token_count(uint64_t sem_id) const noexcept;
+    void set_binary_tokens(uint64_t sem_id, uint32_t tokens);
     void enqueue_or_dispatch(BufferedMqSubmit&& sub, std::vector<BufferedMqSubmit>& out_ready);
 
     size_t pending_count() const noexcept { return pending_count_; }

@@ -37,6 +37,7 @@
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
+#include "smrast/replay/snapshot.h"
 #include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/backend_cb_filter.h"
@@ -1181,12 +1182,12 @@ TEST_CASE("smrast_trace_opt: SmWriteCoalescer dead-write, XOR folding, and align
         CHECK(wc.flush_epoch(0x5u, batch));
         CHECK_EQ(batch.war_lane_mask, 0x5u);
         CHECK((batch.flags & SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED) != 0u);
-        REQUIRE_EQ(batch.groups.size(), 1u);
+        CHECK_EQ(batch.groups.size(), 1u);
         CHECK_EQ(batch.groups[0].mem_id, 0x1000ull);
-        REQUIRE_EQ(batch.groups[0].spans.size(), 1u);
+        CHECK_EQ(batch.groups[0].spans.size(), 1u);
         CHECK_EQ(batch.groups[0].spans[0].dst_off, 16ull);
         CHECK_EQ(batch.groups[0].spans[0].len, 8u);
-        REQUIRE_EQ(batch.payload.size(), 8u);
+        CHECK_EQ(batch.payload.size(), 8u);
         CHECK_EQ(batch.payload[0], static_cast<uint8_t>(10 ^ 0xFF));
         CHECK_EQ(batch.payload[1], static_cast<uint8_t>(20 ^ 0x00));
         CHECK_EQ(batch.payload[2], static_cast<uint8_t>(30 ^ 0x0F));
@@ -1215,8 +1216,8 @@ TEST_CASE("smrast_trace_opt: SmWriteCoalescer dead-write, XOR folding, and align
 
         SmUploadBatch batch;
         CHECK(wc.flush_epoch(0x1u, batch));
-        REQUIRE_EQ(batch.groups.size(), 1u);
-        REQUIRE_EQ(batch.groups[0].spans.size(), 2u);
+        CHECK_EQ(batch.groups.size(), 1u);
+        CHECK_EQ(batch.groups[0].spans.size(), 2u);
         CHECK_EQ(batch.groups[0].spans[0].dst_off, 100ull);
         CHECK_EQ(batch.groups[0].spans[0].len, 44u);
         CHECK_EQ(batch.groups[0].spans[1].dst_off, 500ull);
@@ -1245,8 +1246,8 @@ TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA s
         ds.record_copy({1, 0, 10, 2, 0, 100, 1}, out);
         ds.record_copy({1, 0, 11, 2, 0, 101, 1}, out);
         ds.flush_copies(out);
-        REQUIRE_EQ(out.size(), 1u);
-        REQUIRE_EQ(out[0].size(), 1u);
+        CHECK_EQ(out.size(), 1u);
+        CHECK_EQ(out[0].size(), 1u);
         CHECK_EQ(out[0][0].src_elem, 10u);
         CHECK_EQ(out[0][0].dst_elem, 100u);
         CHECK_EQ(out[0][0].count, 3u);
@@ -1267,8 +1268,8 @@ TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA s
         CHECK_FALSE(ds.record_write_slot(1, 0, 11, p1, sizeof(p1))); // duplicate write is no-op
         ds.record_copy({1, 0, 10, 2, 0, 100, 3}, out);
         ds.flush_copies(out);
-        REQUIRE_EQ(out.size(), 1u);
-        REQUIRE_EQ(out[0].size(), 1u);
+        CHECK_EQ(out.size(), 1u);
+        CHECK_EQ(out[0].size(), 1u);
         CHECK_EQ(out[0][0].src_elem, 11u);
         CHECK_EQ(out[0][0].dst_elem, 101u);
         CHECK_EQ(out[0][0].count, 1u);
@@ -1282,7 +1283,7 @@ TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA s
         ds.record_copy({1, 0, 0, 2, 0, 0, 1}, out);
         ds.record_copy({2, 0, 0, 3, 0, 0, 1}, out);
         ds.flush_copies(out);
-        REQUIRE_EQ(out.size(), 2u);
+        CHECK_EQ(out.size(), 2u);
         CHECK_EQ(out[0][0].dst_set, 2ull);
         CHECK_EQ(out[1][0].dst_set, 3ull);
 
@@ -1291,7 +1292,7 @@ TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA s
         ds.record_copy({4, 0, 0, 5, 0, 0, 1}, out);
         ds.record_copy({6, 0, 0, 4, 0, 0, 1}, out);
         ds.flush_copies(out);
-        REQUIRE_EQ(out.size(), 2u);
+        CHECK_EQ(out.size(), 2u);
         CHECK_EQ(out[0][0].dst_set, 5ull);
         CHECK_EQ(out[1][0].dst_set, 4ull);
     }
@@ -1362,7 +1363,7 @@ TEST_CASE("smrast_trace_opt: SmDescPingPongBank and SmSecCmd CB scanner/rewriter
         std::vector<SmCopyDsEntry> cu;
         pp.emit_catchup_copies(skip, cu);
         // Should emit 3 catchup entries from Bank 0 (ds0) -> Bank 1 (ds1): slot 10, slot 12, slot 20
-        REQUIRE_EQ(cu.size(), 3u);
+        CHECK_EQ(cu.size(), 3u);
         CHECK_EQ(cu[0].src_set, ds0);
         CHECK_EQ(cu[0].dst_set, ds1);
         CHECK_EQ(cu[0].dst_elem, 10u);
@@ -1380,7 +1381,7 @@ TEST_CASE("smrast_trace_opt: SmDescPingPongBank and SmSecCmd CB scanner/rewriter
         cu.clear();
         std::unordered_map<uint64_t, std::unordered_set<uint64_t>> no_skip;
         pp.emit_catchup_copies(no_skip, cu);
-        REQUIRE_EQ(cu.size(), 1u);
+        CHECK_EQ(cu.size(), 1u);
         CHECK_EQ(cu[0].src_set, ds1);
         CHECK_EQ(cu[0].dst_set, ds0);
         CHECK_EQ(cu[0].src_elem, 50u);
@@ -1439,7 +1440,7 @@ TEST_CASE("smrast_trace_opt: SmDescPingPongBank and SmSecCmd CB scanner/rewriter
         CHECK_EQ(dss.size(), 2u);
         CHECK(dss.count(0x1000ull) == 1u);
         CHECK(dss.count(0x2000ull) == 1u);
-        REQUIRE_EQ(rewritten.size(), cb.size());
+        CHECK_EQ(rewritten.size(), cb.size());
 
         // Re-scan rewritten blob -> ds 0x1000 must now be 0x5000, ds 0x2000 unchanged!
         std::unordered_set<uint64_t> pipes2, dss2;
@@ -1519,7 +1520,7 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         CHECK(sel.count(20u) == 0u);
         CHECK(sel.count(30u) == 0u);
         CHECK_EQ(r.selected_pixels, 24u);
-        REQUIRE_EQ(mask.size(), W * H);
+        CHECK_EQ(mask.size(), W * H);
         CHECK_EQ(mask[5 * W + 5], 255u);
         CHECK_EQ(mask[0 * W + 0], 0u);
 
@@ -2372,7 +2373,7 @@ TEST_CASE("P0-08 & P0-09: SmWriteCoalescer GPU invalidation, u64 wrap guard, and
         SmUploadBatch b3;
         REQUIRE(wc.flush_epoch(0x1u, b3));
         CHECK((b3.flags & SMCL_UPLOAD_FLAG_XOR) == 0u);
-        REQUIRE_EQ(b3.payload.size(), 16u);
+        CHECK_EQ(b3.payload.size(), 16u);
         CHECK_EQ(std::memcmp(b3.payload.data(), a, 16u), 0);
 
         // Checked arithmetic: u64 overflow in off + len is cleanly ignored (no crash/UB)
@@ -2461,7 +2462,7 @@ TEST_CASE("Canonical Sync IR & Physical Queue Topology Solver (MQ01-MQ14)") {
         topo4.num_hw_queues = 4u;
         auto r4 = g.solve(topo4);
         REQUIRE(r4.ok);
-        REQUIRE_EQ(r4.schedule.size(), 3u);
+        CHECK_EQ(r4.schedule.size(), 3u);
         CHECK_EQ(r4.schedule[0].node_id, 2u); // C0 producer MUST precede G0
         CHECK_EQ(r4.schedule[1].node_id, 1u);
         CHECK_EQ(r4.schedule[2].node_id, 3u);
@@ -2504,7 +2505,7 @@ TEST_CASE("Canonical Sync IR & Physical Queue Topology Solver (MQ01-MQ14)") {
 
         // Backward closure for target_frame=100 MUST automatically pull in producer at frame 164 (NOT frame 200)
         auto cl = g.closure_for_target_frame(100ull);
-        REQUIRE_EQ(cl.size(), 2u);
+        CHECK_EQ(cl.size(), 2u);
         CHECK_EQ(cl[0], 10u);
         CHECK_EQ(cl[1], 20u);
     }
@@ -2586,7 +2587,7 @@ TEST_CASE("Canonical Sync IR & Physical Queue Topology Solver (MQ01-MQ14)") {
         // Producer-first solver resolves it cleanly on 3 HW queues: U -> C -> G!
         auto resolved = g.solve(topo3);
         REQUIRE(resolved.ok);
-        REQUIRE_EQ(resolved.schedule.size(), 3u);
+        CHECK_EQ(resolved.schedule.size(), 3u);
         CHECK_EQ(resolved.schedule[0].node_id, 3u);
         CHECK_EQ(resolved.schedule[1].node_id, 2u);
         CHECK_EQ(resolved.schedule[2].node_id, 1u);
@@ -2865,7 +2866,7 @@ TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR
         p1.frame_id = 74; p1.qslot = 1;
         p1.sigs.push_back({0xA01ull, 10ull, 0ull, 1u});
         q.enqueue_or_dispatch(std::move(p1), ready);
-        REQUIRE_EQ(ready.size(), 3u);
+        CHECK_EQ(ready.size(), 3u);
         CHECK_EQ(ready[0].frame_id, 74u);
         CHECK_EQ(ready[1].frame_id, 10u);
         CHECK_EQ(ready[2].frame_id, 12u);
@@ -2880,7 +2881,7 @@ TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR
         q.enqueue_or_dispatch(std::move(stuck), ready);
         CHECK(ready.empty());
         auto diags = q.diagnose_stuck();
-        REQUIRE_EQ(diags.size(), 1u);
+        CHECK_EQ(diags.size(), 1u);
         CHECK(diags[0].find("wait=999") != std::string::npos);
     }
 
@@ -3795,7 +3796,7 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         const std::string p2_dir = dir + "/tx_blocker_dir";
         const std::string man = dir + "/tx_manifest.json";
         const std::string cust_p = dir + "/custom.ppm";
-        REQUIRE_EQ(mkdir(p2_dir.c_str(), 0755), 0);
+        CHECK_EQ(mkdir(p2_dir.c_str(), 0755), 0);
 
         auto read_str = [](const std::string& p) -> std::string {
             FILE* f = std::fopen(p.c_str(), "rb");
@@ -4431,7 +4432,7 @@ TEST_CASE("Section 5.6: Layered libraries (FrameIR, RetirementQueue, Capture) & 
         CHECK_EQ(ir.frame_id, 42ull);
         CHECK_EQ(ir.record_count, 2ull);
         CHECK_EQ(ir.destroy_count, 1ull);
-        REQUIRE_EQ(ir.ops.size(), 2u);
+        CHECK_EQ(ir.ops.size(), 2u);
 
         std::vector<uint8_t> sub_pkt;
         REQUIRE(smrast::trace::reencode_frame_ir_subset(pkt.data(), pkt.size(), ir, {1u}, sub_pkt));
@@ -4548,7 +4549,7 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         REQUIRE(smrast::tap::verify_exr_multipart(exr.data(), exr.size(), vi));
         CHECK(vi.valid);
         CHECK(vi.is_multipart);
-        REQUIRE_EQ(vi.part_names.size(), 3u);
+        CHECK_EQ(vi.part_names.size(), 3u);
         CHECK_EQ(vi.part_names[0], "beauty");
         CHECK_EQ(vi.part_widths[0], 8u);
         CHECK_EQ(vi.part_names[1], "identity");
@@ -4618,9 +4619,9 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         CHECK_EQ(out.frame_id, 32u);
         CHECK_EQ(out.generation, 7u);
         CHECK_EQ(out.checkpoint_sha256_hex, in.checkpoint_sha256_hex);
-        REQUIRE_EQ(out.memories.size(), 1u);
+        CHECK_EQ(out.memories.size(), 1u);
         CHECK(out.memories[0].bytes == in.memories[0].bytes);
-        REQUIRE_EQ(out.bda_relocs.size(), 1u);
+        CHECK_EQ(out.bda_relocs.size(), 1u);
         CHECK_EQ(out.bda_relocs[0].live_bda, 0x156250000ull);
 
         // Flip 1 byte in payload -> SHA-256 integrity seal MUST reject!
@@ -4701,12 +4702,12 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         std::fseek(ef, 0, SEEK_SET);
         REQUIRE(esz > 64);
         std::vector<uint8_t> exr_buf(static_cast<size_t>(esz));
-        REQUIRE_EQ(std::fread(exr_buf.data(), 1u, exr_buf.size(), ef), exr_buf.size());
+        CHECK_EQ(std::fread(exr_buf.data(), 1u, exr_buf.size(), ef), exr_buf.size());
         std::fclose(ef);
 
         smrast::tap::ExrVerifyInfo vi{};
         REQUIRE(smrast::tap::verify_exr_multipart(exr_buf.data(), exr_buf.size(), vi));
-        REQUIRE_EQ(vi.part_names.size(), 5u);
+        CHECK_EQ(vi.part_names.size(), 5u);
         CHECK_EQ(vi.part_names[0], "beauty");
         CHECK_EQ(vi.part_names[1], "geometry");
         CHECK_EQ(vi.part_names[2], "identity");
@@ -4722,10 +4723,10 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         std::vector<uint8_t> dec_draw, dec_z;
         std::string derr;
         REQUIRE(smrast::tap::decode_exr_part_channel(exr_buf.data(), exr_buf.size(), "identity", "draw_id", dec_draw, &derr));
-        REQUIRE_EQ(dec_draw.size(), N * 4u);
+        CHECK_EQ(dec_draw.size(), N * 4u);
         CHECK_EQ(std::memcmp(dec_draw.data(), draw_ids.data(), N * 4u), 0);
         REQUIRE(smrast::tap::decode_exr_part_channel(exr_buf.data(), exr_buf.size(), "geometry", "Z", dec_z, &derr));
-        REQUIRE_EQ(dec_z.size(), N * 4u);
+        CHECK_EQ(dec_z.size(), N * 4u);
         CHECK_EQ(std::memcmp(dec_z.data(), depth.data(), N * 4u), 0);
 
         // C ABI v1 EXR verify + resolver URI check
@@ -4814,7 +4815,7 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         const std::string p1 = std::string(td) + "/plane1.bin";
         const std::string p2_dir = std::string(td) + "/plane2_as_dir";
         const std::string man = std::string(td) + "/manifest.json";
-        REQUIRE_EQ(mkdir(p2_dir.c_str(), 0755), 0);
+        CHECK_EQ(mkdir(p2_dir.c_str(), 0755), 0);
         // Seed prior generation files
         std::string err;
         const char* orig1 = "GEN1_PLANE1";
@@ -4929,7 +4930,7 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
 
         smrast::tap::ExrVerifyInfo vi{};
         REQUIRE(smrast::tap::verify_exr_multipart(e0.data(), e0.size(), vi));
-        REQUIRE_EQ(vi.part_names.size(), 3u);
+        CHECK_EQ(vi.part_names.size(), 3u);
         std::vector<uint8_t> dec_id, dec_raw, dec_cr;
         REQUIRE(smrast::tap::decode_exr_part_channel(e0.data(), e0.size(), "identity", "draw_id", dec_id, &err));
         REQUIRE(smrast::tap::decode_exr_part_channel(e0.data(), e0.size(), "raw_mask", "M", dec_raw, &err));
@@ -4983,7 +4984,7 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         sm_encode_gop_pack(gframes, gpack);
         FILE* f = std::fopen(g0.c_str(), "wb");
         REQUIRE(f != nullptr);
-        REQUIRE_EQ(std::fwrite(gpack.data(), 1u, gpack.size(), f), gpack.size());
+        CHECK_EQ(std::fwrite(gpack.data(), 1u, gpack.size(), f), gpack.size());
         std::fclose(f);
         smrast::trace::TraceScanSummary s{};
         CHECK(smrast::trace::scan_trace_dir_to_sync_graph(td, g, s));
@@ -6257,7 +6258,7 @@ TEST_CASE("replay DsRenameTracker span merge, subtraction, retirement, and caps"
     std::vector<DsInitSpan> ovw = {{0u, 3u, 1u}, {0u, 1u, 1u}, {2u, 0u, 10u}};
     std::vector<DsInitSpan> unmod;
     rt.collect_unmodified(1ull, ovw, unmod);
-    REQUIRE_EQ(unmod.size(), 3u);
+    CHECK_EQ(unmod.size(), 3u);
     CHECK_EQ(unmod[0].binding, 0u); CHECK_EQ(unmod[0].start, 0u); CHECK_EQ(unmod[0].count, 1u);
     CHECK_EQ(unmod[1].binding, 0u); CHECK_EQ(unmod[1].start, 2u); CHECK_EQ(unmod[1].count, 1u);
     CHECK_EQ(unmod[2].binding, 0u); CHECK_EQ(unmod[2].start, 4u); CHECK_EQ(unmod[2].count, 1u);
@@ -6303,13 +6304,13 @@ TEST_CASE("replay upload_merge merges disjoint spans and stops at overlaps or ba
     // Non-overlapping span targeting dst=1 across interleaved dst=2 merges into gs[0].
     Reg r3[1] = {{96, 64, 64}};
     CHECK(append_merged_copy_group(gs, 1ull, true, r3, 1u));
-    REQUIRE_EQ(gs.size(), 2u);
+    CHECK_EQ(gs.size(), 2u);
     CHECK_EQ(gs[0].regions.size(), 2u);
 
     // Overlapping span targeting dst=1 starts a new group (preserving WAW order).
     Reg r4[1] = {{160, 32, 32}};
     CHECK_FALSE(append_merged_copy_group(gs, 1ull, true, r4, 1u));
-    REQUIRE_EQ(gs.size(), 3u);
+    CHECK_EQ(gs.size(), 3u);
 
     // Raw caller_disjoint=false with self-overlapping regions creates a non-disjoint barrier group.
     Reg r5[2] = {{200, 100, 40}, {240, 120, 40}};
@@ -6507,12 +6508,12 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
         CHECK_EQ(dir, "in"); CHECK_EQ(decl, "uvec4 v_id");
 
         auto hos = find_ho_calls("_sm_ho_trace_ray__p12_0(a, b); _sm_ho_nop_7();");
-        REQUIRE_EQ(hos.size(), 2u);
+        CHECK_EQ(hos.size(), 2u);
         CHECK_EQ(hos[0].base, "_sm_ho_trace_ray"); CHECK(hos[0].has_pay); CHECK_EQ(hos[0].pay_id, 12u); CHECK_EQ(hos[0].idx, 0u);
         CHECK_EQ(hos[1].base, "_sm_ho_nop"); CHECK_FALSE(hos[1].has_pay); CHECK_EQ(hos[1].idx, 7u);
 
         auto asd = find_as_decls("layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas[2];");
-        REQUIRE_EQ(asd.size(), 1u);
+        CHECK_EQ(asd.size(), 1u);
         CHECK_EQ(asd[0].name, "tlas"); CHECK_EQ(asd[0].arr, "[2]");
     }
 }
@@ -6692,7 +6693,7 @@ TEST_CASE("replay cow_map: CowPtr, CowPagedU64, CowDsBindings, CowHashMap snapsh
     CHECK_EQ(arr.get(1000u), 0x777ull);
     std::vector<std::pair<size_t, uint64_t>> nz;
     snap.for_each_nonzero(250u, 260u, [&](size_t i, uint64_t v) { nz.emplace_back(i, v); return true; });
-    REQUIRE_EQ(nz.size(), 3u);
+    CHECK_EQ(nz.size(), 3u);
     CHECK_EQ(nz[0].first, 254u);
     CHECK_EQ(nz[1].first, 256u);
     CHECK_EQ(nz[2].first, 257u);
@@ -6928,7 +6929,7 @@ TEST_CASE("host_quota: cgroup v2/v1, mountinfo, ancestor walk, and PCIe link par
     CHECK_EQ(mp, "/sys/fs/cgroup");
     CHECK_EQ(mr, "/");
     const auto dirs = build_cgroup_ancestor_dirs("/sys/fs/cgroup", "/a/b/c");
-    REQUIRE_EQ(dirs.size(), 4u);
+    CHECK_EQ(dirs.size(), 4u);
     CHECK_EQ(dirs[0], "/sys/fs/cgroup/a/b/c");
     CHECK_EQ(dirs[1], "/sys/fs/cgroup/a/b");
     CHECK_EQ(dirs[2], "/sys/fs/cgroup/a");
@@ -7286,7 +7287,7 @@ TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interv
     sm_compute_cb_chunks(0u, 64u, ch);
     CHECK(ch.empty());
     sm_compute_cb_chunks(162u, 64u, ch);
-    REQUIRE_EQ(ch.size(), 3u);
+    CHECK_EQ(ch.size(), 3u);
     CHECK_EQ(ch[0].offset, 0u);   CHECK_EQ(ch[0].count, 64u);
     CHECK_EQ(ch[1].offset, 64u);  CHECK_EQ(ch[1].count, 64u);
     CHECK_EQ(ch[2].offset, 128u); CHECK_EQ(ch[2].count, 34u);
@@ -7322,7 +7323,7 @@ TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interv
         raw.push_back({20u, 100ull, 99ull, 0u});  // backward (dt = 0xFFFFFFFF >= half) -> dropped
         std::vector<SmGpuTsInterval> norm;
         sm_normalize_gpu_ts_raw_ticks(raw, 32u, 1.0, norm);
-        REQUIRE_EQ(norm.size(), 2u);
+        CHECK_EQ(norm.size(), 2u);
         CHECK_EQ(norm[0].start_ns, 26ull);
         CHECK_EQ(norm[0].end_ns, 36ull);
         CHECK_EQ(norm[1].start_ns, 0ull);
@@ -7333,7 +7334,7 @@ TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interv
             {21u, ~0ull - 9ull, 25ull, 0u},
         };
         sm_normalize_gpu_ts_raw_ticks(raw64, 64u, 2.0, norm);
-        REQUIRE_EQ(norm.size(), 2u);
+        CHECK_EQ(norm.size(), 2u);
         CHECK_EQ(norm[0].start_ns, 30ull);
         CHECK_EQ(norm[0].end_ns, 50ull);
         CHECK_EQ(norm[1].start_ns, 0ull);
@@ -8853,4 +8854,353 @@ TEST_CASE("replay zstd_pool + wire_decoder: SMCL_OP_CREATE_RT_PIPE_V2 and SmSecC
     smrast::capture::serialize_seccmd_stream(cmds, bin);
     REQUIRE(bin.size() >= 5u);
     CHECK_EQ(bin[4], (uint8_t)SmSecCmd::NEXT_SUBPASS);
+}
+
+
+TEST_CASE("snapshot primitives: Sha256Stream (SHA-NI vs scalar), ZstdEnc/Dec, ImageLayoutTracker") {
+    using namespace smrast::common;
+    using namespace smrast::replay;
+
+    // 1. Streaming SHA-256 parity across boundary lengths + reset()
+    for (size_t sz : {0u, 1u, 3u, 55u, 56u, 63u, 64u, 65u, 127u, 128u, 129u, 4096u, 131072u}) {
+        std::vector<uint8_t> data(sz);
+        for (size_t i = 0; i < sz; ++i) data[i] = static_cast<uint8_t>((i * 131u + 29u) & 0xFFu);
+        const auto ref = sha256_bytes(data.data(), data.size());
+        Sha256Stream st;
+        size_t pos = 0u, step = 19u;
+        while (pos < sz) {
+            const size_t n = std::min(step, sz - pos);
+            st.update(data.data() + pos, n);
+            pos += n;
+            step = ((step * 5u + 13u) & 0x1FFFu) + 1u;
+        }
+        CHECK_EQ(sha256_hex(st.final()), sha256_hex(ref));
+        st.reset();
+        st.update(data.data(), data.size());
+        CHECK_EQ(sha256_hex(st.final()), sha256_hex(ref));
+    }
+
+    // 2. ZstdEnc + ZstdDec roundtrip + fail-closed corrupt frame
+    ZstdEnc enc;
+    ZstdDec dec;
+    REQUIRE(enc.init(1, 2));
+    REQUIRE(dec.init());
+    std::vector<uint8_t> plain(65536u);
+    for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>((i / 7u) ^ (i & 31u));
+    std::vector<uint8_t> comp, decomp;
+    REQUIRE(enc.compress_buffer(plain.data(), plain.size(), comp));
+    CHECK(comp.size() < plain.size());
+    REQUIRE(dec.decompress_buffer(comp.data(), comp.size(), decomp, plain.size()));
+    CHECK(decomp == plain);
+    // Corrupt compressed frame header & wrong expected size must fail closed
+    CHECK_FALSE(dec.decompress_buffer(comp.data(), comp.size(), decomp, 16u));
+    comp[0] ^= 0xFFu;
+    CHECK_FALSE(dec.decompress_buffer(comp.data(), comp.size(), decomp, plain.size()));
+
+    // 3. ImageLayoutTracker: >8 array layers + separate depth/stencil aspect layouts
+    ImageLayoutTracker tr;
+    const VkImage fake_img = reinterpret_cast<VkImage>(0x12340000ull);
+    CHECK_FALSE(tr.has_non_undefined(fake_img));
+    tr.set_range(fake_img, VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 32u, 16u},
+                 VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, 8u, 64u);
+    tr.set_range(fake_img, VkImageSubresourceRange{VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 1u, 32u, 16u},
+                 VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, 8u, 64u);
+    CHECK(tr.has_non_undefined(fake_img));
+    CHECK_EQ(tr.get_subres_aspect(fake_img, 0u, 0u, 40u, VK_IMAGE_LAYOUT_UNDEFINED),
+             VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(fake_img, 1u, 0u, 40u, VK_IMAGE_LAYOUT_UNDEFINED),
+             VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(fake_img, 0u, 0u, 10u, VK_IMAGE_LAYOUT_UNDEFINED),
+             VK_IMAGE_LAYOUT_UNDEFINED);
+    tr.erase(fake_img);
+    CHECK_FALSE(tr.has_non_undefined(fake_img));
+}
+
+TEST_CASE("snapshot format & query tables: exhaustive coverage and fail-closed rejection") {
+    using namespace smrast::replay;
+
+    SnapFormatAspectInfo fi{};
+    uint64_t bytes = 0ull;
+
+    // Color format
+    REQUIRE(snap_vk_format_aspect_info(VK_FORMAT_R8G8B8A8_UNORM, fi));
+    CHECK_EQ(fi.aspect_count, 1u);
+    CHECK_EQ(fi.aspects[0], static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT));
+    CHECK_EQ(fi.block_bytes[0], 4u);
+    REQUIRE(snap_calc_subres_bytes(1920u, 1080u, 1u, fi.block_w[0], fi.block_h[0], fi.block_bytes[0], bytes));
+    CHECK_EQ(bytes, 1920ull * 1080ull * 4ull);
+
+    // BC7 with non-multiple-of-4 mip size (3x5 -> 1x2 blocks * 16B = 32B)
+    REQUIRE(snap_vk_format_aspect_info(VK_FORMAT_BC7_SRGB_BLOCK, fi));
+    CHECK(fi.is_compressed);
+    CHECK_EQ(fi.block_w[0], 4u);
+    CHECK_EQ(fi.block_h[0], 4u);
+    CHECK_EQ(fi.block_bytes[0], 16u);
+    REQUIRE(snap_calc_subres_bytes(3u, 5u, 1u, fi.block_w[0], fi.block_h[0], fi.block_bytes[0], bytes));
+    CHECK_EQ(bytes, 32ull);
+
+    // Depth + Stencil split aspects
+    REQUIRE(snap_vk_format_aspect_info(VK_FORMAT_D32_SFLOAT_S8_UINT, fi));
+    CHECK(fi.is_depth_stencil);
+    CHECK_EQ(fi.aspect_count, 2u);
+    CHECK_EQ(fi.aspects[0], static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
+    CHECK_EQ(fi.block_bytes[0], 4u);
+    CHECK_EQ(fi.aspects[1], static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT));
+    CHECK_EQ(fi.block_bytes[1], 1u);
+
+    // VK_KHR_maintenance5 formats (exact numeric values!)
+    REQUIRE(snap_vk_format_aspect_info(static_cast<VkFormat>(1000470000), fi)); // A1B5G5R5_UNORM_PACK16_KHR
+    CHECK_EQ(fi.block_bytes[0], 2u);
+    REQUIRE(snap_vk_format_aspect_info(static_cast<VkFormat>(1000470001), fi)); // A8_UNORM_KHR
+    CHECK_EQ(fi.block_bytes[0], 1u);
+
+    // MSAA format classification & bit-exact sRGB -> UNORM alias
+    CHECK_EQ(snap_vk_format_srgb_to_unorm(VK_FORMAT_R8G8B8A8_SRGB), VK_FORMAT_R8G8B8A8_UNORM);
+    CHECK_EQ(snap_vk_format_srgb_to_unorm(VK_FORMAT_B8G8R8A8_SRGB), VK_FORMAT_B8G8R8A8_UNORM);
+    CHECK_EQ(snap_vk_format_srgb_to_unorm(VK_FORMAT_R16G16B16A16_SFLOAT), VK_FORMAT_R16G16B16A16_SFLOAT);
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_R8G8B8A8_SRGB)), static_cast<uint8_t>(SnapMsaaClass::ColorFloat));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_R32_UINT)), static_cast<uint8_t>(SnapMsaaClass::ColorUint));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_R16G16_SINT)), static_cast<uint8_t>(SnapMsaaClass::ColorSint));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_D32_SFLOAT)), static_cast<uint8_t>(SnapMsaaClass::DepthOnly));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_S8_UINT)), static_cast<uint8_t>(SnapMsaaClass::StencilOnly));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_D32_SFLOAT_S8_UINT)), static_cast<uint8_t>(SnapMsaaClass::DepthStencil));
+    CHECK_EQ(static_cast<uint8_t>(snap_vk_format_msaa_class(VK_FORMAT_BC7_SRGB_BLOCK)), static_cast<uint8_t>(SnapMsaaClass::Unsupported));
+
+    // Fail-closed on unsupported formats
+    CHECK_FALSE(snap_vk_format_aspect_info(VK_FORMAT_UNDEFINED, fi));
+    CHECK_FALSE(snap_vk_format_aspect_info(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, fi));
+    CHECK_FALSE(snap_vk_format_aspect_info(static_cast<VkFormat>(0x7FFFFFFF), fi));
+
+    // QueryPool slot width & exact result formatting
+    uint32_t vps = 0u;
+    REQUIRE(snap_vk_query_values_per_slot(VK_QUERY_TYPE_TIMESTAMP, 0u, vps));
+    CHECK_EQ(vps, 1u);
+    REQUIRE(snap_vk_query_values_per_slot(VK_QUERY_TYPE_OCCLUSION, 0u, vps));
+    CHECK_EQ(vps, 1u);
+    REQUIRE(snap_vk_query_values_per_slot(VK_QUERY_TYPE_PIPELINE_STATISTICS,
+            VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT, vps));
+    CHECK_EQ(vps, 3u);
+    CHECK_FALSE(snap_vk_query_values_per_slot(static_cast<VkQueryType>(0x7FFFFFFF), 0u, vps));
+
+    const uint64_t qv[2] = {0x1122334455667788ull, 0xAABBCCDDEEFF0011ull};
+    std::vector<uint8_t> qb;
+    snap_format_query_result(qv, 2u, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, qb);
+    CHECK_EQ(qb.size(), 24u);
+    uint64_t out64[3]{};
+    std::memcpy(out64, qb.data(), 24u);
+    CHECK_EQ(out64[0], qv[0]);
+    CHECK_EQ(out64[1], qv[1]);
+    CHECK_EQ(out64[2], 1ull);
+
+    qb.clear();
+    snap_format_query_result(qv, 2u, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, qb);
+    CHECK_EQ(qb.size(), 12u);
+    uint32_t out32[3]{};
+    std::memcpy(out32, qb.data(), 12u);
+    CHECK_EQ(out32[0], 0x55667788u);
+    CHECK_EQ(out32[1], 0xEEFF0011u);
+    CHECK_EQ(out32[2], 1u);
+}
+
+TEST_CASE("snapshot SnapshotObjectTracker: dependency closure, handle reuse, DS compaction & overlap copy") {
+    using namespace smrast::replay;
+
+    SnapshotObjectTracker tr;
+    const uint8_t p_mod[4] = {1, 2, 3, 4};
+    const uint8_t p_pl[4]  = {5, 6, 7, 8};
+    const uint8_t p_pip[4] = {9, 10, 11, 12};
+    const uint8_t p_dead[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+    const uint8_t p_dest[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+
+    // 1. Dead unreferenced buffer must be pruned completely
+    tr.record_create(SnapObjKind::Buffer, 100ull, SMCL_OP_CREATE_BUFFER, p_dead, sizeof(p_dead));
+    tr.record_destroy(SnapObjKind::Buffer, 100ull, SMCL_OP_DESTROY_OBJ, p_dest, sizeof(p_dest));
+
+    // 2. ShaderModule & PipeLayout destroyed AFTER Pipeline created -> MUST be retained for lazy pipeline creation!
+    tr.record_create(SnapObjKind::ShaderModule, 10ull, SMCL_OP_SHADER_MODULE, p_mod, sizeof(p_mod));
+    tr.record_create(SnapObjKind::PipeLayout, 20ull, SMCL_OP_CREATE_PIPE_LAYOUT, p_pl, sizeof(p_pl));
+    tr.record_create(SnapObjKind::Pipeline, 30ull, SMCL_OP_CREATE_COMP_PIPE, p_pip, sizeof(p_pip),
+                     {{SnapObjKind::ShaderModule, 10ull}, {SnapObjKind::PipeLayout, 20ull}});
+    tr.record_destroy(SnapObjKind::ShaderModule, 10ull, SMCL_OP_DESTROY_OBJ, p_dest, sizeof(p_dest));
+    tr.record_destroy(SnapObjKind::PipeLayout, 20ull, SMCL_OP_DESTROY_OBJ, p_dest, sizeof(p_dest));
+
+    // 3. Handle-ID reuse on Memory 50: old mem+buf destroyed, new mem+buf kept
+    const uint8_t p_m1[2] = {0x11, 0x11}, p_m2[2] = {0x22, 0x22};
+    tr.record_create(SnapObjKind::Memory, 50ull, SMCL_OP_ALLOC_MEM, p_m1, sizeof(p_m1));
+    tr.record_create(SnapObjKind::Buffer, 51ull, SMCL_OP_CREATE_BUFFER, p_dead, sizeof(p_dead));
+    tr.record_attach(SnapObjKind::Buffer, 51ull, SMCL_OP_BIND_BUF_MEM, p_dead, 2u, {{SnapObjKind::Memory, 50ull}});
+    tr.record_destroy(SnapObjKind::Buffer, 51ull, SMCL_OP_DESTROY_OBJ, p_dest, sizeof(p_dest));
+    tr.record_destroy(SnapObjKind::Memory, 50ull, SMCL_OP_FREE_MEM, p_dest, 8u);
+    tr.record_create(SnapObjKind::Memory, 50ull, SMCL_OP_ALLOC_MEM, p_m2, sizeof(p_m2));
+
+    std::vector<uint8_t> obj_stream;
+    uint64_t node_cnt = 0ull;
+    tr.build_compacted_object_stream(obj_stream, &node_cnt);
+    // Retained: mod(10), pl(20), pipe(30), new mem(50) = 4 nodes (dead buf 100, old mem 50, old buf 51 pruned!)
+    CHECK_EQ(node_cnt, 4u);
+    CHECK(obj_stream.size() > 0u);
+    // Chronological order check: SHADER_MODULE (0x05) & CREATE_PIPE_LAYOUT (0x48) must precede CREATE_COMP_PIPE (0x4C)
+    // and their DESTROY_OBJ (0x61) must follow CREATE_COMP_PIPE!
+    auto find_op = [&](uint8_t op, size_t from) -> size_t {
+        for (size_t i = from; i < obj_stream.size(); ++i) if (obj_stream[i] == op) return i;
+        return std::string::npos;
+    };
+    const size_t pos_mod  = find_op(SMCL_OP_SHADER_MODULE, 0u);
+    const size_t pos_pl   = find_op(SMCL_OP_CREATE_PIPE_LAYOUT, 0u);
+    const size_t pos_pipe = find_op(SMCL_OP_CREATE_COMP_PIPE, 0u);
+    const size_t pos_dest = find_op(SMCL_OP_DESTROY_OBJ, pos_pipe + 1u);
+    CHECK(pos_mod < pos_pipe);
+    CHECK(pos_pl < pos_pipe);
+    CHECK(pos_dest != std::string::npos);
+
+    // 4. DS writes + overlapping intra-set COPY_DS + dead-handle slot pruning
+    tr.record_create(SnapObjKind::DescriptorSet, 500ull, SMCL_OP_ALLOC_DS, p_pl, sizeof(p_pl));
+    SnapDsSlot s_live{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), 700ull, 0ull, 256ull};
+    SnapDsSlot s_dead{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), 999ull, 0ull, 256ull};
+    tr.record_ds_write(500ull, 0u, 0u, s_live);
+    tr.record_ds_write(500ull, 0u, 1u, s_dead);
+    // Overlapping copy within same set: [0..2) -> [1..3) => elem 1 becomes s_live, elem 2 becomes s_dead!
+    tr.record_ds_copy(500ull, 0u, 0u, 500ull, 0u, 1u, 2u);
+
+    std::vector<uint8_t> ds_stream;
+    std::unordered_set<uint64_t> live_bufs{700ull}, empty_set;
+    uint64_t live_slots = 0ull, pruned_slots = 0ull;
+    tr.build_compacted_ds_stream(ds_stream, live_bufs, empty_set, empty_set, empty_set, empty_set,
+                                 &live_slots, &pruned_slots);
+    CHECK_EQ(live_slots, 2u);   // elem 0 and elem 1 hold s_live
+    CHECK_EQ(pruned_slots, 1u); // elem 2 holds s_dead (pruned)
+    CHECK(ds_stream.size() > 0u);
+    CHECK_EQ(ds_stream[0], static_cast<uint8_t>(SMCL_OP_UPDATE_DS));
+
+    // 5. PendingMqReorderQueue binary token state save/restore
+    smrast::sync::PendingMqReorderQueue rq;
+    rq.on_create_semaphore(0xAAAull, false, 0ull);
+    CHECK_EQ(rq.binary_token_count(0xAAAull), 0u);
+    rq.set_binary_tokens(0xAAAull, 3u);
+    CHECK_EQ(rq.binary_token_count(0xAAAull), 3u);
+}
+
+TEST_CASE("snapshot file container: streaming roundtrip and fail-closed corruption rejection") {
+    using namespace smrast::replay;
+
+    const std::string tmp_path = "/tmp/smrast_unit_snap_" + std::to_string(getpid()) + ".smsn";
+    struct Cleanup { std::string p; ~Cleanup() { std::remove(p.c_str()); } } cleanup{tmp_path};
+
+    SnapshotHeader whdr{};
+    whdr.frame_id = 12345ull;
+    whdr.init_chunk_count = 42u;
+    whdr.seen_mq = 1u;
+    whdr.seen_compiled_hint = 1u;
+    whdr.cur_frame_safe_depth = 3u;
+    whdr.trace_digest_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    whdr.device_uuid_hex = "aabbccddeeff00112233445566778899";
+    whdr.driver_version_str = "595.99.02";
+    whdr.driver_version = 0x12345678u;
+    whdr.icd_kind = "hw";
+    whdr.gpu_name = "Test GPU";
+    whdr.counts.mems = 7u;
+    whdr.counts.imgs = 13u;
+
+    std::vector<uint8_t> sec_zstd(16384u);
+    for (size_t i = 0; i < sec_zstd.size(); ++i) sec_zstd[i] = static_cast<uint8_t>((i / 4u) & 0xFFu);
+    std::vector<uint8_t> sec_zero(8192u, 0u);
+    const uint8_t pref_raw[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint8_t data_raw[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 10, 11, 12, 13, 14, 15};
+
+    std::string err, sha_hex;
+    SnapshotWriter w;
+    REQUIRE(w.open(tmp_path, whdr, 1, 2, &err));
+    REQUIRE(w.write_section(kSnapSecObjStream, nullptr, 0u, sec_zstd.data(), sec_zstd.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecMemChunk, pref_raw, sizeof(pref_raw), sec_zero.data(), sec_zero.size(), true, &err));
+    REQUIRE(w.write_section(kSnapSecQueryState, pref_raw, 4u, data_raw, sizeof(data_raw), false, &err));
+    REQUIRE(w.finish(sha_hex, &err));
+    CHECK_EQ(sha_hex.size(), 64u);
+
+    CHECK(is_replay_snapshot_file(tmp_path));
+
+    SnapshotHeader ihdr{};
+    REQUIRE(inspect_replay_snapshot_header(tmp_path, ihdr, &err));
+    CHECK_EQ(ihdr.frame_id, 12345ull);
+    CHECK_EQ(ihdr.init_chunk_count, 42u);
+    CHECK_EQ(ihdr.trace_digest_sha256, whdr.trace_digest_sha256);
+    CHECK_EQ(ihdr.device_uuid_hex, whdr.device_uuid_hex);
+    CHECK_EQ(ihdr.counts.mems, 7u);
+    CHECK_EQ(ihdr.counts.imgs, 13u);
+
+    SnapshotHeader vhdr{};
+    REQUIRE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+    CHECK_EQ(vhdr.snapshot_sha256_hex, sha_hex);
+
+    ZstdDec dec;
+    REQUIRE(dec.init());
+    SnapshotReader r;
+    SnapshotHeader rhdr{};
+    REQUIRE(r.open(tmp_path, dec, rhdr, &err));
+    SnapshotSectionView s1, s2, s3, s4;
+    bool eof = false;
+    REQUIRE(r.next_section(s1, eof, &err));
+    CHECK_FALSE(eof);
+    CHECK_EQ(s1.tag, kSnapSecObjStream);
+    CHECK(s1.data == sec_zstd);
+    REQUIRE(r.next_section(s2, eof, &err));
+    CHECK_FALSE(eof);
+    CHECK_EQ(s2.tag, kSnapSecMemChunk);
+    CHECK(s2.is_all_zero());
+    CHECK_EQ(s2.data_raw_len, sec_zero.size());
+    CHECK_EQ(s2.prefix.size(), 8u);
+    REQUIRE(r.next_section(s3, eof, &err));
+    CHECK_FALSE(eof);
+    CHECK_EQ(s3.tag, kSnapSecQueryState);
+    CHECK_EQ(s3.prefix.size(), 4u);
+    CHECK_EQ(s3.data.size(), sizeof(data_raw));
+    CHECK_EQ(std::memcmp(s3.data.data(), data_raw, sizeof(data_raw)), 0);
+    REQUIRE(r.next_section(s4, eof, &err));
+    CHECK(eof);
+    CHECK_EQ(s4.tag, kSnapSecEnd);
+    r.close();
+
+    // Load raw bytes for fail-closed corruption tests
+    std::vector<uint8_t> raw_file;
+    {
+        FILE* f = std::fopen(tmp_path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::fseek(f, 0, SEEK_END);
+        raw_file.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        CHECK_EQ(std::fread(raw_file.data(), 1u, raw_file.size(), f), raw_file.size());
+        std::fclose(f);
+    }
+    auto write_all = [](const std::string& p, const std::vector<uint8_t>& b) {
+        FILE* f = std::fopen(p.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::fwrite(b.data(), 1u, b.size(), f), b.size());
+        std::fclose(f);
+    };
+
+    // (a) Single bit flip -> MUST fail closed
+    auto flipped = raw_file;
+    flipped[raw_file.size() / 2u] ^= 0x01u;
+    write_all(tmp_path, flipped);
+    CHECK_FALSE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+
+    // (b) Truncated file -> MUST fail closed
+    auto trunc = raw_file;
+    trunc.resize(raw_file.size() - 16u);
+    write_all(tmp_path, trunc);
+    CHECK_FALSE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+
+    // (c) Trailing garbage bytes -> MUST fail closed
+    auto extra = raw_file;
+    extra.push_back(0xAAu);
+    write_all(tmp_path, extra);
+    CHECK_FALSE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+
+    // (d) Bad magic -> MUST fail closed & is_replay_snapshot_file == false
+    auto bad_magic = raw_file;
+    bad_magic[0] = 'X';
+    write_all(tmp_path, bad_magic);
+    CHECK_FALSE(is_replay_snapshot_file(tmp_path));
+    CHECK_FALSE(inspect_replay_snapshot_header(tmp_path, ihdr, &err));
 }
