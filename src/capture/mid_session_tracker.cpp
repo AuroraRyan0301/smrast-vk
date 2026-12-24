@@ -763,8 +763,8 @@ void MidSessionTracker::on_ds_update_batch(uint32_t write_cnt, const VkWriteDesc
                     SnapDsSlot slot{};
                     slot.kind = 2u;
                     slot.desc_type = (uint32_t)w.descriptorType;
-                    slot.id0 = (uint64_t)(uintptr_t)w.pImageInfo[k].imageView;
-                    slot.id1 = (uint64_t)(uintptr_t)w.pImageInfo[k].sampler;
+                    slot.id0 = (uint64_t)(uintptr_t)w.pImageInfo[k].sampler;
+                    slot.id1 = (uint64_t)(uintptr_t)w.pImageInfo[k].imageView;
                     slot.id2 = (uint64_t)w.pImageInfo[k].imageLayout;
                     snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
                 }

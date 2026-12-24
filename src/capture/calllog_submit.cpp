@@ -1221,7 +1221,7 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
 
     // Arm WRITEWATCH with zero_overflow=true so ONLY pages dirtied AFTER snapshot.smsn are recorded in f000001+!
     g_cl.post_stop_idle = false;
-    ww_set_idle_disarmed_locked(false, /*zero_overflow=*/true);
+    ww_set_idle_disarmed_locked(false, /*zero_overflow=*/false);
     g_cl.recording = true;
     g_cl.snapshot_auto_pending = false;
     fprintf(stderr, "[SmCallLog] Mid-session clip #%u STARTED at frame %llu -> %s (snapshot=%s, WRITEWATCH armed zero_overflow=1)\n",
