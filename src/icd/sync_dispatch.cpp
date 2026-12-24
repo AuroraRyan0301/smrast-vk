@@ -246,6 +246,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32
                     x, y, z, (void*)scb, (void*)scb->deferred_rp_dep, scb->deferred_rp_w, scb->deferred_rp_h);
         }
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     sm_wave_flush_for_ds(scb, scb->comp_set_mask, scb->comp_sets, scb->comp_push_descs, true);
     sm_flush_comp_bound_syncs(scb);
@@ -396,6 +397,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b
                     wbufs.empty() ? "none" : wbufs.c_str());
         }
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     sm_wave_flush_for_ds(scb, scb->comp_set_mask, scb->comp_sets, scb->comp_push_descs, true);
     sm_flush_comp_bound_syncs(scb);
@@ -684,6 +686,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImag
         }
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     SmXrayGpuScope _xg_df(scb, 6, "CopyImg(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);
@@ -897,6 +900,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer 
         }
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     SmXrayGpuScope _xg_df(scb, 6, "CopyB2I(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);
@@ -1042,6 +1046,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage s
         }
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     SmXrayGpuScope _xg_df(scb, 6, "CopyI2B(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);

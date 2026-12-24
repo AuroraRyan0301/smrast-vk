@@ -618,7 +618,11 @@ static void sm_init_raster_dsls(SmDevice* dev) {
         const uint32_t avail_tbuf = (dev->max_uab_sampled_images > non_tbuf_sampled + 3072u)
                                     ? ((dev->max_uab_sampled_images - non_tbuf_sampled) / 3u) : 1024u;
         R.bl_max_tbuf = std::min<uint32_t>(SM_BINDLESS_MAX_TBUF, avail_tbuf);
-        const VkDescriptorBindingFlags kBlUab = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        const VkDescriptorBindingFlags kBlUab = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                                                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                                                (dev->has_bl_update_unused_while_pending
+                                                     ? (VkDescriptorBindingFlags)VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT
+                                                     : 0u);
         std::vector<VkDescriptorSetLayoutBinding> b = {
             {0,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX,      VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG,      VK_SHADER_STAGE_COMPUTE_BIT, nullptr},

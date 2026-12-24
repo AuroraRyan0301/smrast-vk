@@ -682,6 +682,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
         }
     }
     if (scb->is_secondary) return VK_SUCCESS;
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_layered_stack(scb);
     sm_flush_draw_batch(scb);
     scb->fast_ind.valid = false;
@@ -698,6 +699,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     }
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
     sm_flush_pending_syncs(scb);
+#if defined(__x86_64__) || defined(_M_X64)
+    // Flush CPU Write-Combining buffers on the recording core before handoff to any submitting thread.
+    __builtin_ia32_sfence();
+#endif
     if (scb->ran_bindless_comp) {
         sm_invalidate_storage_image_attaches(scb->dev);
         scb->ran_bindless_comp = false;

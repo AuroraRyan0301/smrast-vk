@@ -225,6 +225,7 @@ struct SmDevice {
     uint32_t fault_bda_seq = 0;
     std::atomic<uint32_t> device_fault_dump_cnt{0};
     bool has_tbuf_bindless = false;
+    bool has_bl_update_unused_while_pending = false;
     bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;
     bool has_storage_write_no_fmt = false;
