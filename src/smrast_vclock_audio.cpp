@@ -71,6 +71,8 @@ static inline uint64_t real_rt_ns() {
 static std::atomic<bool> g_tsc_want{false};
 static std::atomic<bool> g_tsc_trap_active{false};
 static std::atomic<bool> g_atomic_locked{false};
+static uint64_t g_stall_unlock_ns = 3000ULL * 1000000ULL; // 3 seconds default (override via SMRAST_VCLOCK_STALL_MS)
+static std::atomic<uint64_t> g_atomic_last_present_real{0};
 static std::atomic<uint64_t> g_atomic_tsc{0};
 static std::atomic<uint32_t> g_tsc_intra{0};
 static std::atomic<uint64_t> g_tsc_win_traps{0};
@@ -151,16 +153,32 @@ static void vclock_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
             bool is_win_pe = ((uintptr_t)rip < 0x700000000000ULL);
             uint64_t val = 0;
             uint32_t aux = 0;
+            static thread_local uint32_t tl_lin_consec = 0u;
             if (is_win_pe && g_atomic_locked.load(std::memory_order_acquire)) {
+                tl_lin_consec = 0u;
                 g_tsc_win_traps.fetch_add(1, std::memory_order_relaxed);
                 uint32_t bump = g_tsc_intra.fetch_add(1, std::memory_order_relaxed);
+                if ((bump & 4095u) == 0u) {
+                    uint64_t rnow = real_mono_ns();
+                    uint64_t lp = g_atomic_last_present_real.load(std::memory_order_acquire);
+                    if (lp > 0 && rnow > lp && (rnow - lp) > g_stall_unlock_ns) {
+                        g_atomic_locked.store(false, std::memory_order_release);
+                    }
+                }
                 if (bump > 100000u) bump = 100000u;
                 val = g_atomic_tsc.load(std::memory_order_acquire) + (uint64_t)bump;
             } else {
                 g_tsc_lin_traps.fetch_add(1, std::memory_order_relaxed);
                 prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
                 val = raw_rdtsc_now(is_rdtscp ? &aux : nullptr);
-                prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+                // Pure native Linux/driver/VKD3D threads (never executing Win32 PE code)
+                // auto-disarm PR_TSC_SIGSEGV after 8 consecutive traps to prevent
+                // 185-254 thread SIGSEGV+prctl livelock.
+                if (!is_win_pe && ++tl_lin_consec >= 8u) {
+                    // Leave PR_TSC_ENABLE active permanently on this native Linux thread
+                } else {
+                    prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+                }
             }
             uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(val & 0xFFFFFFFFULL);
             uc->uc_mcontext.gregs[REG_RDX] = (greg_t)(val >> 32);
@@ -204,12 +222,10 @@ static void tsc_sync_locked(uint64_t vns, bool entering_lock) {
 // --- Process filter (matches SMRAST_CALLLOG_PROC so wineserver/helpers stay untouched!) ---
 static bool g_proc_enabled = false;
 static uint32_t g_vfps = 0;
-static uint64_t g_stall_unlock_ns = 3000ULL * 1000000ULL; // 3 seconds default (override via SMRAST_VCLOCK_STALL_MS)
 static uint64_t g_lock_start_frame = 1;
 static std::atomic<uint64_t> g_atomic_cur_vns{0};
 static std::atomic<int64_t> g_atomic_rt_offset{0};
 static std::atomic<uint32_t> g_atomic_intra_qpc{0};
-static std::atomic<uint64_t> g_atomic_last_present_real{0};
 static std::atomic<uint64_t> g_atomic_qpc_cnt{0};
 static std::atomic<uint64_t> g_atomic_rt_cnt{0};
 static bool g_audio_enabled = false;
@@ -272,7 +288,9 @@ struct VClockState {
     std::mutex mtx;
     bool locked = false;
     uint64_t present_count = 0;
-    uint64_t locked_frame = 0;
+    uint64_t locked_frame = 0;         // monotonic total locked frames across stall-unlock segments
+    uint64_t segment_locked_frame = 0; // frames since current lock segment entry (base_vns)
+    uint64_t stall_unlock_count = 0;
     uint64_t base_vns = 0;         // monotonic vns at lock entry
     uint64_t cur_frame_vns = 0;    // exact frame virtual monotonic time
     uint64_t last_vns = 0;         // strictly monotonic watermark
@@ -391,14 +409,19 @@ static uint64_t vclock_query_ns_locked(bool is_rt) {
     if (g_vc.locked) {
         // Safety valve: if game is in a loading screen / shader compile (> stall_unlock_ns without Present), revert to FREE
         if (rnow > g_vc.last_present_real && (rnow - g_vc.last_present_real) > g_stall_unlock_ns) {
-            uint64_t hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_acquire), 100000ULL);
+            uint64_t hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_acquire) >> 4, 20000ULL);
             if (hi > g_vc.last_vns) g_vc.last_vns = hi;
             g_vc.locked = false;
             g_atomic_locked.store(false, std::memory_order_release);
             g_vc.last_real_ns = rnow;
+            g_vc.stall_unlock_count++;
+            fprintf(stderr, "[SmVClock] STALL_UNLOCK #%llu after %.2fs without Present (total_locked_f=%llu)\n",
+                    (unsigned long long)g_vc.stall_unlock_count,
+                    (double)(rnow - g_vc.last_present_real) / 1e9,
+                    (unsigned long long)g_vc.locked_frame);
         } else {
-            // Strictly monotonic non-decreasing within [cur_frame_vns, cur_frame_vns + 100us] (0 drift even at 500k QPC/frame!)
-            uint64_t bump = std::min<uint64_t>((uint64_t)g_vc.intra_calls, 100000ULL);
+            // Strictly monotonic non-decreasing within [cur_frame_vns, cur_frame_vns + 20us] (1ns/16 calls, 0 drift)
+            uint64_t bump = std::min<uint64_t>((uint64_t)g_vc.intra_calls >> 4, 20000ULL);
             g_vc.intra_calls++;
             v = g_vc.cur_frame_vns + bump;
             if (v < g_vc.last_vns) v = g_vc.last_vns;
@@ -432,7 +455,7 @@ static uint64_t vclock_query_ns_fast(bool is_rt) {
             thread_local uint32_t tl_q = 0, tl_r = 0;
             if (is_rt) { if ((++tl_r & 255u) == 0u) g_atomic_rt_cnt.fetch_add(256u, std::memory_order_relaxed); }
             else       { if ((++tl_q & 255u) == 0u) g_atomic_qpc_cnt.fetch_add(256u, std::memory_order_relaxed); }
-            uint64_t v = g_atomic_cur_vns.load(std::memory_order_acquire) + std::min<uint64_t>((uint64_t)intra, 100000ULL);
+            uint64_t v = g_atomic_cur_vns.load(std::memory_order_acquire) + std::min<uint64_t>((uint64_t)intra >> 4, 20000ULL);
             return is_rt ? (uint64_t)((int64_t)v + g_atomic_rt_offset.load(std::memory_order_acquire)) : v;
         }
     }
@@ -462,8 +485,9 @@ static uint64_t vclock_step_present() {
         if (g_vc.present_count >= g_lock_start_frame) {
             g_vc.locked = true;
             g_vc.base_vns = g_vc.last_vns;
-            g_vc.locked_frame = 1;
-            g_vc.cur_frame_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
+            g_vc.segment_locked_frame = 1;
+            g_vc.locked_frame++;
+            g_vc.cur_frame_vns = g_vc.base_vns + (g_vc.segment_locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
             if (g_vc.cur_frame_vns <= g_vc.last_vns) g_vc.cur_frame_vns = g_vc.last_vns + 1000ULL;
             g_vc.last_vns = g_vc.cur_frame_vns;
             g_vc.intra_calls = 0;
@@ -477,9 +501,10 @@ static uint64_t vclock_step_present() {
         return g_vc.last_vns;
     }
 
+    g_vc.segment_locked_frame++;
     g_vc.locked_frame++;
-    uint64_t next_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
-    uint64_t prev_hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_relaxed), 100000ULL);
+    uint64_t next_vns = g_vc.base_vns + (g_vc.segment_locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
+    uint64_t prev_hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_relaxed) >> 4, 20000ULL);
     if (next_vns <= prev_hi) next_vns = prev_hi + 1000ULL;
     if (next_vns <= g_vc.last_vns) next_vns = g_vc.last_vns + 1000ULL;
     g_vc.cur_frame_vns = next_vns;
@@ -877,10 +902,11 @@ static void smrast_vclock_ctor() {
         g_armed = (access(g_arm_file, F_OK) == 0);
     }
 
-    // Default TSC trapping OFF (saves ~35 ms/f SIGSEGV overhead; pa_context_rttime + KUSD + CLOCK_REALTIME already lock at exact 1.000x!)
-    // Default ON: ACShadows.exe (Anvil/Denuvo) reads inline RDTSC/RDTSCP directly for cutscene/simulation
-    // delta-time; disabling it causes real wall-clock dt (fast-forward!). Set SMRAST_VCLOCK_TSC=0 to opt out.
-    bool want_tsc = true;
+    // Default TSC trapping OFF: WINE_DISABLE_QPC_TSC=1 + ntdll.so + KUSER_SHARED_DATA lock 100% of standard
+    // DX11/DX12/Vulkan titles at 1.000x without risking 185-254 thread SIGSEGV+prctl livelock.
+    // Set SMRAST_VCLOCK_TSC=1 to opt in for inline-RDTSC engines (e.g. Anvil/Denuvo); native Linux threads
+    // automatically disarm PR_TSC_SIGSEGV after 8 non-Win32 traps.
+    bool want_tsc = false;
     if (const char* tv = getenv("SMRAST_VCLOCK_TSC"); tv && *tv) want_tsc = (atoi(tv) != 0);
     if (want_tsc && g_real_sigaction) {
         uint64_t t0_ns = real_mono_ns();
