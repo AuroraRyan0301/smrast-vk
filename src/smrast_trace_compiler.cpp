@@ -1275,6 +1275,22 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_UPDATE_DS: {
+                    if (is_init || !opts.optimize_copy_ds) {
+                        uint32_t wc = c.u32();
+                        for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                            uint64_t dsid = c.u64();
+                            uint32_t bind = c.u32(), elem = c.u32(), dc = c.u32(); (void)c.u32();
+                            uint8_t kind = c.u8();
+                            if (kind == 1) c.bytes(static_cast<size_t>(dc) * 24u);
+                            else if (kind == 2) c.bytes(static_cast<size_t>(dc) * 20u);
+                            else if (kind == 3 || kind == 4) c.bytes(static_cast<size_t>(dc) * 8u);
+                            if (pingpong_active && pingpong.is_pingpong_set(dsid)) {
+                                for (uint32_t k = 0; k < dc; ++k) pingpong.mark_mutated(dsid, bind, elem + k);
+                            }
+                        }
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                        break;
+                    }
                     flush_copy_ds_epoch(out, false);
                     uint32_t wc = c.u32();
                     std::vector<uint8_t> kept_writes_buf;
@@ -1285,7 +1301,7 @@ struct TraceCompileState {
                         uint64_t dsid = c.u64();
                         uint32_t bind = c.u32(), elem = c.u32(), dc = c.u32(), dt = c.u32();
                         uint8_t kind = c.u8();
-                        bool any_changed = !opts.optimize_copy_ds;
+                        bool any_changed = false;
                         for (uint32_t k = 0; k < dc && c.ok; ++k) {
                             canon.clear();
                             append_u8(canon, kind);
@@ -1330,9 +1346,7 @@ struct TraceCompileState {
                             kept_wc++;
                         }
                     }
-                    if (!opts.optimize_copy_ds) {
-                        append_raw(out, c.p + op_start, c.off - op_start);
-                    } else if (kept_wc > 0) {
+                    if (kept_wc > 0) {
                         append_u8(out, SMCL_OP_UPDATE_DS);
                         append_u32(out, kept_wc);
                         append_raw(out, kept_writes_buf.data(), kept_writes_buf.size());
@@ -1341,8 +1355,19 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_COPY_DS: {
                     uint32_t cc = c.u32();
-                    if (!opts.optimize_copy_ds) {
-                        c.bytes(static_cast<size_t>(cc) * 36u);
+                    if (is_init || !opts.optimize_copy_ds) {
+                        if (!pingpong_active) {
+                            c.bytes(static_cast<size_t>(cc) * 36u);
+                        } else {
+                            for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                                c.bytes(16);
+                                uint64_t dst_set = c.u64();
+                                uint32_t dst_bind = c.u32(), dst_elem = c.u32(), cnt = c.u32();
+                                if (pingpong.is_pingpong_set(dst_set)) {
+                                    for (uint32_t k = 0; k < cnt; ++k) pingpong.mark_mutated(dst_set, dst_bind, dst_elem + k);
+                                }
+                            }
+                        }
                         append_raw(out, c.p + op_start, c.off - op_start);
                         break;
                     }
@@ -1385,7 +1410,13 @@ struct TraceCompileState {
                     uint64_t mid = c.u64(), off = c.u64();
                     uint32_t slen = c.u32();
                     const uint8_t* ptr = c.bytes(slen);
-                    if (!opts.optimize_mem) {
+                    if (!opts.optimize_mem || is_init) {
+                        if (is_init && opts.optimize_mem) mem_opt.mark_untracked_external(mid);
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    } else if (op == SMCL_OP_BUF_DELTA_XOR && mem_opt.is_untracked_external(mid)) {
+                        // Init writes bypassed shadow, so keep steady-state XOR delta raw (bit-exact at replay).
+                        flush_mem_epoch(out);
+                        mem_opt.invalidate_gpu_write(mid, off, slen);
                         append_raw(out, c.p + op_start, c.off - op_start);
                     } else if (ptr && slen > 0) {
                         mem_opt.record_write(mid, off, ptr, slen, op == SMCL_OP_BUF_DELTA_XOR);
@@ -1394,7 +1425,8 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_POOL_BLOB_REF: {
                     uint64_t mid = c.u64(), off = c.u64(), sz = c.u64(), h0 = c.u64(), h1 = c.u64();
-                    if (!opts.optimize_mem) {
+                    if (!opts.optimize_mem || is_init) {
+                        if (is_init && opts.optimize_mem) mem_opt.mark_untracked_external(mid);
                         append_raw(out, c.p + op_start, c.off - op_start);
                         break;
                     }
@@ -1424,7 +1456,8 @@ struct TraceCompileState {
                         refs[ci].len = c.u32(); refs[ci].h0 = c.u64(); refs[ci].h1 = c.u64();
                         total_sz += refs[ci].len;
                     }
-                    if (!opts.optimize_mem) {
+                    if (!opts.optimize_mem || is_init) {
+                        if (is_init && opts.optimize_mem) mem_opt.mark_untracked_external(mid);
                         append_raw(out, c.p + op_start, c.off - op_start);
                         break;
                     }
@@ -2243,8 +2276,9 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             bool dummy_lc = false;
             if (!st.compile_stream(ic, out_init, true, false, false, dummy_lc)) return false;
             out_stats.dst_raw_bytes += out_init.size();
-            collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
-            if (!st.zstd.write_zst_file(stage_dir + "/init.smcl.zst", out_init, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+            const bool need_pool_refs_init = (opts.pool_closure != SmPoolClosureMode::Symlink) || !st.src_pool_compiled_dir.empty();
+            if (need_pool_refs_init) collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
+            if (!st.zstd.write_zst_file(stage_dir + "/init.smcl.zst", out_init, std::min(opts.zstd_level, 1), &out_stats.dst_disk_bytes, 0, 8)) {
                 fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing init.smcl.zst\n");
                 return false;
             }
@@ -2285,9 +2319,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         char fn[64];
         snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
         out_stats.dst_raw_bytes += out_init.size();
-        collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
-        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, out_init, opts.zstd_level,
-                                    &out_stats.dst_disk_bytes, opts.zstd_long_log, 8)) {
+        if (opts.pool_closure != SmPoolClosureMode::Symlink || !st.src_pool_compiled_dir.empty()) {
+            collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
+        }
+        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, out_init, std::min(opts.zstd_level, 1),
+                                    &out_stats.dst_disk_bytes, 0, 8)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
             return false;
         }
@@ -2299,9 +2335,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         char fn[64];
         snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
         out_stats.dst_raw_bytes += init_chunk_buf.size();
-        collect_packet_pool_refs(init_chunk_buf.data(), init_chunk_buf.size(), pool_refs);
-        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, init_chunk_buf, opts.zstd_level,
-                                    &out_stats.dst_disk_bytes, opts.zstd_long_log, 8)) {
+        if (opts.pool_closure != SmPoolClosureMode::Symlink || !st.src_pool_compiled_dir.empty()) {
+            collect_packet_pool_refs(init_chunk_buf.data(), init_chunk_buf.size(), pool_refs);
+        }
+        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, init_chunk_buf, std::min(opts.zstd_level, 1),
+                                    &out_stats.dst_disk_bytes, 0, 8)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
             return false;
         }
@@ -2369,7 +2407,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         }
 
         const bool is_last_frame = (idx + 1 == frame_files.size());
-        const bool can_pp_this = (st.pingpong_active && st.prescan.frame_can_pingpong[idx]);
+        const bool can_pp_this = (!in_prefix && st.pingpong_active && st.prescan.frame_can_pingpong[idx]);
         // Alternate Bank 0 <-> Bank 1 on steady-state ping-pong frames (including prefix init sub-frames!)
         const uint8_t next_bank = can_pp_this ? static_cast<uint8_t>(st.prev_frame_bank ^ 1u) : 0u;
         st.cur_bank = next_bank;
@@ -2427,7 +2465,9 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             append_raw(full_out, body_out.data(), body_out.size());
 
             out_stats.dst_raw_bytes += full_out.size();
-            collect_packet_pool_refs(full_out.data(), full_out.size(), pool_refs);
+            if (opts.pool_closure != SmPoolClosureMode::Symlink || !st.src_pool_compiled_dir.empty()) {
+                collect_packet_pool_refs(full_out.data(), full_out.size(), pool_refs);
+            }
             if (opts.gop_size > 0u) {
                 gop_frames.push_back({fid, std::move(full_out)});
                 full_out.clear();

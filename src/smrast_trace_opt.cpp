@@ -95,8 +95,9 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
-        sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
-        mark_has_valid(mem_id, sh);
+        const uint8_t init_valid = sh.untracked_external ? 0u : sh.valid_tag;
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), init_valid);
+        if (!sh.untracked_external) mark_has_valid(mem_id, sh);
     }
 
     uint8_t* dst = sh.staging.data() + off;
@@ -165,6 +166,17 @@ void SmWriteCoalescer::invalidate_all_gpu_writes(uint64_t mem_id) {
         sh.valid_tag = 1u;
     }
     sh.has_valid_since_inv = false;
+}
+
+void SmWriteCoalescer::mark_untracked_external(uint64_t mem_id) {
+    auto& sh = mems_[mem_id];
+    sh.untracked_external = true;
+    invalidate_all_gpu_writes(mem_id);
+}
+
+bool SmWriteCoalescer::is_untracked_external(uint64_t mem_id) const {
+    auto it = mems_.find(mem_id);
+    return it != mems_.end() && it->second.untracked_external;
 }
 
 void SmWriteCoalescer::invalidate_all_gpu_writable() {

@@ -78,6 +78,10 @@ public:
     // restoring an earlier byte value are NEVER eliminated as false no-ops (P0-09).
     void invalidate_gpu_write(uint64_t mem_id, uint64_t off, uint64_t len);
     void invalidate_all_gpu_writes(uint64_t mem_id);
+    // Mark memory as modified outside the coalescer (e.g. init pass-through) so future
+    // shadow growth initializes known_valid=0 (unknown) and never suppresses a restoring write.
+    void mark_untracked_external(uint64_t mem_id);
+    bool is_untracked_external(uint64_t mem_id) const;
     void mark_gpu_writable(uint64_t mem_id);
     void invalidate_all_gpu_writable();
 
@@ -106,6 +110,7 @@ private:
         uint8_t valid_tag = 1u;           // generation tag in [1..255], bumped O(1) on invalidate_all_gpu_writes
         bool has_valid_since_inv = false; // true iff any byte in known_valid currently holds valid_tag
         bool in_valid_gpu_list = false;
+        bool untracked_external = false;  // true iff init/external writes bypassed shadow (future growth -> unknown)
         std::vector<std::pair<uint64_t, uint64_t>> dirty_ivs;
         bool is_dirty = false;
     };
