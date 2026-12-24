@@ -483,4 +483,79 @@ void VkReplayEngine::save_pcache() {
     }
 }
 
+namespace {
+
+std::string strip_trailing_slashes(std::string s) {
+    while (s.size() > 1u && s.back() == '/') s.pop_back();
+    return s;
+}
+
+std::string dir_parent(const std::string& path) {
+    std::string p = strip_trailing_slashes(path);
+    const size_t sl = p.find_last_of('/');
+    if (sl == std::string::npos) return ".";
+    if (sl == 0u) return "/";
+    return p.substr(0u, sl);
+}
+
+bool is_existing_dir(const std::string& p) {
+    if (p.empty()) return false;
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool is_nonempty_dir(const std::string& p) {
+    if (!is_existing_dir(p)) return false;
+    DIR* d = opendir(p.c_str());
+    if (!d) return false;
+    bool has_entry = false;
+    while (auto* e = readdir(d)) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
+            has_entry = true;
+            break;
+        }
+    }
+    closedir(d);
+    return has_entry;
+}
+
+std::string canonicalize_dir_if_possible(const std::string& p) {
+    char real_buf[PATH_MAX]{};
+    if (realpath(p.c_str(), real_buf) != nullptr) return std::string(real_buf);
+    return p;
+}
+
+} // namespace
+
+bool is_mid_session_snapshot_header(const SnapshotHeader& hdr) noexcept {
+    return hdr.trace_digest_sha256 == kMidSessionTraceDigest;
+}
+
+std::string resolve_clip_pool_dir(const std::string& trace_dir) {
+    const std::string clean_dir = strip_trailing_slashes(trace_dir);
+    const std::string local_pool = clean_dir + "/pool";
+    if (is_nonempty_dir(local_pool)) return local_pool;
+    const std::string parent_pool = clean_dir + "/../pool";
+    if (is_existing_dir(parent_pool)) return canonicalize_dir_if_possible(parent_pool);
+    return local_pool;
+}
+
+std::string resolve_snapshot_pool_dir(const std::string& primary_pool_dir, const std::string& snap_path) {
+    if (is_nonempty_dir(primary_pool_dir)) return strip_trailing_slashes(primary_pool_dir);
+    if (!snap_path.empty()) {
+        const std::string snap_dir = dir_parent(snap_path);
+        const std::string snap_local = snap_dir + "/pool";
+        if (is_nonempty_dir(snap_local)) return snap_local;
+        const std::string snap_parent = snap_dir + "/../pool";
+        if (is_existing_dir(snap_parent)) return canonicalize_dir_if_possible(snap_parent);
+        if (is_existing_dir(snap_local)) return snap_local;
+    }
+    if (!primary_pool_dir.empty()) {
+        const std::string primary_clean = strip_trailing_slashes(primary_pool_dir);
+        const std::string fallback_parent = dir_parent(dir_parent(primary_clean)) + "/pool";
+        if (is_existing_dir(fallback_parent)) return canonicalize_dir_if_possible(fallback_parent);
+    }
+    return primary_pool_dir;
+}
+
 } // namespace smrast::replay

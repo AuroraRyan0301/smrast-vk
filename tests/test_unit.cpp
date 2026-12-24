@@ -9545,3 +9545,328 @@ TEST_CASE("calllog: streaming init_pNNNN chunks bound idle RAM and post_stop_idl
     int rc = system(("rm -rf " + dir).c_str());
     CHECK(rc == 0);
 }
+
+
+TEST_CASE("mid-session snapshot SMSN01 round-trip across all sections (MID_SESSION_LIVE)") {
+    using namespace smrast::replay;
+
+    const std::string tmp_path = "/tmp/smrast_unit_mid_snap_" + std::to_string((unsigned long long)getpid()) + ".smsn";
+    struct UnlinkGuard {
+        std::string path;
+        ~UnlinkGuard() { std::remove(path.c_str()); }
+    } uguard{tmp_path};
+
+    SnapshotHeader whdr{};
+    whdr.version = kSnapshotVersion;
+    whdr.flags = 0u;
+    whdr.frame_id = 120ull;
+    whdr.init_chunk_count = 0u;
+    whdr.seen_mq = 1u;
+    whdr.seen_compiled_hint = 0u;
+    whdr.cur_frame_safe_depth = 1u;
+    whdr.trace_digest_sha256 = "MID_SESSION_LIVE";
+    whdr.device_uuid_hex = "0123456789abcdef0123456789abcdef";
+    whdr.driver_version_str = "595.99.02";
+    whdr.driver_version = 5959902u;
+    whdr.icd_kind = "hw";
+    whdr.gpu_name = "NVIDIA RTX PRO 5000 Blackwell";
+    whdr.counts.mems = 4u;
+    whdr.counts.bufs = 6u;
+    whdr.counts.imgs = 5u;
+    whdr.counts.views = 5u;
+    whdr.counts.pipes = 2u;
+    whdr.counts.dss = 2u;
+    whdr.counts.sems = 3u;
+    whdr.counts.asses = 1u;
+
+    auto make_pattern = [](size_t n, uint8_t seed) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>((i * 37u + seed) & 0xFFu);
+        return v;
+    };
+
+    const std::vector<uint8_t> sec_objs = make_pattern(4096u, 11u);
+    const std::vector<uint8_t> sec_sync = make_pattern(128u, 22u);
+    const std::vector<uint8_t> sec_sprs = make_pattern(256u, 33u);
+    const std::vector<uint8_t> sec_bdav = make_pattern(160u, 44u);
+    const std::vector<uint8_t> sec_dscs = make_pattern(512u, 55u);
+    const std::vector<uint8_t> memc_pref_nz = make_pattern(37u, 61u);
+    const std::vector<uint8_t> memc_data_nz = make_pattern(8192u, 62u);
+    const std::vector<uint8_t> memc_pref_z  = make_pattern(37u, 63u);
+    const std::vector<uint8_t> memc_data_z(16384u, 0u);
+    const std::vector<uint8_t> sec_imly = make_pattern(192u, 77u);
+    const std::vector<uint8_t> imsr_pref = make_pattern(32u, 81u);
+    const std::vector<uint8_t> imsr_data = make_pattern(4096u, 82u);
+    const std::vector<uint8_t> imsb_pref = make_pattern(64u, 83u);
+    const std::vector<uint8_t> imsb_data = make_pattern(6144u, 84u);
+    const std::vector<uint8_t> asbl_pref = make_pattern(24u, 91u);
+    const std::vector<uint8_t> asbl_data = make_pattern(2048u, 92u);
+    const std::vector<uint8_t> sec_qury = make_pattern(96u, 99u);
+
+    std::string err, sha_hex;
+    SnapshotWriter w;
+    REQUIRE(w.open(tmp_path, whdr, 1, 2, &err));
+    REQUIRE(w.write_section(kSnapSecObjStream, nullptr, 0u, sec_objs.data(), sec_objs.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecSyncState, nullptr, 0u, sec_sync.data(), sec_sync.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecSparseBinds, nullptr, 0u, sec_sprs.data(), sec_sprs.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecBdaVerify, nullptr, 0u, sec_bdav.data(), sec_bdav.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecDsStream, nullptr, 0u, sec_dscs.data(), sec_dscs.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecMemChunk, memc_pref_nz.data(), memc_pref_nz.size(), memc_data_nz.data(), memc_data_nz.size(), true, &err));
+    REQUIRE(w.write_section(kSnapSecMemChunk, memc_pref_z.data(), memc_pref_z.size(), memc_data_z.data(), memc_data_z.size(), true, &err));
+    REQUIRE(w.write_section(kSnapSecImgLayouts, nullptr, 0u, sec_imly.data(), sec_imly.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecImgSubres, imsr_pref.data(), imsr_pref.size(), imsr_data.data(), imsr_data.size(), true, &err));
+    REQUIRE(w.write_section(kSnapSecImgBatch, imsb_pref.data(), imsb_pref.size(), imsb_data.data(), imsb_data.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecAsBlob, asbl_pref.data(), asbl_pref.size(), asbl_data.data(), asbl_data.size(), false, &err));
+    REQUIRE(w.write_section(kSnapSecQueryState, nullptr, 0u, sec_qury.data(), sec_qury.size(), false, &err));
+    REQUIRE(w.finish(sha_hex, &err));
+    CHECK_EQ(sha_hex.size(), 64u);
+
+    CHECK(is_replay_snapshot_file(tmp_path));
+    SnapshotHeader ihdr{};
+    REQUIRE(inspect_replay_snapshot_header(tmp_path, ihdr, &err));
+    CHECK_EQ(ihdr.trace_digest_sha256, std::string("MID_SESSION_LIVE"));
+    CHECK_EQ(ihdr.init_chunk_count, 0u);
+    CHECK_EQ(ihdr.frame_id, 120ull);
+    CHECK_EQ(ihdr.icd_kind, std::string("hw"));
+    CHECK_EQ(ihdr.driver_version, 5959902u);
+    CHECK_EQ(ihdr.counts.asses, 1u);
+
+    SnapshotHeader vhdr{};
+    REQUIRE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+    CHECK_EQ(vhdr.snapshot_sha256_hex, sha_hex);
+
+    ZstdDec dec;
+    REQUIRE(dec.init());
+    SnapshotReader r;
+    SnapshotHeader rhdr{};
+    REQUIRE(r.open(tmp_path, dec, rhdr, &err));
+    CHECK_EQ(rhdr.trace_digest_sha256, std::string("MID_SESSION_LIVE"));
+
+    struct ExpectSec {
+        uint32_t tag;
+        const std::vector<uint8_t>* pref;
+        const std::vector<uint8_t>* data;
+        bool expect_zero;
+    };
+    const std::vector<uint8_t> empty_pref;
+    const ExpectSec expected[] = {
+        {kSnapSecObjStream,   &empty_pref,   &sec_objs,     false},
+        {kSnapSecSyncState,   &empty_pref,   &sec_sync,     false},
+        {kSnapSecSparseBinds, &empty_pref,   &sec_sprs,     false},
+        {kSnapSecBdaVerify,   &empty_pref,   &sec_bdav,     false},
+        {kSnapSecDsStream,    &empty_pref,   &sec_dscs,     false},
+        {kSnapSecMemChunk,    &memc_pref_nz, &memc_data_nz, false},
+        {kSnapSecMemChunk,    &memc_pref_z,  &memc_data_z,  true},
+        {kSnapSecImgLayouts,  &empty_pref,   &sec_imly,     false},
+        {kSnapSecImgSubres,   &imsr_pref,    &imsr_data,    false},
+        {kSnapSecImgBatch,    &imsb_pref,    &imsb_data,    false},
+        {kSnapSecAsBlob,      &asbl_pref,    &asbl_data,    false},
+        {kSnapSecQueryState,  &empty_pref,   &sec_qury,     false},
+    };
+    bool eof = false;
+    for (const auto& ex : expected) {
+        SnapshotSectionView sv;
+        REQUIRE(r.next_section(sv, eof, &err));
+        CHECK_FALSE(eof);
+        CHECK_EQ(sv.tag, ex.tag);
+        CHECK(sv.prefix == *ex.pref);
+        CHECK_EQ(sv.data_raw_len, ex.data->size());
+        CHECK_EQ(sv.is_all_zero(), ex.expect_zero);
+        if (!ex.expect_zero) CHECK(sv.data == *ex.data);
+    }
+    SnapshotSectionView end_sec;
+    REQUIRE(r.next_section(end_sec, eof, &err));
+    CHECK(eof);
+    CHECK_EQ(end_sec.tag, kSnapSecEnd);
+    r.close();
+
+    // Fail-closed corruption check on MID_SESSION_LIVE snapshot
+    std::vector<uint8_t> raw;
+    {
+        FILE* f = std::fopen(tmp_path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::fseek(f, 0, SEEK_END);
+        raw.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        CHECK_EQ(std::fread(raw.data(), 1u, raw.size(), f), raw.size());
+        std::fclose(f);
+    }
+    raw[raw.size() - 64u] ^= 0x80u;
+    {
+        FILE* f = std::fopen(tmp_path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::fwrite(raw.data(), 1u, raw.size(), f), raw.size());
+        std::fclose(f);
+    }
+    CHECK_FALSE(verify_replay_snapshot_file(tmp_path, vhdr, &err));
+}
+
+TEST_CASE("mid-session SnapshotObjectTracker: O(live) pruning across 1000 idle cycles, handle reuse, and DS compaction") {
+    using namespace smrast::replay;
+
+    SnapshotObjectTracker tr;
+    const uint8_t p_create[4] = {0x11, 0x22, 0x33, 0x44};
+    const uint8_t p_attach[4] = {0x55, 0x66, 0x77, 0x88};
+    const uint8_t p_destroy[4] = {0x99, 0xAA, 0xBB, 0xCC};
+
+    // Establish small live baseline set (survives all 1,000 idle cycles)
+    const uint64_t live_mem   = 0xA001ull;
+    const uint64_t live_buf0  = 0xA002ull;
+    const uint64_t live_buf1  = 0xA003ull; // aliased to same live_mem
+    const uint64_t live_img   = 0xA004ull;
+    const uint64_t live_view  = 0xA005ull;
+    const uint64_t live_samp  = 0xA006ull;
+    const uint64_t live_bview = 0xA007ull;
+    const uint64_t live_as    = 0xA008ull;
+    const uint64_t reused_mod = 0xA009ull;
+    const uint64_t live_pipe  = 0xA00Aull;
+    const uint64_t live_ds    = 0xA00Bull;
+
+    tr.record_create(SnapObjKind::Memory, live_mem, 1u, p_create, sizeof(p_create));
+    tr.record_create(SnapObjKind::Buffer, live_buf0, 2u, p_create, sizeof(p_create));
+    tr.record_attach(SnapObjKind::Buffer, live_buf0, 3u, p_attach, sizeof(p_attach), {{SnapObjKind::Memory, live_mem}});
+    tr.record_create(SnapObjKind::Buffer, live_buf1, 2u, p_create, sizeof(p_create));
+    tr.record_attach(SnapObjKind::Buffer, live_buf1, 3u, p_attach, sizeof(p_attach), {{SnapObjKind::Memory, live_mem}});
+    tr.record_create(SnapObjKind::Image, live_img, 4u, p_create, sizeof(p_create));
+    tr.record_attach(SnapObjKind::Image, live_img, 5u, p_attach, sizeof(p_attach), {{SnapObjKind::Memory, live_mem}});
+    tr.record_create(SnapObjKind::ImageView, live_view, 6u, p_create, sizeof(p_create), {{SnapObjKind::Image, live_img}});
+    tr.record_create(SnapObjKind::Sampler, live_samp, 7u, p_create, sizeof(p_create));
+    tr.record_create(SnapObjKind::BufferView, live_bview, 8u, p_create, sizeof(p_create), {{SnapObjKind::Buffer, live_buf0}});
+    tr.record_create(SnapObjKind::AccelStruct, live_as, 9u, p_create, sizeof(p_create), {{SnapObjKind::Buffer, live_buf1}});
+
+    // Destroyed-but-referenced ShaderModule followed by handle reuse of the EXACT same ID!
+    const uint8_t mod_old_payload[4] = {0x01, 0x02, 0x03, 0x04};
+    const uint8_t mod_new_payload[4] = {0x05, 0x06, 0x07, 0x08};
+    tr.record_create(SnapObjKind::ShaderModule, reused_mod, 10u, mod_old_payload, sizeof(mod_old_payload));
+    tr.record_create(SnapObjKind::Pipeline, live_pipe, 11u, p_create, sizeof(p_create), {{SnapObjKind::ShaderModule, reused_mod}});
+    tr.record_destroy(SnapObjKind::ShaderModule, reused_mod, 12u, p_destroy, sizeof(p_destroy));
+    tr.record_create(SnapObjKind::ShaderModule, reused_mod, 10u, mod_new_payload, sizeof(mod_new_payload));
+
+    tr.record_create(SnapObjKind::DescriptorSet, live_ds, 13u, p_create, sizeof(p_create));
+
+    // 1,000 create/destroy idle cycles mixing unique IDs and reused handle IDs!
+    for (uint64_t cyc = 0ull; cyc < 1000ull; ++cyc) {
+        const uint64_t m_id = (cyc & 1ull) ? 0x5001ull : (0x100000ull + cyc * 8ull + 0ull);
+        const uint64_t b_id = (cyc & 1ull) ? 0x5002ull : (0x100000ull + cyc * 8ull + 1ull);
+        const uint64_t i_id = (cyc & 1ull) ? 0x5003ull : (0x100000ull + cyc * 8ull + 2ull);
+        const uint64_t v_id = (cyc & 1ull) ? 0x5004ull : (0x100000ull + cyc * 8ull + 3ull);
+        const uint64_t s_id = (cyc & 1ull) ? 0x5005ull : (0x100000ull + cyc * 8ull + 4ull);
+        const uint64_t d_id = (cyc & 1ull) ? 0x5006ull : (0x100000ull + cyc * 8ull + 5ull);
+
+        tr.record_create(SnapObjKind::Memory, m_id, 1u, p_create, sizeof(p_create));
+        tr.record_create(SnapObjKind::Buffer, b_id, 2u, p_create, sizeof(p_create));
+        tr.record_attach(SnapObjKind::Buffer, b_id, 3u, p_attach, sizeof(p_attach), {{SnapObjKind::Memory, m_id}});
+        tr.record_create(SnapObjKind::Image, i_id, 4u, p_create, sizeof(p_create));
+        tr.record_attach(SnapObjKind::Image, i_id, 5u, p_attach, sizeof(p_attach), {{SnapObjKind::Memory, m_id}});
+        tr.record_create(SnapObjKind::ImageView, v_id, 6u, p_create, sizeof(p_create), {{SnapObjKind::Image, i_id}});
+        tr.record_create(SnapObjKind::Sampler, s_id, 7u, p_create, sizeof(p_create));
+        tr.record_create(SnapObjKind::DescriptorSet, d_id, 13u, p_create, sizeof(p_create));
+        tr.record_ds_write(d_id, 0u, 0u, SnapDsSlot{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), b_id, 0ull, 256ull});
+        tr.record_ds_write(d_id, 1u, 0u, SnapDsSlot{2u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), s_id, v_id, static_cast<uint64_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+
+        // Destroy transient objects in cycle (leaving zero leaked nodes!)
+        tr.record_destroy(SnapObjKind::DescriptorSet, d_id, 20u, p_destroy, sizeof(p_destroy));
+        tr.record_destroy(SnapObjKind::Sampler, s_id, 21u, p_destroy, sizeof(p_destroy));
+        tr.record_destroy(SnapObjKind::ImageView, v_id, 22u, p_destroy, sizeof(p_destroy));
+        tr.record_destroy(SnapObjKind::Image, i_id, 23u, p_destroy, sizeof(p_destroy));
+        tr.record_destroy(SnapObjKind::Buffer, b_id, 24u, p_destroy, sizeof(p_destroy));
+        tr.record_destroy(SnapObjKind::Memory, m_id, 25u, p_destroy, sizeof(p_destroy));
+    }
+
+    // Strictly O(live) memory: 11 live objects + 1 destroyed-but-referenced ShaderModule = 12 retained nodes!
+    CHECK_EQ(tr.retained_node_count(), 12u);
+    CHECK_EQ(tr.live_count(SnapObjKind::Memory), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::Buffer), 2u);
+    CHECK_EQ(tr.live_count(SnapObjKind::Image), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::ImageView), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::Sampler), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::ShaderModule), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::Pipeline), 1u);
+    CHECK_EQ(tr.live_count(SnapObjKind::DescriptorSet), 1u);
+
+    std::vector<uint8_t> obj_stream;
+    uint64_t emitted_nodes = 0ull;
+    tr.build_compacted_object_stream(obj_stream, &emitted_nodes);
+    CHECK_EQ(emitted_nodes, 12ull);
+    CHECK_FALSE(obj_stream.empty());
+
+    // Populate live_ds with 5 live slots + 5 dead slots (dead buf, dead view, dead sampler, dead bview, dead AS)
+    tr.record_ds_write(live_ds, 0u, 0u, SnapDsSlot{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), live_buf0, 0ull, 256ull});
+    tr.record_ds_write(live_ds, 0u, 1u, SnapDsSlot{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), 0xDEAD01ull, 0ull, 256ull});
+    tr.record_ds_write(live_ds, 1u, 0u, SnapDsSlot{2u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), live_samp, live_view, static_cast<uint64_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+    tr.record_ds_write(live_ds, 1u, 1u, SnapDsSlot{2u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), live_samp, 0xDEAD02ull, static_cast<uint64_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+    tr.record_ds_write(live_ds, 1u, 2u, SnapDsSlot{2u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), 0xDEAD03ull, live_view, static_cast<uint64_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+    tr.record_ds_write(live_ds, 2u, 0u, SnapDsSlot{3u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER), live_bview, 0ull, 0ull});
+    tr.record_ds_write(live_ds, 2u, 1u, SnapDsSlot{3u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER), 0xDEAD04ull, 0ull, 0ull});
+    tr.record_ds_write(live_ds, 3u, 0u, SnapDsSlot{4u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR), live_as, 0ull, 0ull});
+    tr.record_ds_write(live_ds, 3u, 1u, SnapDsSlot{4u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR), 0xDEAD05ull, 0ull, 0ull});
+    tr.record_ds_write(live_ds, 4u, 0u, SnapDsSlot{1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), live_buf1, 65536ull, 4096ull});
+
+    std::vector<uint8_t> ds_stream;
+    uint64_t live_slots = 0ull, pruned_slots = 0ull;
+    tr.build_compacted_ds_stream(
+        ds_stream,
+        {live_buf0, live_buf1},
+        {live_view},
+        {live_samp},
+        {live_bview},
+        {live_as},
+        &live_slots,
+        &pruned_slots);
+    CHECK_EQ(live_slots, 5ull);
+    CHECK_EQ(pruned_slots, 5ull);
+    CHECK_FALSE(ds_stream.empty());
+}
+
+TEST_CASE("mid-session ImageLayoutTracker: separate depth/stencil, mip ranges, array layers, and render pass finalLayout") {
+    using namespace smrast::replay;
+
+    ImageLayoutTracker tr;
+    const VkImage ds_img = reinterpret_cast<VkImage>(0x20001000ull);
+    const VkImage mip_img = reinterpret_cast<VkImage>(0x20002000ull);
+    const VkImage sc_img = reinterpret_cast<VkImage>(0x20003000ull);
+
+    // 1. Combined whole transition, then separate depth-only whole transition preserves stencil layout!
+    tr.set_range(ds_img,
+                 VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS},
+                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 4u, 32u);
+    tr.set_range(ds_img,
+                 VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS},
+                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, 4u, 32u);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 0u, 2u, 25u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 1u, 2u, 25u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+    // 2. Partial mip + >8 array-layer separate stencil transition
+    tr.set_range(ds_img,
+                 VkImageSubresourceRange{VK_IMAGE_ASPECT_STENCIL_BIT, 1u, 2u, 16u, 12u},
+                 VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, 4u, 32u);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 1u, 1u, 16u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 1u, 2u, 27u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 1u, 0u, 16u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 0u, 1u, 20u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+
+    // 3. Render pass finalLayout on partial mip/layer subset of combined depth/stencil updates BOTH aspects
+    tr.set_range(ds_img,
+                 VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1u, 1u, 20u, 1u},
+                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 4u, 32u);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 0u, 1u, 20u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres_aspect(ds_img, 1u, 1u, 20u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+    // 4. Mipmapped texture: mip 0..1 SHADER_READ_ONLY, mip 2..4 TRANSFER_DST via VK_REMAINING_MIP_LEVELS
+    tr.set_range(mip_img, VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 2u, 0u, 1u},
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 5u, 1u);
+    tr.set_range(mip_img, VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 2u, VK_REMAINING_MIP_LEVELS, 0u, 1u},
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 5u, 1u);
+    CHECK_EQ(tr.get_subres(mip_img, 0u, 0u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres(mip_img, 1u, 0u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK_EQ(tr.get_subres(mip_img, 2u, 0u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    CHECK_EQ(tr.get_subres(mip_img, 4u, 0u, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+    // 5. Render pass finalLayout -> PRESENT_SRC_KHR and erase/handle-reuse safety
+    tr.set_range(sc_img, VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u},
+                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 1u, 1u);
+    CHECK_EQ(tr.get_whole(sc_img, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    tr.erase(sc_img);
+    CHECK_FALSE(tr.has_non_undefined(sc_img));
+    CHECK_EQ(tr.get_whole(sc_img, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_UNDEFINED);
+}
