@@ -226,7 +226,21 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
     bool has_war_exec = false;
     for (uint32_t i = 0; i < di->memoryBarrierCount; ++i) {
         const auto& bm = di->pMemoryBarriers[i];
-        if (!kNoBar2RarOpt && (bm.srcAccessMask != 0ULL || bm.dstAccessMask != 0ULL) &&
+        constexpr VkAccessFlags2 kCrossDomainRead2 =
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT |
+            VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+            VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+        constexpr VkPipelineStageFlags2 kCrossDomainStage2 =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+        const bool is_chained_vis =
+            ((bm.dstAccessMask & kCrossDomainRead2) != 0ULL) ||
+            ((bm.dstStageMask & kCrossDomainStage2) != 0ULL);
+        if (!kNoBar2RarOpt && !is_chained_vis && (bm.srcAccessMask != 0ULL || bm.dstAccessMask != 0ULL) &&
             (bm.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
             if ((bm.dstAccessMask & kAnyWriteAccess2) == 0ULL) continue;
             srcS |= sanitize_stage2_to_stage1(bm.srcStageMask);
@@ -234,7 +248,19 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
             has_war_exec = true;
             continue;
         }
-        VkAccessFlags sa = sanitize_access_mask2(bm.srcAccessMask);
+        VkAccessFlags sa_extra = 0u;
+        if (is_chained_vis && (bm.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
+            const uint8_t req_dst_bits = sm_vk_to_stage_bits(sanitize_stage2_to_stage1(bm.dstStageMask));
+            if (scb->barriers.comp_for(req_dst_bits)) {
+                srcS |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                sa_extra |= VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            if (scb->barriers.xfer_for(req_dst_bits)) {
+                srcS |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                sa_extra |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+        }
+        VkAccessFlags sa = sanitize_access_mask2(bm.srcAccessMask) | sa_extra;
         VkAccessFlags da = sanitize_access_mask2(bm.dstAccessMask);
         srcS |= sanitize_stage2_to_stage1(bm.srcStageMask);
         dstS |= sanitize_stage2_to_stage1(bm.dstStageMask);
@@ -246,7 +272,21 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
         const auto& b = di->pBufferMemoryBarriers[i];
         auto* sb = from_h<SmBuffer>(b.buffer);
         if (!sb || !sb->real_buf) continue;
-        if (!kNoBar2RarOpt && (b.srcAccessMask != 0ULL || b.dstAccessMask != 0ULL) &&
+        constexpr VkAccessFlags2 kCrossDomainReadB2 =
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT |
+            VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+            VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+        constexpr VkPipelineStageFlags2 kCrossDomainStageB2 =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+        const bool is_chained_vis_b =
+            ((b.dstAccessMask & kCrossDomainReadB2) != 0ULL) ||
+            ((b.dstStageMask & kCrossDomainStageB2) != 0ULL);
+        if (!kNoBar2RarOpt && !is_chained_vis_b && (b.srcAccessMask != 0ULL || b.dstAccessMask != 0ULL) &&
             (b.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
             if ((b.dstAccessMask & kAnyWriteAccess2) == 0ULL) continue;
             srcS |= sanitize_stage2_to_stage1(b.srcStageMask);
@@ -254,7 +294,19 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
             has_war_exec = true;
             continue;
         }
-        VkAccessFlags sa = sanitize_access_mask2(b.srcAccessMask);
+        VkAccessFlags sa_extra_b = 0u;
+        if (is_chained_vis_b && (b.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
+            const uint8_t req_dst_bits = sm_vk_to_stage_bits(sanitize_stage2_to_stage1(b.dstStageMask));
+            if (scb->barriers.comp_for(req_dst_bits)) {
+                srcS |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                sa_extra_b |= VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            if (scb->barriers.xfer_for(req_dst_bits)) {
+                srcS |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                sa_extra_b |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+        }
+        VkAccessFlags sa = sanitize_access_mask2(b.srcAccessMask) | sa_extra_b;
         VkAccessFlags da = sanitize_access_mask2(b.dstAccessMask);
         srcS |= sanitize_stage2_to_stage1(b.srcStageMask);
         dstS |= sanitize_stage2_to_stage1(b.dstStageMask);
@@ -385,7 +437,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
     VkBufferMemoryBarrier* bbs_ptr = bbs_heap.empty() ? bbs_stk : bbs_heap.data();
     VkImageMemoryBarrier* ibs_ptr = ibs_heap.empty() ? ibs_stk : ibs_heap.data();
     if (n_mbs == 0u && n_bbs == 0u && n_ibs == 0u && !need_lin_mb && !has_war_exec) return;
-    if (scb->barriers.comp_emulated_xfer && (srcS & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u) {
+    if (scb->barriers.comp_emulated_xfer && (srcS & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0u) {
         srcS |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         for (uint32_t i = 0; i < n_mbs; ++i)
             if (mbs_ptr[i].srcAccessMask & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
@@ -569,6 +621,22 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
         }
         if (has_dag_segs) {
             VkResult r = sm_dag_execute_submit2(q, count, submits, fence);
+            if (r == VK_SUCCESS) {
+                VkSemaphore tl_s = VK_NULL_HANDLE; uint64_t tl_v = 0ull;
+                for (uint32_t si = count; si > 0u && !tl_s; --si) {
+                    const auto& sb = submits[si - 1u];
+                    for (uint32_t k = 0u; k < sb.signalSemaphoreInfoCount && sb.pSignalSemaphoreInfos; ++k) {
+                        if (sb.pSignalSemaphoreInfos[k].semaphore && sb.pSignalSemaphoreInfos[k].value > 0ull) {
+                            tl_s = sb.pSignalSemaphoreInfos[k].semaphore; tl_v = sb.pSignalSemaphoreInfos[k].value;
+                        }
+                    }
+                }
+                sm_rings_record_submit(q->dev, q, fence, tl_s, tl_v);
+                if (__builtin_expect(sm_config().ring_strict && sm_rings_any_overflow(q->dev), 0)) {
+                    sm_rings_print_summary(q->dev);
+                    r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+            }
             if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
             sm_xray_on_submit(q);
             return r;
@@ -1044,7 +1112,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
         san_src |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         san_dst |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
-    if (scb->barriers.comp_emulated_xfer && (san_src & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u) {
+    if (scb->barriers.comp_emulated_xfer && (san_src & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0u) {
         san_src |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         for (auto& m : mmb) if (m.srcAccessMask & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) m.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
         for (auto& b : mbb) if (b.srcAccessMask & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) b.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;

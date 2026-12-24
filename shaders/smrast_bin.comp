@@ -1409,7 +1409,7 @@ void main() {
     }
 
     // Legacy single-draw / small-coop / fused-quad path
-    g_draw_id12 = (pc.flags >> 20u) & 0xFFu;
+    g_draw_id12 = ((pc.flags >> 21u) & 0x7Fu) | (((pc.flags >> 30u) & 3u) << 7u);
     g_clear_prestart = false;
     const bool fused_quad = (SM_BIN_MODE == 3u);
     bool small_coop = (SM_BIN_MODE == 0u) && ((pc.flags & 65536u) != 0u);

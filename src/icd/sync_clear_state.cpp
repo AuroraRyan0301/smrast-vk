@@ -8,6 +8,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDe
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (scb->rp_buckets_deferred) {
         scb->rp_buckets_deferred = false;
         if (g_sm_prof_en) g_sm_prof.wave_xrp_cpy.fetch_add(1, std::memory_order_relaxed);
@@ -32,6 +33,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer b, Vk
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (scb->rp_buckets_deferred) {
         scb->rp_buckets_deferred = false;
         if (g_sm_prof_en) g_sm_prof.wave_xrp_cpy.fetch_add(1, std::memory_order_relaxed);
@@ -58,6 +60,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdClearColorImage(VkCommandBuffer cb, VkImage i, 
         scb->sec_cmds.push_back(std::move(cmd));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     auto* img = from_h<SmImage>(i);
     sm_wave_flush_if_img(scb, img);
@@ -97,6 +100,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdClearDepthStencilImage(VkCommandBuffer cb, VkIm
         scb->sec_cmds.push_back(std::move(cmd));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     auto* img = from_h<SmImage>(i);
     sm_wave_flush_if_img(scb, img);
@@ -139,6 +143,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBlitImage(
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     if (g_sm_prof_en) g_sm_prof.blits.fetch_add(1, std::memory_order_relaxed);
     auto* dev = scb->dev;
