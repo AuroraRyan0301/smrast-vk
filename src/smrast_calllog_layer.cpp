@@ -175,6 +175,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(AcquireNextImageKHR); LD(AcquireNextImage2KHR); LD(QueuePresentKHR);
 #ifdef VK_KHR_present_wait
     LD(WaitForPresentKHR);
+    dd->WaitForPresent2KHR = gdpa(*dev, "vkWaitForPresent2KHR");
+    dd->AcquireFullScreenExclusiveModeEXT = gdpa(*dev, "vkAcquireFullScreenExclusiveModeEXT");
+    dd->ReleaseFullScreenExclusiveModeEXT = gdpa(*dev, "vkReleaseFullScreenExclusiveModeEXT");
 #endif
 #ifdef VK_EXT_swapchain_maintenance1
     LD(ReleaseSwapchainImagesEXT);
@@ -244,6 +247,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(CmdDispatch); LD(CmdDispatchIndirect);
     LD(CmdBeginRenderPass); LD(CmdBeginRenderPass2); LD(CmdBeginRenderPass2KHR);
     LD(CmdEndRenderPass); LD(CmdEndRenderPass2); LD(CmdEndRenderPass2KHR);
+    LD(CmdNextSubpass); LD(CmdNextSubpass2); LD(CmdNextSubpass2KHR);
     LD(CmdBeginRendering); LD(CmdBeginRenderingKHR); LD(CmdEndRendering); LD(CmdEndRenderingKHR);
     LD(CmdCopyBuffer); LD(CmdCopyBuffer2); LD(CmdCopyBuffer2KHR);
     LD(CmdCopyBufferToImage); LD(CmdCopyBufferToImage2); LD(CmdCopyBufferToImage2KHR);
@@ -624,6 +628,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(AcquireNextImageKHR); HK(AcquireNextImage2KHR); HK(QueuePresentKHR);
 #ifdef VK_KHR_present_wait
     HK(WaitForPresentKHR);
+    HK(WaitForPresent2KHR);
+    HK(AcquireFullScreenExclusiveModeEXT);
+    HK(ReleaseFullScreenExclusiveModeEXT);
 #endif
 #ifdef VK_EXT_swapchain_maintenance1
     HK(ReleaseSwapchainImagesEXT);
@@ -693,6 +700,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(CmdDispatch); HK(CmdDispatchIndirect);
     HK(CmdBeginRenderPass); HK(CmdBeginRenderPass2); HK(CmdBeginRenderPass2KHR);
     HK(CmdEndRenderPass); HK(CmdEndRenderPass2); HK(CmdEndRenderPass2KHR);
+    HK(CmdNextSubpass); HK(CmdNextSubpass2); HK(CmdNextSubpass2KHR);
     HK(CmdBeginRendering); HK(CmdBeginRenderingKHR); HK(CmdEndRendering); HK(CmdEndRenderingKHR);
     HK(CmdCopyBuffer); HK(CmdCopyBuffer2); HK(CmdCopyBuffer2KHR);
     HK(CmdCopyBufferToImage); HK(CmdCopyBufferToImage2); HK(CmdCopyBufferToImage2KHR);

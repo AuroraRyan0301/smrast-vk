@@ -23,7 +23,9 @@ struct SmSecCmd {
         TRACE_RAYS, TRACE_RAYS_IND, TRACE_RAYS_IND2, SET_RT_STACK_SIZE,
         BUILD_MICROMAP,
         // v4.0.1: EDS3 RasterizationSamples & EDS2 PatchControlPoints (append-only!)
-        SET_RAST_SAMPLES, SET_PATCH_CP
+        SET_RAST_SAMPLES, SET_PATCH_CP,
+        // v4.0.2: Multi-subpass render pass transitions (append-only!)
+        NEXT_SUBPASS
     } type;
     uint32_t u[8] = {0};
     int32_t  i[4] = {0};

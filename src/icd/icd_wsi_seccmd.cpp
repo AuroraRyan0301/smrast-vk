@@ -838,8 +838,9 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuff
 }
 
 extern void sm_flush_layered_stack(SmCommandBuffer* scb);
-VKAPI_ATTR void VKAPI_CALL sm_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents) {
+VKAPI_ATTR void VKAPI_CALL sm_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents contents) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::NEXT_SUBPASS; c.u[0] = (uint32_t)contents; scb->sec_cmds.push_back(std::move(c)); return; }
     sm_flush_layered_stack(scb);
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
@@ -990,6 +991,8 @@ void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSecCmd>& c
             }
             case SmSecCmd::END_RP:
                 sm_CmdEndRenderPass(pcb); break;
+            case SmSecCmd::NEXT_SUBPASS:
+                sm_CmdNextSubpass(pcb, (VkSubpassContents)c.u[0]); break;
             case SmSecCmd::COPY_BUF_TO_IMG:
                 sm_CmdCopyBufferToImage(pcb, (VkBuffer)(uintptr_t)c.h[0], (VkImage)(uintptr_t)c.h[1],
                     (VkImageLayout)c.u[0], c.u[1], reinterpret_cast<const VkBufferImageCopy*>(c.blob.data())); break;

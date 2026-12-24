@@ -136,7 +136,7 @@ struct VkDeviceCtx {
 #endif
     SM_DECL_VK(CmdBeginConditionalRenderingEXT); SM_DECL_VK(CmdEndConditionalRenderingEXT);
     SM_DECL_VK(CmdDispatch); SM_DECL_VK(CmdDispatchIndirect);
-    SM_DECL_VK(CmdBeginRenderPass); SM_DECL_VK(CmdEndRenderPass);
+    SM_DECL_VK(CmdBeginRenderPass); SM_DECL_VK(CmdEndRenderPass); SM_DECL_VK(CmdNextSubpass);
     SM_DECL_VK(CmdBeginRendering); SM_DECL_VK(CmdEndRendering);
     SM_DECL_VK(CmdPipelineBarrier); SM_DECL_VK(CmdPipelineBarrier2);
     SM_DECL_VK(CmdCopyBuffer); SM_DECL_VK(CmdCopyBufferToImage);

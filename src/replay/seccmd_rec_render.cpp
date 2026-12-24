@@ -213,6 +213,13 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 if (__builtin_expect(tap_on, 0)) tap_frame.in_rp = false;
                 break;
             }
+            case SmSecCmd::NEXT_SUBPASS: {
+                if (__builtin_expect(tap_id, 0)) break; // ID pass uses a single-subpass replacement RP
+                if (ctx.in_any_rp && CmdNextSubpass) {
+                    CmdNextSubpass(cb, VK_SUBPASS_CONTENTS_INLINE);
+                }
+                break;
+            }
             case SmSecCmd::BEGIN_REND: {
                 ctx.in_any_rp = true;
                 if (CmdBeginRendering && cmd.blob_size() >= sizeof(VkRenderingInfo)) {

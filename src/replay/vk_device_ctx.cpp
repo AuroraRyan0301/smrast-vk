@@ -693,7 +693,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
     LOAD_D(CmdBeginConditionalRenderingEXT); LOAD_D(CmdEndConditionalRenderingEXT);
     LOAD_D(CmdDispatch); LOAD_D(CmdDispatchIndirect);
-    LOAD_D(CmdBeginRenderPass); LOAD_D(CmdEndRenderPass);
+    LOAD_D(CmdBeginRenderPass); LOAD_D(CmdEndRenderPass); LOAD_D(CmdNextSubpass);
     LOAD_D(CmdBeginRendering); LOAD_D(CmdEndRendering);
     if (!CmdBeginRendering) CmdBeginRendering = (PFN_vkCmdBeginRendering)gdpa(dev, "vkCmdBeginRenderingKHR");
     if (!CmdEndRendering) CmdEndRendering = (PFN_vkCmdEndRendering)gdpa(dev, "vkCmdEndRenderingKHR");
