@@ -473,25 +473,32 @@ struct LiveDumpRule {
     uint64_t every = 0;
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     void parse(const char* s) {
+        enabled = false; all = false; every = 0; ranges.clear();
         if (!s || !*s) return;
-        enabled = true;
-        if (strcmp(s, "all") == 0) { all = true; return; }
-        if (strncmp(s, "every:", 6) == 0) { every = (uint64_t)std::max(1, atoi(s + 6)); return; }
+        if (strcmp(s, "0") == 0 || strcasecmp(s, "off") == 0 ||
+            strcasecmp(s, "false") == 0 || strcasecmp(s, "none") == 0) {
+            return;
+        }
+        if (strcasecmp(s, "all") == 0) { enabled = true; all = true; return; }
+        if (strncmp(s, "every:", 6) == 0) { enabled = true; every = (uint64_t)std::max(1, atoi(s + 6)); return; }
         const char* p = s;
         while (*p) {
             while (*p == ',' || *p == ' ') ++p;
             if (!*p) break;
             char* endp = nullptr;
             uint64_t a = strtoull(p, &endp, 10);
+            if (!endp || endp == p) break;
             uint64_t b = a;
-            if (endp && *endp == '-') {
-                b = strtoull(endp + 1, &endp, 10);
+            if (*endp == '-') {
+                char* endp2 = nullptr;
+                b = strtoull(endp + 1, &endp2, 10);
+                if (endp2 && endp2 > endp + 1) endp = endp2;
             }
             if (b < a) std::swap(a, b);
             ranges.push_back({a, b});
-            if (!endp || endp == p) break;
             p = endp;
         }
+        enabled = !ranges.empty();
     }
     bool match(uint64_t fid) const {
         if (!enabled) return false;

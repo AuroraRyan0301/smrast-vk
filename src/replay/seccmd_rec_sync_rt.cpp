@@ -840,6 +840,13 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
             case SmSecCmd::TRACE_RAYS: {
+                if (!ctx.has_rt_pipe_bound) {
+                    static uint32_t s_unb_rt_warn = 0u;
+                    if (s_unb_rt_warn++ < 4u) {
+                        std::fprintf(stderr, "[replay] WARN: skipping TRACE_RAYS with no bound RT pipeline\n");
+                    }
+                    break;
+                }
                 if (has_rt_pipe && CmdTraceRaysKHR && cmd.blob_size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
                     VkStridedDeviceAddressRegionKHR regs[4];
                     std::memcpy(regs, cmd.blob_data(), sizeof(regs));
@@ -854,6 +861,13 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 break;
             }
             case SmSecCmd::TRACE_RAYS_IND: {
+                if (!ctx.has_rt_pipe_bound) {
+                    static uint32_t s_unb_rt_ind_warn = 0u;
+                    if (s_unb_rt_ind_warn++ < 4u) {
+                        std::fprintf(stderr, "[replay] WARN: skipping TRACE_RAYS_IND with no bound RT pipeline\n");
+                    }
+                    break;
+                }
                 if (has_rt_pipe && CmdTraceRaysIndirectKHR && cmd.blob_size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
                     VkStridedDeviceAddressRegionKHR regs[4];
                     std::memcpy(regs, cmd.blob_data(), sizeof(regs));
@@ -871,7 +885,14 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
             }
 #ifdef VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME
             case SmSecCmd::TRACE_RAYS_IND2: {
-                if (has_rt_pipe && has_rt_maint1 && CmdTraceRaysIndirect2KHR) {
+                if (!ctx.has_rt_pipe_bound) {
+                    static uint32_t s_unb_rt_ind2_warn = 0u;
+                    if (s_unb_rt_ind2_warn++ < 4u) {
+                        std::fprintf(stderr, "[replay] WARN: skipping TRACE_RAYS_IND2 with no bound RT pipeline\n");
+                    }
+                    break;
+                }
+                if (has_rt_pipe && has_rt_trace_ind2 && CmdTraceRaysIndirect2KHR) {
                     uint64_t ia = bda_reloc.translate_addr(cmd.off[0]);
                     CmdTraceRaysIndirect2KHR(cb, ia);
                     stat_trace_rays++;
@@ -880,7 +901,9 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
             }
 #endif
             case SmSecCmd::SET_RT_STACK_SIZE:
-                if (has_rt_pipe && CmdSetRayTracingPipelineStackSizeKHR) CmdSetRayTracingPipelineStackSizeKHR(cb, cmd.u[0]);
+                if (ctx.has_rt_pipe_bound && has_rt_pipe && CmdSetRayTracingPipelineStackSizeKHR) {
+                    CmdSetRayTracingPipelineStackSizeKHR(cb, cmd.u[0]);
+                }
                 break;
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME

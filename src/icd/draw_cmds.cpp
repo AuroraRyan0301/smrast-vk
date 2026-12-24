@@ -131,6 +131,9 @@ void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize offset
                         fi.vs_tmp.vtx_offsets[b]    = (uint32_t)scb->vtx_offsets[b];
                         fi.vs_tmp.vtx_offsets_hi[b] = (uint32_t)scb->vtx_offsets[b + 4u];
                     }
+                    if (__builtin_expect((fi.pipe->used_vb_mask & 0xFF00u) != 0u, 0)) {
+                        for (uint32_t b = 0; b < 8u; ++b) fi.vs_tmp.vtx_offsets_ext[b] = (uint32_t)scb->vtx_offsets[b + 8u];
+                    }
                     fi.vtx_off_dirty = false;
                 }
                 if (fi.idx_off_dirty) {
@@ -156,6 +159,8 @@ void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize offset
                         fi.vs_tmp.vs_pad2[1] = 0u;
                         auto* dst_ubo = reinterpret_cast<SmVsParamsUBO*>(ubo_base + (size_t)slot * sizeof(SmVsParamsUBO));
                         memcpy(dst_ubo, &fi.vs_tmp, ubo_copy_sz);
+                        if (__builtin_expect((fi.pipe->used_vb_mask & 0xFF00u) != 0u, 0))
+                            memcpy(&dst_ubo->vtx_offsets_ext, &fi.vs_tmp.vtx_offsets_ext, 16u * sizeof(uint32_t));
                         B.draws.push_back(fi.bd_tmpl);
                         SmBatchedDraw& bd = B.draws.back();
                         bd.vs_slot            = slot;

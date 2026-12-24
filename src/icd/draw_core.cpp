@@ -1405,6 +1405,9 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                     scb->fast_ind.vs_tmp.vtx_offsets[b]    = (uint32_t)scb->vtx_offsets[b];
                     scb->fast_ind.vs_tmp.vtx_offsets_hi[b] = (uint32_t)scb->vtx_offsets[b + 4u];
                 }
+                if (__builtin_expect((pipe->used_vb_mask & 0xFF00u) != 0u, 0)) {
+                    for (uint32_t b = 0; b < 8u; ++b) scb->fast_ind.vs_tmp.vtx_offsets_ext[b] = (uint32_t)scb->vtx_offsets[b + 8u];
+                }
                 scb->fast_ind.vtx_off_dirty = false;
             }
             if (scb->fast_ind.idx_off_dirty) {
@@ -1424,6 +1427,8 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             scb->fast_ind.vs_tmp.vs_pad2[1] = 0u;
             auto* dst_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + slot * sizeof(SmVsParamsUBO));
             memcpy(dst_ubo, &scb->fast_ind.vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + 2u * sizeof(uint32_t));
+            if (__builtin_expect((pipe->used_vb_mask & 0xFF00u) != 0u, 0))
+                memcpy(&dst_ubo->vtx_offsets_ext, &scb->fast_ind.vs_tmp.vtx_offsets_ext, 16u * sizeof(uint32_t));
             B.draws.push_back(scb->fast_ind.bd_tmpl);
             SmBatchedDraw& bd = B.draws.back();
             bd.vs_slot     = slot;

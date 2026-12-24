@@ -91,6 +91,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
             vsi.v_slot_fences.push_back(fn);
         }
         if (ok) {
+            // Cleanly wait on retired virtual oldSwapchain fences before handing out new swapchain
+            if (ci->oldSwapchain != VK_NULL_HANDLE && dd->WaitForFences) {
+                std::vector<VkFence> old_fences;
+                {
+                    std::lock_guard<std::mutex> lk(dd->res_mtx);
+                    auto oit = dd->swapchains.find(ci->oldSwapchain);
+                    if (oit != dd->swapchains.end() && oit->second.is_virtual) {
+                        old_fences = oit->second.v_slot_fences;
+                    }
+                }
+                if (!old_fences.empty()) {
+                    dd->WaitForFences(d, (uint32_t)old_fences.size(), old_fences.data(), VK_TRUE, 5000000000ULL);
+                }
+            }
             uint64_t* tag = new uint64_t(0x534D575356495254ull);
             VkSwapchainKHR vsc = reinterpret_cast<VkSwapchainKHR>(tag);
             *out = vsc;
@@ -324,6 +338,57 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForPresentKHR(
     return dd->WaitForPresentKHR ? dd->WaitForPresentKHR(d, sc, presentId, timeout) : VK_SUCCESS;
 }
 #endif
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForPresent2KHR(
+    VkDevice d, VkSwapchainKHR sc, const SmPresentWait2InfoKHR* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi && info) {
+        bool is_virt = false;
+        VkFence wait_fn = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(sc);
+            if (it != dd->swapchains.end() && it->second.is_virtual) {
+                is_virt = true;
+                auto pit = it->second.v_pid_to_slot.find(info->presentId);
+                if (pit != it->second.v_pid_to_slot.end() && pit->second < it->second.v_slot_fences.size()) {
+                    wait_fn = it->second.v_slot_fences[pit->second];
+                }
+            }
+        }
+        if (is_virt) {
+            if (wait_fn && dd->WaitForFences) return dd->WaitForFences(d, 1u, &wait_fn, VK_TRUE, info->timeout);
+            return VK_SUCCESS;
+        }
+    }
+    using PfnWfp2 = VkResult (VKAPI_PTR *)(VkDevice, VkSwapchainKHR, const SmPresentWait2InfoKHR*);
+    return dd->WaitForPresent2KHR ? reinterpret_cast<PfnWfp2>(dd->WaitForPresent2KHR)(d, sc, info) : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireFullScreenExclusiveModeEXT(VkDevice d, VkSwapchainKHR sc) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(sc);
+        if (it != dd->swapchains.end() && it->second.is_virtual) return VK_SUCCESS;
+    }
+    using PfnFse = VkResult (VKAPI_PTR *)(VkDevice, VkSwapchainKHR);
+    return dd->AcquireFullScreenExclusiveModeEXT ? reinterpret_cast<PfnFse>(dd->AcquireFullScreenExclusiveModeEXT)(d, sc) : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_ReleaseFullScreenExclusiveModeEXT(VkDevice d, VkSwapchainKHR sc) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(sc);
+        if (it != dd->swapchains.end() && it->second.is_virtual) return VK_SUCCESS;
+    }
+    using PfnFse = VkResult (VKAPI_PTR *)(VkDevice, VkSwapchainKHR);
+    return dd->ReleaseFullScreenExclusiveModeEXT ? reinterpret_cast<PfnFse>(dd->ReleaseFullScreenExclusiveModeEXT)(d, sc) : VK_SUCCESS;
+}
 
 #ifdef VK_EXT_swapchain_maintenance1
 VKAPI_ATTR VkResult VKAPI_CALL hk_ReleaseSwapchainImagesEXT(

@@ -444,6 +444,18 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass2KHR(VkCommandBuffer cb, const VkS
     REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c)); REC_END()
     dd->CmdEndRenderPass2KHR(cb, ei);
 }
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents sc) {
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::NEXT_SUBPASS; c.u[0] = (uint32_t)sc; rec->cmds.push_back(std::move(c)); REC_END()
+    dd->CmdNextSubpass(cb, sc);
+}
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass2(VkCommandBuffer cb, const VkSubpassBeginInfo* sbi, const VkSubpassEndInfo* sei) {
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::NEXT_SUBPASS; c.u[0] = sbi ? (uint32_t)sbi->contents : 0u; rec->cmds.push_back(std::move(c)); REC_END()
+    dd->CmdNextSubpass2(cb, sbi, sei);
+}
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass2KHR(VkCommandBuffer cb, const VkSubpassBeginInfo* sbi, const VkSubpassEndInfo* sei) {
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::NEXT_SUBPASS; c.u[0] = sbi ? (uint32_t)sbi->contents : 0u; rec->cmds.push_back(std::move(c)); REC_END()
+    dd->CmdNextSubpass2KHR(cb, sbi, sei);
+}
 
 static void do_BeginRendering(PFN_vkCmdBeginRendering fn, VkCommandBuffer cb, const VkRenderingInfo* ri) {
     REC_BEGIN(cb)

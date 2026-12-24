@@ -45,17 +45,36 @@ void SmWriteCoalescer::on_alloc_mem(uint64_t mem_id, uint64_t size_bytes) {
     sh.known_valid.clear();
     sh.valid_tag = 1u;
     sh.has_valid_since_inv = false;
+    sh.in_valid_gpu_list = false;
     sh.dirty_ivs.clear();
     sh.is_dirty = false;
 }
 
 void SmWriteCoalescer::on_free_mem(uint64_t mem_id) {
+    gpu_writable_mems_.erase(mem_id);
     auto it = mems_.find(mem_id);
     if (it != mems_.end()) {
         if (it->second.is_dirty) {
             dirty_mems_.erase(std::remove(dirty_mems_.begin(), dirty_mems_.end(), mem_id), dirty_mems_.end());
         }
         mems_.erase(it);
+    }
+}
+
+void SmWriteCoalescer::mark_has_valid(uint64_t mem_id, MemShadow& sh) {
+    sh.has_valid_since_inv = true;
+    if (!sh.in_valid_gpu_list && gpu_writable_mems_.count(mem_id) != 0u) {
+        sh.in_valid_gpu_list = true;
+        valid_gpu_mems_.push_back(mem_id);
+    }
+}
+
+void SmWriteCoalescer::mark_gpu_writable(uint64_t mem_id) {
+    if (!gpu_writable_mems_.insert(mem_id).second) return;
+    auto it = mems_.find(mem_id);
+    if (it != mems_.end() && it->second.has_valid_since_inv && !it->second.in_valid_gpu_list) {
+        it->second.in_valid_gpu_list = true;
+        valid_gpu_mems_.push_back(mem_id);
     }
 }
 
@@ -76,8 +95,9 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
-        sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
-        sh.has_valid_since_inv = true;
+        const uint8_t init_valid = sh.untracked_external ? 0u : sh.valid_tag;
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), init_valid);
+        if (!sh.untracked_external) mark_has_valid(mem_id, sh);
     }
 
     uint8_t* dst = sh.staging.data() + off;
@@ -116,12 +136,11 @@ void SmWriteCoalescer::apply_external_committed_write(uint64_t mem_id, uint64_t 
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
         sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
-        sh.has_valid_since_inv = true;
     }
     std::memcpy(sh.committed.data() + off, data, len);
     std::memcpy(sh.staging.data() + off, data, len);
     std::memset(sh.known_valid.data() + off, sh.valid_tag, len);
-    sh.has_valid_since_inv = true;
+    mark_has_valid(mem_id, sh);
 }
 
 void SmWriteCoalescer::invalidate_gpu_write(uint64_t mem_id, uint64_t off, uint64_t len) {
@@ -147,6 +166,36 @@ void SmWriteCoalescer::invalidate_all_gpu_writes(uint64_t mem_id) {
         sh.valid_tag = 1u;
     }
     sh.has_valid_since_inv = false;
+}
+
+void SmWriteCoalescer::mark_untracked_external(uint64_t mem_id) {
+    auto& sh = mems_[mem_id];
+    sh.untracked_external = true;
+    invalidate_all_gpu_writes(mem_id);
+}
+
+bool SmWriteCoalescer::is_untracked_external(uint64_t mem_id) const {
+    auto it = mems_.find(mem_id);
+    return it != mems_.end() && it->second.untracked_external;
+}
+
+void SmWriteCoalescer::invalidate_all_gpu_writable() {
+    if (valid_gpu_mems_.empty()) return;
+    for (uint64_t mid : valid_gpu_mems_) {
+        auto it = mems_.find(mid);
+        if (it == mems_.end()) continue;
+        MemShadow& sh = it->second;
+        sh.in_valid_gpu_list = false;
+        if (sh.known_valid.empty() || !sh.has_valid_since_inv) continue;
+        if (sh.valid_tag < 255u) {
+            sh.valid_tag++;
+        } else {
+            std::memset(sh.known_valid.data(), 0u, sh.known_valid.size());
+            sh.valid_tag = 1u;
+        }
+        sh.has_valid_since_inv = false;
+    }
+    valid_gpu_mems_.clear();
 }
 
 bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_batch) {
@@ -284,7 +333,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
             sh.committed.resize(static_cast<size_t>(max_end), 0u);
             sh.staging.resize(static_cast<size_t>(max_end), 0u);
             sh.known_valid.resize(static_cast<size_t>(max_end), cur_tag);
-            sh.has_valid_since_inv = true;
+            mark_has_valid(mid, sh);
         }
         (void)any_unknown_in_mem;
 
@@ -391,7 +440,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
             std::memcpy(com + iv.first, stg + iv.first, static_cast<size_t>(iv.second - iv.first));
             std::memset(kvp + iv.first, sh.valid_tag, static_cast<size_t>(iv.second - iv.first));
         }
-        if (!em.merged_ivs.empty()) sh.has_valid_since_inv = true;
+        if (!em.merged_ivs.empty()) mark_has_valid(em.mid, sh);
         stat_output_spans += em.spans.size();
         SmUploadMemGroup grp;
         grp.mem_id = em.mid;

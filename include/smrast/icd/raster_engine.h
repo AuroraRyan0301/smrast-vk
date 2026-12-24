@@ -111,7 +111,7 @@ struct SmRasterEngine {
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout vs_int_db_dsl = VK_NULL_HANDLE, gs_int_db_dsl = VK_NULL_HANDLE, fs_int_db_dsl = VK_NULL_HANDLE;
     VkDeviceSize vs_int_db_size = 0, gs_int_db_size = 0, fs_int_db_size = 0;
-    VkDeviceSize vs_int_db_offs[18] = {};
+    VkDeviceSize vs_int_db_offs[26] = {};
     VkDeviceSize gs_int_db_offs[5] = {};
     VkDeviceSize fs_int_db_offs[21] = {};
     VkBuffer db_ring_buf = VK_NULL_HANDLE;

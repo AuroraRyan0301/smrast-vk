@@ -320,6 +320,9 @@ struct DevData {
     PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
 #ifdef VK_KHR_present_wait
     PFN_vkWaitForPresentKHR WaitForPresentKHR = nullptr;
+    PFN_vkVoidFunction WaitForPresent2KHR = nullptr;
+    PFN_vkVoidFunction AcquireFullScreenExclusiveModeEXT = nullptr;
+    PFN_vkVoidFunction ReleaseFullScreenExclusiveModeEXT = nullptr;
 #endif
 #ifdef VK_EXT_swapchain_maintenance1
     PFN_vkReleaseSwapchainImagesEXT ReleaseSwapchainImagesEXT = nullptr;
@@ -459,6 +462,9 @@ struct DevData {
     PFN_vkCmdEndRenderPass CmdEndRenderPass = nullptr;
     PFN_vkCmdEndRenderPass2 CmdEndRenderPass2 = nullptr;
     PFN_vkCmdEndRenderPass2KHR CmdEndRenderPass2KHR = nullptr;
+    PFN_vkCmdNextSubpass CmdNextSubpass = nullptr;
+    PFN_vkCmdNextSubpass2 CmdNextSubpass2 = nullptr;
+    PFN_vkCmdNextSubpass2KHR CmdNextSubpass2KHR = nullptr;
     PFN_vkCmdBeginRendering CmdBeginRendering = nullptr;
     PFN_vkCmdBeginRenderingKHR CmdBeginRenderingKHR = nullptr;
     PFN_vkCmdEndRendering CmdEndRendering = nullptr;
@@ -739,6 +745,16 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(
 #ifdef VK_KHR_present_wait
 VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForPresentKHR(
     VkDevice d, VkSwapchainKHR sc, uint64_t presentId, uint64_t timeout);
+struct SmPresentWait2InfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    uint64_t        presentId;
+    uint64_t        timeout;
+};
+VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForPresent2KHR(
+    VkDevice d, VkSwapchainKHR sc, const SmPresentWait2InfoKHR* pPresentWait2Info);
+VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireFullScreenExclusiveModeEXT(VkDevice d, VkSwapchainKHR sc);
+VKAPI_ATTR VkResult VKAPI_CALL hk_ReleaseFullScreenExclusiveModeEXT(VkDevice d, VkSwapchainKHR sc);
 #endif
 #ifdef VK_EXT_swapchain_maintenance1
 VKAPI_ATTR VkResult VKAPI_CALL hk_ReleaseSwapchainImagesEXT(
@@ -908,6 +924,9 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass2KHR(VkCommandBuffer cb, const V
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass(VkCommandBuffer cb);
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* ei);
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass2KHR(VkCommandBuffer cb, const VkSubpassEndInfo* ei);
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents sc);
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass2(VkCommandBuffer cb, const VkSubpassBeginInfo* sbi, const VkSubpassEndInfo* sei);
+VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass2KHR(VkCommandBuffer cb, const VkSubpassBeginInfo* sbi, const VkSubpassEndInfo* sei);
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri);
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfo* ri);
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRendering(VkCommandBuffer cb);

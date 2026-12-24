@@ -584,10 +584,11 @@ static void sm_init_raster_dsls(SmDevice* dev) {
     }
     {
         // VS internal set: 0=ClipVert, 1=IdxBuf, 2..9=VB0..VB7, 10=VsParams(DYN),
-        //                  11=VsParamsAll(Mega-VS), 12=MegaMeta, 13=DispCmd, 14=BatchPush, 15=BatchDynUboRaw, 16=TriSetup, 17=BindlessMatBuf
-        VkDescriptorSetLayoutBinding b[18];
-        for (uint32_t i = 0; i < 18; ++i) b[i] = {i, (i == 10u) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 18, b};
+        //                  11=VsParamsAll(Mega-VS), 12=MegaMeta, 13=DispCmd, 14=BatchPush, 15=BatchDynUboRaw, 16=TriSetup, 17=BindlessMatBuf,
+        //                  18..25=VB8..VB15 (Vulkan 1.0 maxVertexInputBindings >= 16)
+        VkDescriptorSetLayoutBinding b[26];
+        for (uint32_t i = 0; i < 26; ++i) b[i] = {i, (i == 10u) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 26, b};
         dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.vs_int_dsl);
     }
     {
@@ -1069,7 +1070,7 @@ static bool sm_init_raster_ds_rings(SmDevice* dev) {
     uint32_t NA = SmRasterEngine::MAX_AUX_SLOTS;
     const bool alloc_img_sync = (R.img_sync_dsl != VK_NULL_HANDLE && (R.img_sync_2d_pipe || R.img_sync_3d_pipe));
     uint32_t total_sets = ND * 7 + NI + NA * (alloc_img_sync ? 4u : 3u) + SM_MAX_RASTER_SLOTS * 32u;
-    uint32_t total_ssbo = ND * (17 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS * 16u) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 16u * 5u;
+    uint32_t total_ssbo = ND * (25 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS * 16u) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 16u * 5u;
     uint32_t total_dyn_ssbo = ND * 3 + NA;
     VkDescriptorPoolSize ps[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_ssbo},

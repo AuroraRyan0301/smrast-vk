@@ -15,7 +15,7 @@ struct alignas(256) SmVsParamsUBO {
     uint32_t vtx_offsets[4];     // VB 0..3
     uint32_t vtx_strides[4];     // VB 0..3
     uint32_t verts_per_instance; // word 16 (patched by smrast_indirect_prep.comp!)
-    uint32_t vtx_inst_rate_mask; // bits 0..7 = instanced VB 0..7
+    uint32_t vtx_inst_rate_mask; // bits 0..15 = instanced VB 0..15
     uint32_t prim_restart_en;    // 1 = emit restart sentinel (0x7FC0DEADu) for 0xFF/0xFFFF/0xFFFFFFFF
     uint32_t clip_vert_base;     // v0.7: base vertex slot in ClipVertBuf for Multi-Draw Uber-Batching!
     uint32_t vtx_offsets_hi[4];  // VB 4..7
@@ -24,7 +24,9 @@ struct alignas(256) SmVsParamsUBO {
     uint32_t draw_id;            // gl_DrawID
     uint32_t vs_pad[2];
     uint32_t vs_dyn_ubo_off;     // word 32: per-draw dynamic UBO byte offset for Persistent Mega-VS!
-    uint32_t vs_pad2[31];        // pad explicitly to 256 bytes (64 uints = SmVsParamsData stride in GLSL!)
+    uint32_t vs_pad2[15];        // words 33..47 ([0]=slot, [1]=base_inst_delta, [2..14]=pad)
+    uint32_t vtx_offsets_ext[8]; // words 48..55: VB 8..15 (offset 192)
+    uint32_t vtx_strides_ext[8]; // words 56..63: VB 8..15 (offset 224)
 };
 static_assert(sizeof(SmVsParamsUBO) == 256, "SmVsParamsUBO must be 256B");
 static_assert(offsetof(SmVsParamsUBO, indexed)            == 12,  "SmVsParamsUBO::indexed offset");
@@ -37,6 +39,8 @@ static_assert(offsetof(SmVsParamsUBO, vtx_offsets_hi)     == 80,  "SmVsParamsUBO
 static_assert(offsetof(SmVsParamsUBO, view_index)         == 112, "SmVsParamsUBO::view_index offset");
 static_assert(offsetof(SmVsParamsUBO, draw_id)            == 116, "SmVsParamsUBO::draw_id offset");
 static_assert(offsetof(SmVsParamsUBO, vs_dyn_ubo_off)     == 128, "SmVsParamsUBO::vs_dyn_ubo_off offset");
+static_assert(offsetof(SmVsParamsUBO, vtx_offsets_ext)    == 192, "SmVsParamsUBO::vtx_offsets_ext offset");
+static_assert(offsetof(SmVsParamsUBO, vtx_strides_ext)    == 224, "SmVsParamsUBO::vtx_strides_ext offset");
 
 struct alignas(256) SmGsParamsUBO {
     uint32_t prim_count;         // 0xFFFFFFFFu = read from tile_counts[meta_idx + 2]

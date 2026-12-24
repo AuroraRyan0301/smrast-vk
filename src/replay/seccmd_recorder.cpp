@@ -512,6 +512,11 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 } else if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                     has_gfx_pipe = (p != VK_NULL_HANDLE);
                 }
+#ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
+                else if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+                    ctx.has_rt_pipe_bound = (p != VK_NULL_HANDLE);
+                }
+#endif
                 if (p) {
                     CmdBindPipeline(cb, (VkPipelineBindPoint)cmd.u[0], p);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME

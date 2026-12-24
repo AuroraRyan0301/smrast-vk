@@ -2208,6 +2208,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             case SMCL_OP_CREATE_QUERY_POOL:
             case SMCL_OP_CREATE_AS:
             case SMCL_OP_CREATE_RT_PIPE:
+            case SMCL_OP_CREATE_RT_PIPE_V2:
             case SMCL_OP_CREATE_MICROMAP:
             case SMCL_OP_CREATE_SEMAPHORE:
                 post_init_lifecycle_ops++;

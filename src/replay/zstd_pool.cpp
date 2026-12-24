@@ -405,11 +405,16 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
             case SMCL_OP_HOST_RESET_QPOOL: c.skip(16); break;
             case SMCL_OP_CREATE_AS: c.skip(48); break;
             case SMCL_OP_GET_AS_BDA: c.skip(24); break;
-            case SMCL_OP_CREATE_RT_PIPE: {
+            case SMCL_OP_CREATE_RT_PIPE:
+            case SMCL_OP_CREATE_RT_PIPE_V2: {
                 c.skip(24); uint32_t stc = c.u32();
                 for (uint32_t i = 0; i < stc && c.ok; ++i) { c.skip(12); (void)c.str(); skip_stage_extras(); }
                 uint32_t grc = c.u32(); c.skip_array(grc, 20u);
                 uint32_t dsc = c.u32(); c.skip_array(dsc, sizeof(VkDynamicState));
+                if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+                    if (c.u8()) c.skip(8);
+                    uint32_t lc = c.u32(); c.skip_array(lc, 8u);
+                }
                 break;
             }
             case SMCL_OP_RT_GROUP_HANDLES: { c.skip(12); uint32_t gc = c.u32(), hsz = c.u32(); c.skip_array(gc, hsz); break; }
@@ -628,12 +633,17 @@ bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& o
         case SMCL_OP_HOST_RESET_QPOOL: c.skip(16); break;
         case SMCL_OP_CREATE_AS: c.skip(48); break;
         case SMCL_OP_GET_AS_BDA: c.skip(24); break;
-        case SMCL_OP_CREATE_RT_PIPE: {
+        case SMCL_OP_CREATE_RT_PIPE:
+        case SMCL_OP_CREATE_RT_PIPE_V2: {
             c.skip(24);
             uint32_t stc = c.u32();
             for (uint32_t i = 0; i < stc && c.ok; ++i) { c.skip(12); (void)c.str(); skip_stage_extras(); }
             uint32_t grc = c.u32(); c.skip_array(grc, 20u);
             uint32_t dsc = c.u32(); c.skip_array(dsc, sizeof(VkDynamicState));
+            if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+                if (c.u8()) c.skip(8);
+                uint32_t lc = c.u32(); c.skip_array(lc, 8u);
+            }
             break;
         }
         case SMCL_OP_RT_GROUP_HANDLES: { c.skip(12); uint32_t gc = c.u32(), hsz = c.u32(); c.skip_array(gc, hsz); break; }
