@@ -58,7 +58,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 continue;
             }
             if (op == SMCL_OP_SHADER_MODULE || op == SMCL_OP_CREATE_DSL || op == SMCL_OP_CREATE_DSL_V2 ||
-                op == SMCL_OP_CREATE_PIPE_LAYOUT || op == SMCL_OP_CREATE_RENDER_PASS ||
+                op == SMCL_OP_CREATE_PIPE_LAYOUT || op == SMCL_OP_CREATE_RENDER_PASS || op == SMCL_OP_CREATE_RENDER_PASS_V2 ||
                 op == SMCL_OP_CREATE_GFX_PIPE || op == SMCL_OP_CREATE_GFX_PIPE_V2 ||
                 op == SMCL_OP_CREATE_COMP_PIPE) {
                 (void)exec_op_pipelines(op, c, pool_dir, zstd);

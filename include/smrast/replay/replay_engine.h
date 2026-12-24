@@ -2269,6 +2269,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             case SMCL_OP_CREATE_DSL_V2:
             case SMCL_OP_CREATE_PIPE_LAYOUT:
             case SMCL_OP_CREATE_RENDER_PASS:
+            case SMCL_OP_CREATE_RENDER_PASS_V2:
             case SMCL_OP_CREATE_FRAMEBUFFER:
             case SMCL_OP_CREATE_GFX_PIPE:
             case SMCL_OP_CREATE_GFX_PIPE_V2:

@@ -82,6 +82,9 @@ public:
     // shadow growth initializes known_valid=0 (unknown) and never suppresses a restoring write.
     void mark_untracked_external(uint64_t mem_id);
     bool is_untracked_external(uint64_t mem_id) const;
+    // Mid-session snapshot clips start with pre-existing non-zero memory shadows outside init.smcl*;
+    // treat any memory not allocated within this clip as untracked_external!
+    void set_default_untracked_external(bool v) { default_untracked_external_ = v; }
     void mark_gpu_writable(uint64_t mem_id);
     void invalidate_all_gpu_writable();
 
@@ -121,6 +124,7 @@ private:
     bool adaptive_xor_ = true;
     std::unordered_map<uint64_t, MemShadow> mems_;
     std::vector<uint64_t> dirty_mems_;
+    bool default_untracked_external_ = false;
     std::unordered_set<uint64_t> gpu_writable_mems_;
     std::vector<uint64_t> valid_gpu_mems_;
 };

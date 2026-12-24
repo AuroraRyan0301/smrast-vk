@@ -395,13 +395,19 @@ struct GlobalPrescan {
                         uint32_t pc = c.u32(); c.bytes(static_cast<size_t>(pc) * sizeof(VkPushConstantRange));
                         break;
                     }
-                    case SMCL_OP_CREATE_RENDER_PASS: {
+                    case SMCL_OP_CREATE_RENDER_PASS:
+                    case SMCL_OP_CREATE_RENDER_PASS_V2: {
+                        const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
                         c.bytes(8); uint32_t ac = c.u32(); c.bytes(static_cast<size_t>(ac) * sizeof(VkAttachmentDescription));
                         uint32_t sc = c.u32();
                         for (uint32_t s = 0; s < sc && c.ok; ++s) {
                             uint32_t cc = c.u32(); c.bytes(static_cast<size_t>(cc) * sizeof(VkAttachmentReference));
+                            if (is_v2 && c.u32()) c.bytes(static_cast<size_t>(cc) * sizeof(VkAttachmentReference));
                             if (c.u32()) c.bytes(sizeof(VkAttachmentReference));
                             uint32_t ic = c.u32(); c.bytes(static_cast<size_t>(ic) * sizeof(VkAttachmentReference));
+                        }
+                        if (is_v2) {
+                            uint32_t dc = c.u32(); c.bytes(static_cast<size_t>(dc) * sizeof(VkSubpassDependency));
                         }
                         break;
                     }
@@ -1182,13 +1188,19 @@ struct TraceCompileState {
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
-                case SMCL_OP_CREATE_RENDER_PASS: {
+                case SMCL_OP_CREATE_RENDER_PASS:
+                case SMCL_OP_CREATE_RENDER_PASS_V2: {
+                    const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
                     c.bytes(8); uint32_t ac = c.u32(); c.bytes(static_cast<size_t>(ac) * sizeof(VkAttachmentDescription));
                     uint32_t sc = c.u32();
                     for (uint32_t s = 0; s < sc && c.ok; ++s) {
                         uint32_t cc = c.u32(); c.bytes(static_cast<size_t>(cc) * sizeof(VkAttachmentReference));
+                        if (is_v2 && c.u32()) c.bytes(static_cast<size_t>(cc) * sizeof(VkAttachmentReference));
                         if (c.u32()) c.bytes(sizeof(VkAttachmentReference));
                         uint32_t ic = c.u32(); c.bytes(static_cast<size_t>(ic) * sizeof(VkAttachmentReference));
+                    }
+                    if (is_v2) {
+                        uint32_t dc = c.u32(); c.bytes(static_cast<size_t>(dc) * sizeof(VkSubpassDependency));
                     }
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
@@ -2156,6 +2168,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     char src_real[PATH_MAX]{};
     std::string src_abs = (realpath(opts.src_dir.c_str(), src_real) != nullptr) ? std::string(src_real) : opts.src_dir;
     st.pool_dir = src_abs + "/pool";
+    {
+        struct stat snap_st{};
+        if (stat((src_abs + "/snapshot.smsn").c_str(), &snap_st) == 0) {
+            st.mem_opt.set_default_untracked_external(true);
+        }
+    }
 
     // R3-15: Compile into a fresh empty staging directory and atomically swap into opts.dst_dir on success.
     // On ANY failure, clean up staging so opts.dst_dir is NEVER contaminated with partial or stale GOPs!

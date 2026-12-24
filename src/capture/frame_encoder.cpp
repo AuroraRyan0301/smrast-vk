@@ -317,13 +317,19 @@ void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmDescStat
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;
             }
-            case SMCL_OP_CREATE_RENDER_PASS: {
+            case SMCL_OP_CREATE_RENDER_PASS:
+            case SMCL_OP_CREATE_RENDER_PASS_V2: {
+                const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
                 (void)c.u64(); uint32_t ac = c.u32(); (void)c.bytes((size_t)ac * sizeof(VkAttachmentDescription));
                 uint32_t sc = c.u32();
                 for (uint32_t s = 0; s < sc && c.ok; ++s) {
                     uint32_t cc = c.u32(); (void)c.bytes((size_t)cc * sizeof(VkAttachmentReference));
+                    if (is_v2 && c.u32()) (void)c.bytes((size_t)cc * sizeof(VkAttachmentReference));
                     if (c.u32()) (void)c.bytes(sizeof(VkAttachmentReference));
                     uint32_t ic = c.u32(); (void)c.bytes((size_t)ic * sizeof(VkAttachmentReference));
+                }
+                if (is_v2) {
+                    uint32_t dc = c.u32(); (void)c.bytes((size_t)dc * sizeof(VkSubpassDependency));
                 }
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;

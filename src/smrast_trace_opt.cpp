@@ -40,6 +40,7 @@ inline uint64_t make_handle_key(uint8_t kind, uint64_t id) {
 void SmWriteCoalescer::on_alloc_mem(uint64_t mem_id, uint64_t size_bytes) {
     auto& sh = mems_[mem_id];
     sh.alloc_size = size_bytes;
+    sh.untracked_external = false;
     sh.committed.clear();
     sh.staging.clear();
     sh.known_valid.clear();
@@ -85,7 +86,9 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
     if (is_xor) stat_input_xor_writes++;
     stat_input_bytes += len;
 
-    auto& sh = mems_[mem_id];
+    auto ins = mems_.emplace(mem_id, MemShadow{});
+    auto& sh = ins.first->second;
+    if (ins.second && default_untracked_external_) sh.untracked_external = true;
     const uint64_t end = off + static_cast<uint64_t>(len);
     if (sh.alloc_size > 0 && end > sh.alloc_size) {
         if (off >= sh.alloc_size) return;
@@ -176,7 +179,8 @@ void SmWriteCoalescer::mark_untracked_external(uint64_t mem_id) {
 
 bool SmWriteCoalescer::is_untracked_external(uint64_t mem_id) const {
     auto it = mems_.find(mem_id);
-    return it != mems_.end() && it->second.untracked_external;
+    if (it == mems_.end()) return default_untracked_external_;
+    return it->second.untracked_external;
 }
 
 void SmWriteCoalescer::invalidate_all_gpu_writable() {

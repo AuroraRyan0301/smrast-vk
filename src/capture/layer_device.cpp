@@ -712,12 +712,16 @@ static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, con
             atts[i] = {a.flags, a.format, a.samples, a.loadOp, a.storeOp, a.stencilLoadOp, a.stencilStoreOp, a.initialLayout, a.finalLayout};
         }
         std::vector<VkSubpassDescription> sps(ci->subpassCount);
-        std::vector<std::vector<VkAttachmentReference>> cols(ci->subpassCount), ins(ci->subpassCount);
+        std::vector<std::vector<VkAttachmentReference>> cols(ci->subpassCount), ress(ci->subpassCount), ins(ci->subpassCount);
         std::vector<VkAttachmentReference> deps(ci->subpassCount);
         for (uint32_t s = 0; s < ci->subpassCount; ++s) {
             const auto& sp = ci->pSubpasses[s];
             cols[s].resize(sp.colorAttachmentCount);
             for (uint32_t k = 0; k < sp.colorAttachmentCount; ++k) cols[s][k] = {sp.pColorAttachments[k].attachment, sp.pColorAttachments[k].layout};
+            if (sp.pResolveAttachments && sp.colorAttachmentCount > 0u) {
+                ress[s].resize(sp.colorAttachmentCount);
+                for (uint32_t k = 0; k < sp.colorAttachmentCount; ++k) ress[s][k] = {sp.pResolveAttachments[k].attachment, sp.pResolveAttachments[k].layout};
+            }
             ins[s].resize(sp.inputAttachmentCount);
             for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k) ins[s][k] = {sp.pInputAttachments[k].attachment, sp.pInputAttachments[k].layout};
             sps[s] = {};
@@ -725,6 +729,7 @@ static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, con
             sps[s].pipelineBindPoint = sp.pipelineBindPoint;
             sps[s].colorAttachmentCount = sp.colorAttachmentCount;
             sps[s].pColorAttachments = cols[s].empty() ? nullptr : cols[s].data();
+            sps[s].pResolveAttachments = ress[s].empty() ? nullptr : ress[s].data();
             sps[s].inputAttachmentCount = sp.inputAttachmentCount;
             sps[s].pInputAttachments = ins[s].empty() ? nullptr : ins[s].data();
             if (sp.pDepthStencilAttachment) {
@@ -732,9 +737,15 @@ static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, con
                 sps[s].pDepthStencilAttachment = &deps[s];
             }
         }
+        std::vector<VkSubpassDependency> rp_deps(ci->dependencyCount);
+        for (uint32_t d_i = 0; d_i < ci->dependencyCount; ++d_i) {
+            const auto& sd = ci->pDependencies[d_i];
+            rp_deps[d_i] = {sd.srcSubpass, sd.dstSubpass, sd.srcStageMask, sd.dstStageMask, sd.srcAccessMask, sd.dstAccessMask, sd.dependencyFlags};
+        }
         VkRenderPassCreateInfo rp1{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, ci->flags,
             (uint32_t)atts.size(), atts.empty() ? nullptr : atts.data(),
-            (uint32_t)sps.size(), sps.empty() ? nullptr : sps.data(), 0, nullptr};
+            (uint32_t)sps.size(), sps.empty() ? nullptr : sps.data(),
+            (uint32_t)rp_deps.size(), rp_deps.empty() ? nullptr : rp_deps.data()};
         sm_calllog_on_create_render_pass(*out, &rp1);
         if (sm_calllog_is_snapshot_mode()) {
             std::vector<smrast::capture::RpAttFinalLayout> finals(ci->attachmentCount);

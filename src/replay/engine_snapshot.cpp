@@ -622,8 +622,8 @@ struct MsaaTransferCtx {
                 const VkImageAspectFlags ta0_asp = is_ds_fmt
                     ? ((mc == SnapMsaaClass::DepthStencil) ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT)
                     : VK_IMAGE_ASPECT_COLOR_BIT;
-                const VkImageLayout ta0_lay = is_ds_fmt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                // tmp_a0 only has TRANSFER_DST|SAMPLED usage (never DEPTH_STENCIL_ATTACHMENT), so SHADER_READ_ONLY_OPTIMAL is valid for both color & depth!
+                const VkImageLayout ta0_lay = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 bars.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
                                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ta0_lay,
@@ -714,7 +714,7 @@ struct MsaaTransferCtx {
                 if (err_out) *err_out = "failed creating MSAA restore 1x source view";
                 return false;
             }
-            const VkImageLayout src_lay = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout src_lay = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             VkDescriptorImageInfo dii{sampler, sv, src_lay};
             VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0u, 0u, 1u,
                                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dii, nullptr, nullptr};
@@ -1962,11 +1962,17 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
         return false;
     }
     if (!device_uuid_hex.empty() && !hdr.device_uuid_hex.empty() && hdr.device_uuid_hex != device_uuid_hex) {
-        if (err_out) {
-            *err_out = "snapshot device_uuid mismatch (snap=" + hdr.device_uuid_hex +
-                       " current=" + device_uuid_hex + ")";
+        const bool same_model_mid_snap = is_mid_session && !gpu_name.empty() && !hdr.gpu_name.empty() && hdr.gpu_name == gpu_name;
+        if (same_model_mid_snap) {
+            printf("[smrast_replay --snapshot] INFO: cross-board same-GPU mid-session replay (gpu='%s', snap_uuid=%.16s.. current_uuid=%.16s..)\n",
+                   gpu_name.c_str(), hdr.device_uuid_hex.c_str(), device_uuid_hex.c_str());
+        } else {
+            if (err_out) {
+                *err_out = "snapshot device_uuid mismatch (snap=" + hdr.device_uuid_hex +
+                           " current=" + device_uuid_hex + ")";
+            }
+            return false;
         }
-        return false;
     }
     if ((!driver_version_str.empty() && !hdr.driver_version_str.empty() &&
          hdr.driver_version_str != driver_version_str) ||

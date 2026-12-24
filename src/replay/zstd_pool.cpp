@@ -443,13 +443,19 @@ static void scan_stream_pool_refs_impl(const uint8_t* data, size_t len, size_t s
                 uint32_t pc = c.u32(); c.skip_array(pc, sizeof(VkPushConstantRange));
                 break;
             }
-            case SMCL_OP_CREATE_RENDER_PASS: {
+            case SMCL_OP_CREATE_RENDER_PASS:
+            case SMCL_OP_CREATE_RENDER_PASS_V2: {
+                const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
                 c.skip(8); uint32_t ac = c.u32(); c.skip_array(ac, sizeof(VkAttachmentDescription));
                 uint32_t sc = c.u32();
                 for (uint32_t s = 0; s < sc && c.ok; ++s) {
                     uint32_t cc = c.u32(); c.skip_array(cc, sizeof(VkAttachmentReference));
+                    if (is_v2 && c.u32()) c.skip_array(cc, sizeof(VkAttachmentReference));
                     if (c.u32()) c.skip(sizeof(VkAttachmentReference));
                     uint32_t ic = c.u32(); c.skip_array(ic, sizeof(VkAttachmentReference));
+                }
+                if (is_v2) {
+                    uint32_t dc = c.u32(); c.skip_array(dc, sizeof(VkSubpassDependency));
                 }
                 break;
             }
@@ -692,13 +698,19 @@ bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& o
             uint32_t pc = c.u32(); c.skip_array(pc, sizeof(VkPushConstantRange));
             break;
         }
-        case SMCL_OP_CREATE_RENDER_PASS: {
+        case SMCL_OP_CREATE_RENDER_PASS:
+        case SMCL_OP_CREATE_RENDER_PASS_V2: {
+            const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
             c.skip(8); uint32_t ac = c.u32(); c.skip_array(ac, sizeof(VkAttachmentDescription));
             uint32_t sc = c.u32();
             for (uint32_t s = 0; s < sc && c.ok; ++s) {
                 uint32_t cc = c.u32(); c.skip_array(cc, sizeof(VkAttachmentReference));
+                if (is_v2 && c.u32()) c.skip_array(cc, sizeof(VkAttachmentReference));
                 if (c.u32()) c.skip(sizeof(VkAttachmentReference));
                 uint32_t ic = c.u32(); c.skip_array(ic, sizeof(VkAttachmentReference));
+            }
+            if (is_v2) {
+                uint32_t dc = c.u32(); c.skip_array(dc, sizeof(VkSubpassDependency));
             }
             break;
         }

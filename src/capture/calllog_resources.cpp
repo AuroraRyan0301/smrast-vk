@@ -359,38 +359,44 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                     (uint64_t)(uintptr_t)c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount);
             }
         }
-        if (!g_cl.recording) return;
+        if (!g_cl.recording && !g_cl.touched_mode_enabled) return;
     }
 
-    // P2-2: Pre-serialize entire SMCL_OP_UPDATE_DS + SMCL_OP_COPY_DS payload into a thread-local
-    // scratch arena OUTSIDE g_cl.mtx — eliminates per-scalar vector::insert churn and slashes lock contention!
+    const bool snap_idle_only = (g_cl.snapshot_mode && !g_cl.recording);
     thread_local std::vector<uint8_t> t_ds_bin;
-    const uint32_t kept_cnt = smrast::capture::serialize_update_ds_ops(write_cnt, writes, copy_cnt, copies, t_ds_bin);
-    if (t_ds_bin.empty()) return;
+    uint32_t kept_cnt = write_cnt;
+    if (!snap_idle_only) {
+        // P2-2: Pre-serialize entire SMCL_OP_UPDATE_DS + SMCL_OP_COPY_DS payload into a thread-local
+        // scratch arena OUTSIDE g_cl.mtx — eliminates per-scalar vector::insert churn and slashes lock contention!
+        kept_cnt = smrast::capture::serialize_update_ds_ops(write_cnt, writes, copy_cnt, copies, t_ds_bin);
+        if (t_ds_bin.empty()) return;
 
-    if (!g_cl.touched_mode_enabled) {
-        std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
-        const size_t old_sz = g_cl.ds_pending_buf.size();
-        const size_t add_sz = t_ds_bin.size();
-        if (g_cl.ds_pending_buf.capacity() < old_sz + add_sz) {
-            g_cl.ds_pending_buf.reserve(std::max<size_t>(std::max<size_t>(g_cl.ds_pending_buf.capacity() * 2u, 65536u), old_sz + add_sz));
+        if (!g_cl.touched_mode_enabled) {
+            std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+            const size_t old_sz = g_cl.ds_pending_buf.size();
+            const size_t add_sz = t_ds_bin.size();
+            if (g_cl.ds_pending_buf.capacity() < old_sz + add_sz) {
+                g_cl.ds_pending_buf.reserve(std::max<size_t>(std::max<size_t>(g_cl.ds_pending_buf.capacity() * 2u, 65536u), old_sz + add_sz));
+            }
+            g_cl.ds_pending_buf.resize(old_sz + add_sz);
+            std::memcpy(g_cl.ds_pending_buf.data() + old_sz, t_ds_bin.data(), add_sz);
+            return;
         }
-        g_cl.ds_pending_buf.resize(old_sz + add_sz);
-        std::memcpy(g_cl.ds_pending_buf.data() + old_sz, t_ds_bin.data(), add_sz);
-        return;
     }
 
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    auto& dst = obj_sink_locked();
-    const size_t old_sz = dst.size();
-    const size_t add_sz = t_ds_bin.size();
-    if (dst.capacity() < old_sz + add_sz) {
-        dst.reserve(std::max(dst.capacity() * 2u, old_sz + add_sz));
+    if (!snap_idle_only) {
+        auto& dst = obj_sink_locked();
+        const size_t old_sz = dst.size();
+        const size_t add_sz = t_ds_bin.size();
+        if (dst.capacity() < old_sz + add_sz) {
+            dst.reserve(std::max(dst.capacity() * 2u, old_sz + add_sz));
+        }
+        dst.resize(old_sz + add_sz);
+        std::memcpy(dst.data() + old_sz, t_ds_bin.data(), add_sz);
     }
-    dst.resize(old_sz + add_sz);
-    std::memcpy(dst.data() + old_sz, t_ds_bin.data(), add_sz);
 
-    // Touched-mode descriptor binding tracking (only when touched_mode_enabled is active)
+    // Touched-mode descriptor binding tracking (kept live even during snapshot_mode idle so TOUCHED_RANGE sees pre-arm DS bindings)
     if (kept_cnt > 0u && writes && write_cnt > 0u) {
         const bool track_img = (g_cl.hv_img_count > 0u || !g_cl.ds_imgs.empty());
         for (uint32_t i = 0u; i < write_cnt; ++i) {

@@ -172,7 +172,9 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         else stat_pl_fail++;
         break;
     }
-    case SMCL_OP_CREATE_RENDER_PASS: {
+    case SMCL_OP_CREATE_RENDER_PASS:
+    case SMCL_OP_CREATE_RENDER_PASS_V2: {
+        const bool is_v2 = (op == SMCL_OP_CREATE_RENDER_PASS_V2);
         const size_t snap_op_start = c.off;
         uint64_t id = c.u64(); uint32_t ac = c.u32();
         std::vector<VkAttachmentDescription> atts(ac);
@@ -181,7 +183,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             atts[i].initialLayout = sanitize_replay_img_layout(atts[i].initialLayout);
         }
         uint32_t sc = c.u32();
-        std::vector<std::vector<VkAttachmentReference>> cols(sc), inps(sc);
+        std::vector<std::vector<VkAttachmentReference>> cols(sc), ress(sc), inps(sc);
         std::vector<VkAttachmentReference> deps(sc);
         std::vector<VkSubpassDescription> sps(sc);
         for (uint32_t s = 0; s < sc; ++s) {
@@ -189,13 +191,30 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             uint32_t cc = c.u32(); cols[s].resize(cc);
             for (uint32_t k = 0; k < cc; ++k) c.pod(cols[s][k]);
             sps[s].colorAttachmentCount = cc; sps[s].pColorAttachments = cc ? cols[s].data() : nullptr;
+            if (is_v2) {
+                uint32_t hr = c.u32();
+                if (hr) {
+                    ress[s].resize(cc);
+                    for (uint32_t k = 0; k < cc; ++k) c.pod(ress[s][k]);
+                    sps[s].pResolveAttachments = cc ? ress[s].data() : nullptr;
+                }
+            }
             uint32_t hd = c.u32();
             if (hd) { c.pod(deps[s]); sps[s].pDepthStencilAttachment = &deps[s]; }
             uint32_t ic = c.u32(); inps[s].resize(ic);
             for (uint32_t k = 0; k < ic; ++k) c.pod(inps[s][k]);
             sps[s].inputAttachmentCount = ic; sps[s].pInputAttachments = ic ? inps[s].data() : nullptr;
         }
-        VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, ac, ac ? atts.data() : nullptr, sc, sc ? sps.data() : nullptr, 0, nullptr};
+        std::vector<VkSubpassDependency> rp_deps;
+        if (is_v2) {
+            uint32_t dc = c.u32();
+            rp_deps.resize(dc);
+            for (uint32_t d_i = 0; d_i < dc; ++d_i) c.pod(rp_deps[d_i]);
+        }
+        VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
+            ac, ac ? atts.data() : nullptr,
+            sc, sc ? sps.data() : nullptr,
+            (uint32_t)rp_deps.size(), rp_deps.empty() ? nullptr : rp_deps.data()};
         VkRenderPass rp = VK_NULL_HANDLE;
         if (CreateRenderPass(dev, &rpci, nullptr, &rp) == VK_SUCCESS && rp) {
             rps[id] = rp;

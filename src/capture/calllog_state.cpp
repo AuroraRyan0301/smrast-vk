@@ -1286,9 +1286,18 @@ void sm_calllog_on_create_pipe_layout(VkPipelineLayout pl, const VkPipelineLayou
 void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !rp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    bool use_v2 = (ci->dependencyCount > 0u && ci->pDependencies != nullptr);
+    if (!use_v2) {
+        for (uint32_t s = 0; s < ci->subpassCount; ++s) {
+            if (ci->pSubpasses[s].pResolveAttachments && ci->pSubpasses[s].colorAttachmentCount > 0u) {
+                use_v2 = true;
+                break;
+            }
+        }
+    }
     auto& dst = obj_sink_locked();
     const size_t snap_op_off = dst.size();
-    append_u8(dst, SMCL_OP_CREATE_RENDER_PASS);
+    append_u8(dst, use_v2 ? SMCL_OP_CREATE_RENDER_PASS_V2 : SMCL_OP_CREATE_RENDER_PASS);
     append_u64(dst, (uint64_t)(uintptr_t)rp);
     append_u32(dst, ci->attachmentCount);
     for (uint32_t i = 0; i < ci->attachmentCount; ++i)
@@ -1299,12 +1308,26 @@ void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateI
         append_u32(dst, sp.colorAttachmentCount);
         for (uint32_t c = 0; c < sp.colorAttachmentCount; ++c)
             append_bytes(dst, &sp.pColorAttachments[c], sizeof(VkAttachmentReference));
+        if (use_v2) {
+            const uint32_t has_res = (sp.pResolveAttachments && sp.colorAttachmentCount > 0u) ? 1u : 0u;
+            append_u32(dst, has_res);
+            if (has_res) {
+                for (uint32_t c = 0; c < sp.colorAttachmentCount; ++c)
+                    append_bytes(dst, &sp.pResolveAttachments[c], sizeof(VkAttachmentReference));
+            }
+        }
         uint32_t has_dep = sp.pDepthStencilAttachment ? 1u : 0u;
         append_u32(dst, has_dep);
         if (has_dep) append_bytes(dst, sp.pDepthStencilAttachment, sizeof(VkAttachmentReference));
         append_u32(dst, sp.inputAttachmentCount);
         for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k)
             append_bytes(dst, &sp.pInputAttachments[k], sizeof(VkAttachmentReference));
+    }
+    if (use_v2) {
+        const uint32_t dc = (ci->pDependencies ? ci->dependencyCount : 0u);
+        append_u32(dst, dc);
+        for (uint32_t d_i = 0; d_i < dc; ++d_i)
+            append_bytes(dst, &ci->pDependencies[d_i], sizeof(VkSubpassDependency));
     }
     mid_snap_notify_create_locked(MID_SNAP_RENDER_PASS, (uint64_t)(uintptr_t)rp, dst, snap_op_off);
 }

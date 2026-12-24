@@ -113,6 +113,8 @@ enum SmClOp : uint8_t {
     SMCL_OP_PRESENT_SYNC        = 0x76,
     // SMCL_OP_CREATE_RT_PIPE_V2: SMCL_OP_CREATE_RT_PIPE + has_lib_iface(u8)[+maxPayload(u32),maxHitAttr(u32)] + lib_cnt(u32) + lib_ids[lib_cnt](u64)
     SMCL_OP_CREATE_RT_PIPE_V2   = 0x77,
+    // SMCL_OP_CREATE_RENDER_PASS_V2: rp_id, atts[], subpasses[](+has_res/resolve_atts), dependencies[]
+    SMCL_OP_CREATE_RENDER_PASS_V2 = 0x78,
 };
 
 enum SmClHostWaitKind : uint8_t {
