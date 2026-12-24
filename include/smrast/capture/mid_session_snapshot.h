@@ -160,6 +160,8 @@ public:
                      const smrast::replay::SnapDsSlot& slot);
     void on_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
                     uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count);
+    void on_ds_update_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                            uint32_t copy_cnt, const VkCopyDescriptorSet* copies);
     void on_sparse_bind(uint32_t bind_info_cnt, const VkBindSparseInfo* infos);
 
     // Idle SPIR-V cache (0 disk writes while recording=0; flushed on start!)

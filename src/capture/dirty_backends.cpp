@@ -20,11 +20,18 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
             WwSlab& s = g_ww_slabs[i];
             if (s.state.load(std::memory_order_acquire) != 1u) continue;
-            if (s.disarmed.load(std::memory_order_acquire) != 0u) continue;
             const uint64_t seen_epoch = s.epoch.load(std::memory_order_acquire);
             const uintptr_t quick_lo = s.lo.load(std::memory_order_acquire);
             const uintptr_t quick_hi = s.hi.load(std::memory_order_acquire);
             if (addr < quick_lo || addr >= quick_hi) continue;
+            if (s.disarmed.load(std::memory_order_acquire) != 0u) {
+                // Race-proof safety net: if a concurrent worker thread hit a stale TLB / in-flight
+                // PROT_READ page while this slab was transitioning to disarmed, make the page RW
+                // and return cleanly without touching dirty bitmaps or forwarding SIGSEGV to Wine SEH!
+                const uintptr_t page = addr & ~(pg_geom.size - 1u);
+                (void)mprotect((void*)page, pg_geom.size, PROT_READ | PROT_WRITE);
+                return;
+            }
 
             // Async-signal-safe reentrancy + bounded-spin guard (P0-02):
             // 1. If the snapshotting thread itself faults on its own slab, NEVER spin on snap_lock.
@@ -637,8 +644,9 @@ void ww_set_idle_disarmed_locked(bool disarm, bool zero_overflow) {
         s.snap_lock.exchange(1u, std::memory_order_seq_cst);
         while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
         if (disarm) {
-            s.disarmed.store(1u, std::memory_order_release);
+            // Restore PROT_READ|PROT_WRITE (with kernel global TLB shootdown) BEFORE marking disarmed!
             (void)mprotect((void*)slo, len, PROT_READ | PROT_WRITE);
+            s.disarmed.store(1u, std::memory_order_release);
             s.dirty_cnt.store(0u, std::memory_order_relaxed);
             s.overflow.store(0u, std::memory_order_relaxed);
             s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);

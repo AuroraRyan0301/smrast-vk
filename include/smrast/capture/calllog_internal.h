@@ -528,6 +528,8 @@ struct MidSessionHook {
                         uint64_t id0, uint64_t id1, uint64_t id2) = nullptr;
     void (*on_ds_copy)(uint64_t src_ds, uint32_t sb, uint32_t sae,
                        uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) = nullptr;
+    void (*on_ds_update_batch)(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                               uint32_t copy_cnt, const VkCopyDescriptorSet* copies) = nullptr;
     void (*on_sparse_bind)(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) = nullptr;
     void (*on_spv_cache)(uint64_t h0, uint64_t h1, const void* code, size_t code_bytes) = nullptr;
     bool (*on_take_snapshot)(const std::string& snap_path, std::string* err_out) = nullptr;

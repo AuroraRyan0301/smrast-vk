@@ -1155,6 +1155,10 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
 
     // Rotate active clip output directory & reset per-clip stream/shadow/DS state
     g_cl.dir = clip_dir;
+    if (!g_cl.live_dir.empty()) {
+        g_cl.live_dir = g_cl.dir + "/live_frames";
+        mkdir(g_cl.live_dir.c_str(), 0755);
+    }
     g_cl.present_frames = 0ull;
     g_cl.init_chunk_seq = 0u;
     g_cl.init_dirty = false;

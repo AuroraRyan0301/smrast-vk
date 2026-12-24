@@ -300,64 +300,8 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
 
     // Mirror DS writes/copies into O(live) MidSessionTracker (even while idle in snapshot mode!)
     if (g_cl.snapshot_mode) {
-        if (g_cl.mid_snap_hook.on_ds_write && writes && write_cnt > 0u) {
-            for (uint32_t i = 0u; i < write_cnt; ++i) {
-                const auto& w = writes[i];
-                if (!w.dstSet || w.descriptorCount == 0u) continue;
-                const uint8_t kind = smrast::capture::classify_ds_write_kind(w);
-                const uint64_t ds_id = (uint64_t)(uintptr_t)w.dstSet;
-                if (kind == 1u && w.pBufferInfo) {
-                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                        g_cl.mid_snap_hook.on_ds_write(
-                            ds_id, w.dstBinding, w.dstArrayElement + k, 1u, (uint32_t)w.descriptorType,
-                            (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer,
-                            (uint64_t)w.pBufferInfo[k].offset,
-                            (uint64_t)w.pBufferInfo[k].range);
-                    }
-                } else if (kind == 2u && w.pImageInfo) {
-                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                        g_cl.mid_snap_hook.on_ds_write(
-                            ds_id, w.dstBinding, w.dstArrayElement + k, 2u, (uint32_t)w.descriptorType,
-                            (uint64_t)(uintptr_t)w.pImageInfo[k].sampler,
-                            (uint64_t)(uintptr_t)w.pImageInfo[k].imageView,
-                            (uint64_t)w.pImageInfo[k].imageLayout);
-                    }
-                } else if (kind == 3u && w.pTexelBufferView) {
-                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                        g_cl.mid_snap_hook.on_ds_write(
-                            ds_id, w.dstBinding, w.dstArrayElement + k, 3u, (uint32_t)w.descriptorType,
-                            (uint64_t)(uintptr_t)w.pTexelBufferView[k], 0ull, 0ull);
-                    }
-                }
-#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-                else if (kind == 4u) {
-                    const VkWriteDescriptorSetAccelerationStructureKHR* asw = nullptr;
-                    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
-                        if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
-                            asw = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
-                            break;
-                        }
-                    }
-                    if (asw && asw->pAccelerationStructures) {
-                        const uint32_t cnt = std::min(w.descriptorCount, asw->accelerationStructureCount);
-                        for (uint32_t k = 0u; k < cnt; ++k) {
-                            g_cl.mid_snap_hook.on_ds_write(
-                                ds_id, w.dstBinding, w.dstArrayElement + k, 4u, (uint32_t)w.descriptorType,
-                                (uint64_t)(uintptr_t)asw->pAccelerationStructures[k], 0ull, 0ull);
-                        }
-                    }
-                }
-#endif
-            }
-        }
-        if (g_cl.mid_snap_hook.on_ds_copy && copies && copy_cnt > 0u) {
-            for (uint32_t i = 0u; i < copy_cnt; ++i) {
-                const auto& c = copies[i];
-                if (!c.srcSet || !c.dstSet || c.descriptorCount == 0u) continue;
-                g_cl.mid_snap_hook.on_ds_copy(
-                    (uint64_t)(uintptr_t)c.srcSet, c.srcBinding, c.srcArrayElement,
-                    (uint64_t)(uintptr_t)c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount);
-            }
+        if (g_cl.mid_snap_hook.on_ds_update_batch) {
+            g_cl.mid_snap_hook.on_ds_update_batch(write_cnt, writes, copy_cnt, copies);
         }
         if (!g_cl.recording && !g_cl.touched_mode_enabled) return;
     }

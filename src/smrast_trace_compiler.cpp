@@ -77,6 +77,27 @@ struct ZstdCodec {
         return getFrameContentSize && decompress && compress && compressBound && isError;
     }
 
+    bool decompress_buf(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t expected_raw) const {
+        if (!src || src_len == 0u || !decompress) return false;
+        out.resize(expected_raw);
+        size_t r = 0u;
+        if (createDCtx && freeDCtx && dctxSetParam && decompressDCtx) {
+            void* dctx = createDCtx();
+            if (dctx) {
+                dctxSetParam(dctx, kDWindowLogMax, 29);
+                r = decompressDCtx(dctx, out.data(), out.size(), src, src_len);
+                freeDCtx(dctx);
+            } else {
+                r = decompress(out.data(), out.size(), src, src_len);
+            }
+        } else {
+            r = decompress(out.data(), out.size(), src, src_len);
+        }
+        if (isError(r)) return false;
+        out.resize(r);
+        return true;
+    }
+
     bool read_file(const std::string& path, std::vector<uint8_t>& out, uint64_t* out_disk_bytes = nullptr) const {
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) return false;
@@ -2062,6 +2083,60 @@ static void collect_packet_pool_refs(const uint8_t* data, size_t len, PoolRefCol
     if (c.ok) (void)smrast::trace::decode_smcl_stream(c, col);
 }
 
+// Parse SMSN01 snapshot.smsn OBJS section so hermetic pool closure includes every *.spv.zst
+// (and any other pool blob) referenced by pre-existing shader modules/objects in the snapshot!
+static void collect_snapshot_objs_pool_refs(const std::string& snap_path, ZstdCodec& zstd, PoolRefCollector& col) {
+    FILE* f = fopen(snap_path.c_str(), "rb");
+    if (!f) return;
+    uint8_t pre[16]{};
+    if (fread(pre, 1, sizeof(pre), f) != sizeof(pre)) { fclose(f); return; }
+    uint64_t magic = 0ull;
+    uint32_t ver = 0u, hdr_len = 0u;
+    std::memcpy(&magic, pre + 0, 8);
+    std::memcpy(&ver, pre + 8, 4);
+    std::memcpy(&hdr_len, pre + 12, 4);
+    if (magic != 0x000031304E534D53ull || ver != 1u || hdr_len > (64u << 20)) { fclose(f); return; }
+    if (fseeko(f, static_cast<off_t>(16u + hdr_len), SEEK_SET) != 0) { fclose(f); return; }
+    constexpr uint32_t kTagOBJS = 0x4F424A53u;
+    constexpr uint32_t kTagEND  = 0x454E4421u;
+    while (true) {
+        uint8_t sh[25]{};
+        if (fread(sh, 1, sizeof(sh), f) != sizeof(sh)) break;
+        uint32_t tag = 0u, plen = 0u;
+        uint8_t codec = sh[4];
+        uint64_t raw_len = 0ull, comp_len = 0ull;
+        std::memcpy(&tag, sh + 0, 4);
+        std::memcpy(&plen, sh + 5, 4);
+        std::memcpy(&raw_len, sh + 9, 8);
+        std::memcpy(&comp_len, sh + 17, 8);
+        if (tag == kTagEND) break;
+        if (tag == kTagOBJS) {
+            if (plen > 0u && fseeko(f, static_cast<off_t>(plen), SEEK_CUR) != 0) break;
+            if (comp_len > (512ull << 20) || raw_len > (512ull << 20)) break;
+            std::vector<uint8_t> comp(static_cast<size_t>(comp_len));
+            if (comp_len > 0u && fread(comp.data(), 1, comp.size(), f) != comp.size()) break;
+            std::vector<uint8_t> raw;
+            const uint8_t* ptr = nullptr;
+            size_t len = 0u;
+            if (codec == 0u) {
+                ptr = comp.data();
+                len = comp.size();
+            } else if (codec == 1u && zstd.decompress_buf(comp.data(), comp.size(), raw, static_cast<size_t>(raw_len))) {
+                ptr = raw.data();
+                len = raw.size();
+            }
+            if (ptr && len > 0u) {
+                smrast::trace::CheckedCursor oc{ptr, len, 0u};
+                (void)smrast::trace::decode_smcl_stream(oc, col);
+            }
+            break;
+        }
+        const uint64_t skip = static_cast<uint64_t>(plen) + comp_len;
+        if (skip > (1ull << 40) || fseeko(f, static_cast<off_t>(skip), SEEK_CUR) != 0) break;
+    }
+    fclose(f);
+}
+
 static bool materialize_referenced_pool_closure(const std::string& src_pool,
                                                 const std::string& src_pool_compiled,
                                                 const std::string& dst_pool,
@@ -2552,6 +2627,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         fprintf(stderr, "[smrast_trace_compile] ERROR: --flatten-single-queue fail-closed: %llu submits could not be flattened cleanly\n",
                 (unsigned long long)st.submits_unflattened);
         return false;
+    }
+
+    // Include pool blobs (e.g. *.spv.zst) referenced inside mid-session snapshot.smsn OBJS section!
+    if (opts.pool_closure != SmPoolClosureMode::Symlink || !st.src_pool_compiled_dir.empty()) {
+        collect_snapshot_objs_pool_refs(src_abs + "/snapshot.smsn", st.zstd, pool_refs);
     }
 
     // R3-15: Materialize ONLY the minimal referenced pool closure (not all unreferenced files in src pool!)

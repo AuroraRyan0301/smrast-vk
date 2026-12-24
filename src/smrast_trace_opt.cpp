@@ -128,7 +128,9 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
 void SmWriteCoalescer::apply_external_committed_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     if (len > static_cast<size_t>(UINT64_MAX - off)) return;
-    auto& sh = mems_[mem_id];
+    auto ins = mems_.emplace(mem_id, MemShadow{});
+    auto& sh = ins.first->second;
+    if (ins.second && default_untracked_external_) sh.untracked_external = true;
     const uint64_t end = off + static_cast<uint64_t>(len);
     if (sh.alloc_size > 0 && end > sh.alloc_size) {
         if (off >= sh.alloc_size) return;
@@ -138,7 +140,8 @@ void SmWriteCoalescer::apply_external_committed_write(uint64_t mem_id, uint64_t 
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
-        sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
+        const uint8_t init_valid = sh.untracked_external ? 0u : sh.valid_tag;
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), init_valid);
     }
     std::memcpy(sh.committed.data() + off, data, len);
     std::memcpy(sh.staging.data() + off, data, len);

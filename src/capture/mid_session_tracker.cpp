@@ -717,6 +717,99 @@ void MidSessionTracker::on_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
     snap_tracker_.record_ds_copy(src_ds, sb, sae, dst_ds, db, dae, count);
 }
 
+void MidSessionTracker::on_ds_update_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                                           uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
+    if ((!writes || write_cnt == 0u) && (!copies || copy_cnt == 0u)) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (writes && write_cnt > 0u) {
+        for (uint32_t i = 0u; i < write_cnt; ++i) {
+            const auto& w = writes[i];
+            if (!w.dstSet || w.descriptorCount == 0u) continue;
+            uint8_t kind = 0u;
+            switch (w.descriptorType) {
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                    kind = 1u; break;
+                case VK_DESCRIPTOR_TYPE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                    kind = 2u; break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                    kind = 3u; break;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+                    kind = 4u; break;
+#endif
+                default: kind = 0u; break;
+            }
+            const uint64_t ds_id = (uint64_t)(uintptr_t)w.dstSet;
+            if (kind == 1u && w.pBufferInfo) {
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    SnapDsSlot slot{};
+                    slot.kind = 1u;
+                    slot.desc_type = (uint32_t)w.descriptorType;
+                    slot.id0 = (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer;
+                    slot.id1 = w.pBufferInfo[k].offset;
+                    slot.id2 = w.pBufferInfo[k].range;
+                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
+                }
+            } else if (kind == 2u && w.pImageInfo) {
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    SnapDsSlot slot{};
+                    slot.kind = 2u;
+                    slot.desc_type = (uint32_t)w.descriptorType;
+                    slot.id0 = (uint64_t)(uintptr_t)w.pImageInfo[k].imageView;
+                    slot.id1 = (uint64_t)(uintptr_t)w.pImageInfo[k].sampler;
+                    slot.id2 = (uint64_t)w.pImageInfo[k].imageLayout;
+                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
+                }
+            } else if (kind == 3u && w.pTexelBufferView) {
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    SnapDsSlot slot{};
+                    slot.kind = 3u;
+                    slot.desc_type = (uint32_t)w.descriptorType;
+                    slot.id0 = (uint64_t)(uintptr_t)w.pTexelBufferView[k];
+                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
+                }
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+            } else if (kind == 4u) {
+                const VkWriteDescriptorSetAccelerationStructureKHR* asw = nullptr;
+                for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
+                    if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+                        asw = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
+                        break;
+                    }
+                }
+                if (asw && asw->pAccelerationStructures) {
+                    const uint32_t ac = std::min(w.descriptorCount, asw->accelerationStructureCount);
+                    for (uint32_t k = 0u; k < ac; ++k) {
+                        SnapDsSlot slot{};
+                        slot.kind = 4u;
+                        slot.desc_type = (uint32_t)w.descriptorType;
+                        slot.id0 = (uint64_t)(uintptr_t)asw->pAccelerationStructures[k];
+                        snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
+                    }
+                }
+#endif
+            }
+        }
+    }
+    if (copies && copy_cnt > 0u) {
+        for (uint32_t i = 0u; i < copy_cnt; ++i) {
+            const auto& c = copies[i];
+            if (!c.srcSet || !c.dstSet || c.descriptorCount == 0u) continue;
+            snap_tracker_.record_ds_copy(
+                (uint64_t)(uintptr_t)c.srcSet, c.srcBinding, c.srcArrayElement,
+                (uint64_t)(uintptr_t)c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount);
+        }
+    }
+}
+
 void MidSessionTracker::on_sparse_bind(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
     if (!infos || bind_info_cnt == 0u) return;
     std::lock_guard<std::mutex> lk(mtx_);
@@ -2279,19 +2372,25 @@ bool hook_take_snapshot(const std::string& snap_path, std::string* err_out) {
     return mid_session_tracker().export_snapshot(snap_path, shadow_sync, mapped_lookup, spv_flush, err_out);
 }
 
+static void hook_ds_update_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                                 uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
+    mid_session_tracker().on_ds_update_batch(write_cnt, writes, copy_cnt, copies);
+}
+
 } // namespace
 
 void install_mid_session_hooks() {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    g_cl.mid_snap_hook.on_obj_create    = hook_obj_create;
-    g_cl.mid_snap_hook.on_obj_attach    = hook_obj_attach;
-    g_cl.mid_snap_hook.on_obj_destroy   = hook_obj_destroy;
-    g_cl.mid_snap_hook.on_ds_clear      = hook_ds_clear;
-    g_cl.mid_snap_hook.on_ds_write      = hook_ds_write;
-    g_cl.mid_snap_hook.on_ds_copy       = hook_ds_copy;
-    g_cl.mid_snap_hook.on_sparse_bind   = hook_sparse_bind;
-    g_cl.mid_snap_hook.on_spv_cache     = hook_spv_cache;
-    g_cl.mid_snap_hook.on_take_snapshot = hook_take_snapshot;
+    g_cl.mid_snap_hook.on_obj_create      = hook_obj_create;
+    g_cl.mid_snap_hook.on_obj_attach      = hook_obj_attach;
+    g_cl.mid_snap_hook.on_obj_destroy     = hook_obj_destroy;
+    g_cl.mid_snap_hook.on_ds_clear        = hook_ds_clear;
+    g_cl.mid_snap_hook.on_ds_write        = hook_ds_write;
+    g_cl.mid_snap_hook.on_ds_copy         = hook_ds_copy;
+    g_cl.mid_snap_hook.on_ds_update_batch = hook_ds_update_batch;
+    g_cl.mid_snap_hook.on_sparse_bind     = hook_sparse_bind;
+    g_cl.mid_snap_hook.on_spv_cache       = hook_spv_cache;
+    g_cl.mid_snap_hook.on_take_snapshot   = hook_take_snapshot;
 }
 
 } // namespace smrast::capture
