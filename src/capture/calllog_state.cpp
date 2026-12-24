@@ -35,10 +35,11 @@ void sm_calllog_init_env() {
         // Match ONLY argv[0] (first NUL-terminated token) so wrapper launchers (proton/umu.exe) never match!
         if (!strstr(cmdline, pf)) return;
     }
+    g_cl.base_dir = d;
     g_cl.dir = d;
     mkdir(g_cl.dir.c_str(), 0755);
     const char* p = getenv("SMRAST_CALLLOG_POOL");
-    g_cl.pool_dir = (p && *p) ? std::string(p) : (g_cl.dir + "/pool");
+    g_cl.pool_dir = (p && *p) ? std::string(p) : (g_cl.base_dir + "/pool");
     mkdir(g_cl.pool_dir.c_str(), 0755);
 
     if (const char* ld = getenv("SMRAST_CALLLOG_LIVE_DUMP"); ld && *ld) {
@@ -84,7 +85,13 @@ void sm_calllog_init_env() {
     g_cl.init_chunk_seq = 0u;
     g_cl.init_flush_bytes = 32ull * 1024ull * 1024ull;
     g_cl.post_stop_idle = false;
-    g_cl.ww_idle_disarmed = false;
+    g_cl.snapshot_mode = false;
+    g_cl.snapshot_auto_pending = false;
+    g_cl.clip_seq = 0u;
+    if (const char* sm = getenv("SMRAST_CALLLOG_SNAPSHOT_MODE"); sm && atoi(sm) != 0) {
+        g_cl.snapshot_mode = true;
+    }
+    g_cl.ww_idle_disarmed = g_cl.snapshot_mode;
     if (const char* ifm = getenv("SMRAST_CALLLOG_INIT_FLUSH_MB"); ifm && *ifm) {
         long mb = atol(ifm);
         if (mb <= 0) g_cl.init_flush_bytes = 0u;
@@ -129,16 +136,22 @@ void sm_calllog_init_env() {
         g_cl.zstd.compress_cctx = (PfnZstdCompressCCtx)dlsym(g_cl.zstd.lib, "ZSTD_compressCCtx");
     }
 
-    std::string idx_path = g_cl.dir + "/index.jsonl";
-    g_cl.index_f = fopen(idx_path.c_str(), "a");
-    if (!g_cl.index_f) {
-        fprintf(stderr, "[SmCallLog] ERROR: failed opening capture index %s: %s\n",
-                idx_path.c_str(), strerror(errno));
-        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
-        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
-        return;
+    if (!g_cl.snapshot_mode) {
+        std::string idx_path = g_cl.dir + "/index.jsonl";
+        g_cl.index_f = fopen(idx_path.c_str(), "a");
+        if (!g_cl.index_f) {
+            fprintf(stderr, "[SmCallLog] ERROR: failed opening capture index %s: %s\n",
+                    idx_path.c_str(), strerror(errno));
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+            g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+            return;
+        }
+        if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
+    } else {
+        g_cl.index_f = nullptr;
+        g_cl.recording = false;
+        if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.snapshot_auto_pending = true;
     }
-    if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
     g_cl.scanner.start();
     g_cl.e_stop = false;
     g_cl.w_stop = false;
@@ -161,13 +174,13 @@ void sm_calllog_init_env() {
                                              : (g_cl.touched_mode_enabled ? "auto(touched+writewatch)" : "auto(writewatch)"));
     g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Recording), std::memory_order_release);
     const ClPageGeom& init_pg = cl_page_geom();
-    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s ww_gran=%zuKB(mmc=%llu) init_flush=%zuMB async_diff=%d dedup_ds=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d live_dump=%d\n",
+    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s ww_gran=%zuKB(mmc=%llu) init_flush=%zuMB async_diff=%d dedup_ds=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d snapshot_mode=%d live_dump=%d\n",
             g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str,
             (static_cast<size_t>(init_pg.ww_gran_pages) * init_pg.size) / 1024u,
             (unsigned long long)init_pg.vm_max_map_count,
             static_cast<size_t>(g_cl.init_flush_bytes / (1024ull * 1024ull)),
             (int)g_cl.async_diff, (int)g_cl.dedup_ds, (int)g_cl.fastcdc_enabled,
-            (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
+            (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.snapshot_mode, (int)g_cl.live_dump.enabled);
     if (!g_cl.uffd_wp_ready && (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP)) {
         const auto hq = smrast::common::probe_host_quota(/*probe_uffd=*/true);
         fprintf(stderr, "[SmCallLog] Fallback: uffd_wp unavailable (%s) -> using %s\n",
@@ -288,18 +301,36 @@ void sm_calllog_on_app_info(const VkApplicationInfo* ai) {
         }
         return r;
     };
-    std::string path = g_cl.dir + "/app_info.json";
-    FILE* f = fopen(path.c_str(), "w");
-    if (f) {
-        fprintf(f, "{\"app_name\":\"%s\",\"app_version\":%u,\"engine_name\":\"%s\",\"engine_version\":%u,\"api_version\":%u}\n",
-                esc(ai->pApplicationName).c_str(), ai->applicationVersion,
-                esc(ai->pEngineName).c_str(), ai->engineVersion, ai->apiVersion);
-        fclose(f);
+    char jbuf[1024];
+    int n = snprintf(jbuf, sizeof(jbuf),
+                     "{\"app_name\":\"%s\",\"app_version\":%u,\"engine_name\":\"%s\",\"engine_version\":%u,\"api_version\":%u}\n",
+                     esc(ai->pApplicationName).c_str(), ai->applicationVersion,
+                     esc(ai->pEngineName).c_str(), ai->engineVersion, ai->apiVersion);
+    if (n > 0) g_cl.app_info_json.assign(jbuf, (size_t)std::min<int>(n, (int)sizeof(jbuf) - 1));
+    if (!g_cl.snapshot_mode && !g_cl.app_info_json.empty()) {
+        std::string path = g_cl.dir + "/app_info.json";
+        FILE* f = fopen(path.c_str(), "w");
+        if (f) {
+            fwrite(g_cl.app_info_json.data(), 1, g_cl.app_info_json.size(), f);
+            fclose(f);
+        }
     }
 }
 
 bool sm_calllog_is_recording() {
     return g_sm_calllog_enabled && g_cl.recording;
+}
+
+bool sm_calllog_is_snapshot_mode() {
+    return g_sm_calllog_enabled && g_cl.snapshot_mode;
+}
+
+void sm_calllog_on_free_ds(uint64_t ds_id) {
+    if (!g_sm_calllog_enabled || !ds_id) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_obj_destroy) {
+        g_cl.mid_snap_hook.on_obj_destroy(MID_SNAP_DESCRIPTOR_SET, ds_id, 0u, nullptr, 0u);
+    }
 }
 
 uint64_t sm_calllog_next_frame_id() {
@@ -310,31 +341,53 @@ uint64_t sm_calllog_next_frame_id() {
 bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path) {
     if (!g_sm_calllog_enabled) return false;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    // Lightweight zero-trace snapshot via <dir>/calllog.req: "snap" or "snap <path>" or "snap:<path>"
-    // Works regardless of g_cl.recording or SMRAST_CALLLOG_LIVE_DUMP, with zero trace/init writes!
-    if (!g_cl.dir.empty()) {
-        std::string req = g_cl.dir + "/calllog.req";
+    const std::string& ctrl_dir = !g_cl.base_dir.empty() ? g_cl.base_dir : g_cl.dir;
+    auto parse_snap_dest = [&](const char* raw, bool allow_bare_path) -> bool {
+        if (!raw) return false;
+        const char* p = raw;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (strncmp(p, "snap", 4) == 0 &&
+            (p[4] == '\0' || p[4] == '\n' || p[4] == '\r' || p[4] == ' ' || p[4] == '\t' || p[4] == ':')) {
+            p += 4;
+            while (*p == ' ' || *p == '\t' || *p == ':') ++p;
+        } else if (!allow_bare_path) {
+            return false;
+        }
+        std::string custom(p);
+        while (!custom.empty() && (custom.back() == '\n' || custom.back() == '\r' || custom.back() == ' ' || custom.back() == '\t')) {
+            custom.pop_back();
+        }
+        if (custom.empty()) {
+            out_path = ctrl_dir + "/snap.ppm";
+        } else if (custom[0] == '/') {
+            out_path = custom;
+        } else {
+            out_path = ctrl_dir + "/" + custom;
+        }
+        return true;
+    };
+    // Dedicated <base_dir>/calllog.snap checked FIRST (zero race with calllog.req start/stop!)
+    if (!ctrl_dir.empty()) {
+        std::string snap_req = ctrl_dir + "/calllog.snap";
+        if (access(snap_req.c_str(), F_OK) == 0) {
+            FILE* rf = fopen(snap_req.c_str(), "r");
+            char rbuf[512]{};
+            if (rf) { if (fgets(rbuf, sizeof(rbuf), rf)) {} fclose(rf); }
+            unlink(snap_req.c_str());
+            (void)parse_snap_dest(rbuf, /*allow_bare_path=*/true);
+            fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.snap) -> %s (recording=%d)\n",
+                    out_path.c_str(), (int)g_cl.recording);
+            return true;
+        }
+        // Backward compatibility: <base_dir>/calllog.req containing "snap" / "snap <path>" / "snap:<path>"
+        std::string req = ctrl_dir + "/calllog.req";
         if (access(req.c_str(), F_OK) == 0) {
             FILE* rf = fopen(req.c_str(), "r");
             char rbuf[512]{};
             if (rf) { if (fgets(rbuf, sizeof(rbuf), rf)) {} fclose(rf); }
-            if (strncmp(rbuf, "snap", 4) == 0 &&
-                (rbuf[4] == '\0' || rbuf[4] == '\n' || rbuf[4] == '\r' || rbuf[4] == ' ' || rbuf[4] == '\t' || rbuf[4] == ':')) {
+            if (parse_snap_dest(rbuf, /*allow_bare_path=*/false)) {
                 unlink(req.c_str());
-                const char* p = rbuf + 4;
-                while (*p == ' ' || *p == '\t' || *p == ':') ++p;
-                std::string custom(p);
-                while (!custom.empty() && (custom.back() == '\n' || custom.back() == '\r' || custom.back() == ' ' || custom.back() == '\t')) {
-                    custom.pop_back();
-                }
-                if (custom.empty()) {
-                    out_path = g_cl.dir + "/snap.ppm";
-                } else if (custom[0] == '/') {
-                    out_path = custom;
-                } else {
-                    out_path = g_cl.dir + "/" + custom;
-                }
-                fprintf(stderr, "[SmCallLog] Zero-trace SNAP requested -> %s (recording=%d)\n",
+                fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.req) -> %s (recording=%d)\n",
                         out_path.c_str(), (int)g_cl.recording);
                 return true;
             }
@@ -363,6 +416,7 @@ void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t 
     if (host_visible) g_cl.hv_mems.insert(mem);
     else g_cl.hv_mems.erase(mem);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     if (alloc_flags != 0u || opaque_addr != 0ULL || ded_img != VK_NULL_HANDLE || ded_buf != VK_NULL_HANDLE) {
         append_u8(dst, SMCL_OP_ALLOC_MEM_V2);
         append_u64(dst, (uint64_t)(uintptr_t)mem);
@@ -380,6 +434,10 @@ void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t 
         append_u32(dst, mem_type_idx);
         append_u32(dst, host_visible);
     }
+    uint8_t dk[2]; uint64_t di[2]; size_t dc = 0u;
+    if (ded_img != VK_NULL_HANDLE) { dk[dc] = MID_SNAP_IMAGE; di[dc++] = (uint64_t)(uintptr_t)ded_img; }
+    if (ded_buf != VK_NULL_HANDLE) { dk[dc] = MID_SNAP_BUFFER; di[dc++] = (uint64_t)(uintptr_t)ded_buf; }
+    mid_snap_notify_create_locked(MID_SNAP_MEMORY, (uint64_t)(uintptr_t)mem, dst, snap_op_off, dk, di, dc);
 }
 
 void sm_calllog_on_free_memory(VkDeviceMemory mem) {
@@ -401,8 +459,10 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
         g_cl.mapped.erase(mit);
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_FREE_MEM);
     append_u64(dst, (uint64_t)(uintptr_t)mem);
+    mid_snap_notify_destroy_locked(MID_SNAP_MEMORY, (uint64_t)(uintptr_t)mem, dst, snap_op_off);
     g_cl.alloc_sizes.erase(mem);
     g_cl.hv_mems.erase(mem);
     g_cl.mem_usage.erase(mem);
@@ -425,9 +485,32 @@ void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id) {
     if (!g_sm_calllog_enabled || !handle_id) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_DESTROY_OBJ);
     append_u8(dst, (uint8_t)kind);
     append_u64(dst, handle_id);
+    if (g_cl.snapshot_mode) {
+        uint8_t sk = 255u;
+        switch (kind) {
+            case SMCL_DESTROY_BUF:      sk = MID_SNAP_BUFFER; break;
+            case SMCL_DESTROY_IMG:      sk = MID_SNAP_IMAGE; break;
+            case SMCL_DESTROY_IVIEW:    sk = MID_SNAP_IMAGE_VIEW; break;
+            case SMCL_DESTROY_BVIEW:    sk = MID_SNAP_BUFFER_VIEW; break;
+            case SMCL_DESTROY_MOD:      sk = MID_SNAP_SHADER_MODULE; break;
+            case SMCL_DESTROY_PIPE:     sk = MID_SNAP_PIPELINE; break;
+            case SMCL_DESTROY_SAMP:     sk = MID_SNAP_SAMPLER; break;
+            case SMCL_DESTROY_DSL:      sk = MID_SNAP_DSL; break;
+            case SMCL_DESTROY_PL:       sk = MID_SNAP_PIPE_LAYOUT; break;
+            case SMCL_DESTROY_FB:       sk = MID_SNAP_FRAMEBUFFER; break;
+            case SMCL_DESTROY_RP:       sk = MID_SNAP_RENDER_PASS; break;
+            case SMCL_DESTROY_QPOOL:    sk = MID_SNAP_QUERY_POOL; break;
+            case SMCL_DESTROY_AS:       sk = MID_SNAP_ACCEL_STRUCT; break;
+            case SMCL_DESTROY_MICROMAP: sk = MID_SNAP_MICROMAP; break;
+            case SMCL_DESTROY_SEM:      sk = MID_SNAP_SEMAPHORE; break;
+            default: break;
+        }
+        if (sk != 255u) mid_snap_notify_destroy_locked(sk, handle_id, dst, snap_op_off);
+    }
     if (kind == SMCL_DESTROY_BUF) {
         VkBuffer b = (VkBuffer)(uintptr_t)handle_id;
         g_cl.buf_app_usage.erase(b);
@@ -521,12 +604,14 @@ static void promote_readback_to_ww_locked(VkDeviceMemory mem) {
     if (mpit == g_cl.mapped.end()) return;
     MappedRegion& r = mpit->second;
     if (r.track_mode != SlabTrackMode::READBACK_SKIP) return;
-    auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
-    if (r.host_ptr && r.size > 0 && r.size <= 2048ull * 1024ull * 1024ull) {
-        std::vector<std::pair<size_t, size_t>> full{{0u, (size_t)r.size}};
-        scan_mapped_ranges_locked(mem, r, full, sink);
+    if (!(g_cl.snapshot_mode && !g_cl.recording)) {
+        auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+        if (r.host_ptr && r.size > 0 && r.size <= 2048ull * 1024ull * 1024ull) {
+            std::vector<std::pair<size_t, size_t>> full{{0u, (size_t)r.size}};
+            scan_mapped_ranges_locked(mem, r, full, sink);
+        }
+        if (!g_cl.recording) g_cl.init_dirty = true;
     }
-    if (!g_cl.recording) g_cl.init_dirty = true;
     const ClPageGeom& pg_geom = cl_page_geom();
     uintptr_t raw_lo = (uintptr_t)r.host_ptr;
     uintptr_t raw_hi = raw_lo + (size_t)r.size;
@@ -574,10 +659,12 @@ bool upgrade_touched_slab_to_ww_locked(VkDeviceMemory mem) {
     MappedRegion& r = mpit->second;
     if (r.track_mode != SlabTrackMode::TOUCHED_RANGE) return false;
 
-    auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
-    std::vector<std::pair<size_t, size_t>> full{{0u, (size_t)r.size}};
-    scan_mapped_ranges_locked(mem, r, full, sink);
-    if (!g_cl.recording) g_cl.init_dirty = true;
+    if (!(g_cl.snapshot_mode && !g_cl.recording)) {
+        auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+        std::vector<std::pair<size_t, size_t>> full{{0u, (size_t)r.size}};
+        scan_mapped_ranges_locked(mem, r, full, sink);
+        if (!g_cl.recording) g_cl.init_dirty = true;
+    }
 
     if (g_cl.touched_slabs_active > 0) g_cl.touched_slabs_active--;
     g_cl.touched_slabs_upgraded++;
@@ -632,6 +719,7 @@ void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci, VkB
     g_cl.buf_app_usage[buf] = u;
     g_cl.buf_sizes[buf] = ci->size;
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     if (ci->flags != 0u || opaque_addr != 0ULL) {
         append_u8(dst, SMCL_OP_CREATE_BUFFER_V2);
         append_u64(dst, (uint64_t)(uintptr_t)buf);
@@ -647,6 +735,7 @@ void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci, VkB
         append_u32(dst, (uint32_t)u);
         append_u32(dst, (uint32_t)ci->sharingMode);
     }
+    mid_snap_notify_create_locked(MID_SNAP_BUFFER, (uint64_t)(uintptr_t)buf, dst, snap_op_off);
 }
 
 static void add_bda_range_locked(VkDeviceMemory mem, VkDeviceSize lo, VkDeviceSize hi) {
@@ -728,12 +817,18 @@ bool serialize_bind_sparse_locked(std::vector<uint8_t>& dst, uint32_t bind_info_
 void sm_calllog_on_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
     if (!g_sm_calllog_enabled || !infos || bind_info_cnt == 0u) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_sparse_bind) {
+        g_cl.mid_snap_hook.on_sparse_bind(bind_info_cnt, infos);
+    }
     serialize_bind_sparse_locked(obj_sink_locked(), bind_info_cnt, infos);
 }
 
 bool sm_calllog_serialize_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos, std::vector<uint8_t>& out_pkt) {
     if (!g_sm_calllog_enabled || !infos || bind_info_cnt == 0u) return false;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_sparse_bind) {
+        g_cl.mid_snap_hook.on_sparse_bind(bind_info_cnt, infos);
+    }
     out_pkt.clear();
     return serialize_bind_sparse_locked(out_pkt, bind_info_cnt, infos);
 }
@@ -767,9 +862,11 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
             // uffd_submit_shadow! Otherwise uffd_submit_shadow would absorb un-flushed CPU writes and
             // writeback_diff_bytes would skip writing them to r.real_ptr!
             if (mit->second.track_mode == SlabTrackMode::UFFD_WP) {
-                auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
-                scan_single_mapped_locked(mem, mit->second, sink, /*is_unmap=*/false);
-                if (!g_cl.recording) g_cl.init_dirty = true;
+                if (!(g_cl.snapshot_mode && !g_cl.recording)) {
+                    auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+                    scan_single_mapped_locked(mem, mit->second, sink, /*is_unmap=*/false);
+                    if (!g_cl.recording) g_cl.init_dirty = true;
+                }
                 mit->second.uffd_may_gpu_write = true;
                 if (mit->second.uffd_submit_shadow.empty() && mit->second.size > 0 && mit->second.host_ptr) {
                     mit->second.uffd_submit_shadow.assign(mit->second.host_ptr, mit->second.host_ptr + (size_t)mit->second.size);
@@ -810,10 +907,14 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
     if (buf) {
         g_cl.buf_bindings[buf] = {mem, offset, eff_sz, app_u};
         auto& dst = obj_sink_locked();
+        const size_t snap_op_off = dst.size();
         append_u8(dst, SMCL_OP_BIND_BUF_MEM);
         append_u64(dst, (uint64_t)(uintptr_t)buf);
         append_u64(dst, (uint64_t)(uintptr_t)mem);
         append_u64(dst, offset);
+        const uint8_t dk = MID_SNAP_MEMORY;
+        const uint64_t di = (uint64_t)(uintptr_t)mem;
+        mid_snap_notify_attach_locked(MID_SNAP_BUFFER, (uint64_t)(uintptr_t)buf, dst, snap_op_off, &dk, &di, 1u);
     }
 }
 
@@ -835,10 +936,12 @@ void sm_calllog_on_get_bda(VkBuffer buf, VkDeviceAddress bda) {
     }
     if (bda != 0ULL) {
         auto& dst = obj_sink_locked();
+        const size_t snap_op_off = dst.size();
         append_u8(dst, SMCL_OP_GET_BDA);
         append_u64(dst, (uint64_t)(uintptr_t)buf);
         append_u64(dst, (uint64_t)bda);
         append_u64(dst, (uint64_t)bsz);
+        mid_snap_notify_attach_locked(MID_SNAP_BUFFER, (uint64_t)(uintptr_t)buf, dst, snap_op_off);
     }
 }
 
@@ -856,6 +959,7 @@ void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci) {
     }
     uint32_t vfc = (fl && fl->pViewFormats) ? fl->viewFormatCount : 0u;
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, vfc ? SMCL_OP_CREATE_IMAGE_V2 : SMCL_OP_CREATE_IMAGE);
     append_u64(dst, (uint64_t)(uintptr_t)img);
     append_u32(dst, (uint32_t)ci->imageType);
@@ -873,6 +977,7 @@ void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci) {
         append_u32(dst, vfc);
         append_bytes(dst, fl->pViewFormats, vfc * sizeof(VkFormat));
     }
+    mid_snap_notify_create_locked(MID_SNAP_IMAGE, (uint64_t)(uintptr_t)img, dst, snap_op_off);
 }
 
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset) {
@@ -896,21 +1001,27 @@ void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize 
     g_cl.img_bindings[img] = {mem, offset, est};
     if (g_cl.hv_mems.count(mem)) g_cl.hv_img_count++;
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_BIND_IMG_MEM);
     append_u64(dst, (uint64_t)(uintptr_t)img);
     append_u64(dst, (uint64_t)(uintptr_t)mem);
     append_u64(dst, offset);
+    const uint8_t dk = MID_SNAP_MEMORY;
+    const uint64_t di = (uint64_t)(uintptr_t)mem;
+    mid_snap_notify_attach_locked(MID_SNAP_IMAGE, (uint64_t)(uintptr_t)img, dst, snap_op_off, &dk, &di, 1u);
 }
 
 void sm_calllog_on_swapchain_image(VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
     if (!g_sm_calllog_enabled || !img) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_SWAPCHAIN_IMG);
     append_u64(dst, (uint64_t)(uintptr_t)img);
     append_u32(dst, (uint32_t)fmt);
     append_u32(dst, w);
     append_u32(dst, h);
+    mid_snap_notify_create_locked(MID_SNAP_IMAGE, (uint64_t)(uintptr_t)img, dst, snap_op_off);
 }
 
 void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateInfo* ci) {
@@ -937,6 +1048,7 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
         }
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, ext_mask ? SMCL_OP_CREATE_IMG_VIEW_V2 : SMCL_OP_CREATE_IMG_VIEW);
     append_u64(dst, (uint64_t)(uintptr_t)view);
     append_u64(dst, (uint64_t)(uintptr_t)ci->image);
@@ -957,6 +1069,9 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
         if (ext_mask & 2u) append_bytes(dst, &min_lod, sizeof(min_lod));
         if (ext_mask & 4u) { append_u32(dst, slice_off); append_u32(dst, slice_cnt); }
     }
+    const uint8_t dk = MID_SNAP_IMAGE;
+    const uint64_t di = (uint64_t)(uintptr_t)ci->image;
+    mid_snap_notify_create_locked(MID_SNAP_IMAGE_VIEW, (uint64_t)(uintptr_t)view, dst, snap_op_off, &dk, &di, 1u);
 }
 
 void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateInfo* ci) {
@@ -972,6 +1087,7 @@ void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateI
         }
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     if (usage2 != 0ULL) {
         append_u8(dst, SMCL_OP_CREATE_BUF_VIEW_V2);
         append_u64(dst, (uint64_t)(uintptr_t)bv);
@@ -988,6 +1104,9 @@ void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateI
         append_u64(dst, ci->offset);
         append_u64(dst, ci->range);
     }
+    const uint8_t dk = MID_SNAP_BUFFER;
+    const uint64_t di = (uint64_t)(uintptr_t)ci->buffer;
+    mid_snap_notify_create_locked(MID_SNAP_BUFFER_VIEW, (uint64_t)(uintptr_t)bv, dst, snap_op_off, &dk, &di, 1u);
 }
 
 void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci) {
@@ -1012,6 +1131,7 @@ void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci)
     VkSamplerCreateInfo pod = *ci;
     pod.pNext = nullptr;
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, ext_mask ? SMCL_OP_CREATE_SAMPLER_V2 : SMCL_OP_CREATE_SAMPLER);
     append_u64(dst, (uint64_t)(uintptr_t)samp);
     append_bytes(dst, &pod, sizeof(pod));
@@ -1020,6 +1140,7 @@ void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci)
         if (ext_mask & 1u) { append_bytes(dst, &cbc_val, sizeof(cbc_val)); append_u32(dst, (uint32_t)cbc_fmt); }
         if (ext_mask & 2u) append_u32(dst, (uint32_t)red_mode);
     }
+    mid_snap_notify_create_locked(MID_SNAP_SAMPLER, (uint64_t)(uintptr_t)samp, dst, snap_op_off);
 }
 
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes) {
@@ -1031,13 +1152,15 @@ void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size
     } else {
         g_cl.bda_mods.erase(mod_handle);
     }
-    Hash128 h = store_pool_blob_locked(code, code_bytes, "spv");
+    Hash128 h = store_spv_blob_locked(code, code_bytes);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_SHADER_MODULE);
     append_u64(dst, mod_handle);
     append_u32(dst, (uint32_t)code_bytes);
     append_u64(dst, h.h0);
     append_u64(dst, h.h1);
+    mid_snap_notify_create_locked(MID_SNAP_SHADER_MODULE, mod_handle, dst, snap_op_off);
 }
 
 void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLayoutCreateInfo* ci) {
@@ -1063,6 +1186,8 @@ void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLa
     bool need_v2 = any_immut || (bf && bf->bindingCount > 0 && bf->pBindingFlags) ||
                    (mut && mut->mutableDescriptorTypeListCount > 0 && mut->pMutableDescriptorTypeLists);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
+    // snap_op_off captures leading DSL create op
     if (need_v2) {
         append_u8(dst, SMCL_OP_CREATE_DSL_V2);
         append_u64(dst, (uint64_t)(uintptr_t)dsl);
@@ -1106,12 +1231,34 @@ void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLa
             append_u32(dst, (uint32_t)b.stageFlags);
         }
     }
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        if (any_immut) {
+            for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+                const auto& b = ci->pBindings[i];
+                if (b.pImmutableSamplers && b.descriptorCount > 0 &&
+                    (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                     b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+                    for (uint32_t k = 0; k < b.descriptorCount; ++k) {
+                        if (b.pImmutableSamplers[k]) {
+                            dk.push_back(MID_SNAP_SAMPLER);
+                            di.push_back((uint64_t)(uintptr_t)b.pImmutableSamplers[k]);
+                        }
+                    }
+                }
+            }
+        }
+        mid_snap_notify_create_locked(MID_SNAP_DSL, (uint64_t)(uintptr_t)dsl, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 
 void sm_calllog_on_create_pipe_layout(VkPipelineLayout pl, const VkPipelineLayoutCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !pl || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_PIPE_LAYOUT);
     append_u64(dst, (uint64_t)(uintptr_t)pl);
     append_u32(dst, ci->setLayoutCount);
@@ -1120,12 +1267,27 @@ void sm_calllog_on_create_pipe_layout(VkPipelineLayout pl, const VkPipelineLayou
     append_u32(dst, ci->pushConstantRangeCount);
     for (uint32_t i = 0; i < ci->pushConstantRangeCount; ++i)
         append_bytes(dst, &ci->pPushConstantRanges[i], sizeof(VkPushConstantRange));
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        dk.reserve(ci->setLayoutCount);
+        di.reserve(ci->setLayoutCount);
+        for (uint32_t i = 0; i < ci->setLayoutCount; ++i) {
+            if (ci->pSetLayouts[i]) {
+                dk.push_back(MID_SNAP_DSL);
+                di.push_back((uint64_t)(uintptr_t)ci->pSetLayouts[i]);
+            }
+        }
+        mid_snap_notify_create_locked(MID_SNAP_PIPE_LAYOUT, (uint64_t)(uintptr_t)pl, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 
 void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !rp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_RENDER_PASS);
     append_u64(dst, (uint64_t)(uintptr_t)rp);
     append_u32(dst, ci->attachmentCount);
@@ -1144,12 +1306,14 @@ void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateI
         for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k)
             append_bytes(dst, &sp.pInputAttachments[k], sizeof(VkAttachmentReference));
     }
+    mid_snap_notify_create_locked(MID_SNAP_RENDER_PASS, (uint64_t)(uintptr_t)rp, dst, snap_op_off);
 }
 
 void sm_calllog_on_create_framebuffer(VkFramebuffer fb, const VkFramebufferCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !fb || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_FRAMEBUFFER);
     append_u64(dst, (uint64_t)(uintptr_t)fb);
     append_u64(dst, (uint64_t)(uintptr_t)ci->renderPass);
@@ -1159,5 +1323,20 @@ void sm_calllog_on_create_framebuffer(VkFramebuffer fb, const VkFramebufferCreat
     append_u32(dst, ci->attachmentCount);
     for (uint32_t i = 0; i < ci->attachmentCount; ++i)
         append_u64(dst, (uint64_t)(uintptr_t)ci->pAttachments[i]);
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        if (ci->renderPass) { dk.push_back(MID_SNAP_RENDER_PASS); di.push_back((uint64_t)(uintptr_t)ci->renderPass); }
+        if (!(ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && ci->pAttachments) {
+            for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+                if (ci->pAttachments[i]) {
+                    dk.push_back(MID_SNAP_IMAGE_VIEW);
+                    di.push_back((uint64_t)(uintptr_t)ci->pAttachments[i]);
+                }
+            }
+        }
+        mid_snap_notify_create_locked(MID_SNAP_FRAMEBUFFER, (uint64_t)(uintptr_t)fb, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 

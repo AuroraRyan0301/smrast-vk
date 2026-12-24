@@ -699,7 +699,7 @@ static void harvest_touched_range_locked(void* const* cb_keys, uint32_t cb_cnt, 
 
 static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt = 0) {
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             harvest_all_hw_dirty_locked(g_cl.init_stream);
             harvest_touched_range_locked(cb_keys, cb_cnt, g_cl.init_stream);
@@ -743,7 +743,7 @@ static void emit_cbs_locked(void* const* cb_keys, uint32_t count) {
     flush_ds_pending_locked();
     if (!cb_keys || count == 0) return;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             g_cl.init_dirty = true;
             for (uint32_t i = 0; i < count; ++i) {
@@ -803,7 +803,7 @@ void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     flush_ds_pending_locked();
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             g_cl.init_dirty = true;
             for (uint32_t i = 0; i < count; ++i) {
@@ -829,15 +829,18 @@ void sm_calllog_on_create_semaphore(VkSemaphore sem, uint8_t sem_type, uint64_t 
     if (!g_sm_calllog_enabled || !sem) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_SEMAPHORE);
     append_u64(dst, (uint64_t)(uintptr_t)sem);
     append_u8(dst, sem_type);
     append_u64(dst, initial_val);
+    mid_snap_notify_create_locked(MID_SNAP_SEMAPHORE, (uint64_t)(uintptr_t)sem, dst, snap_op_off);
 }
 
 void sm_calllog_on_host_signal_sem(VkSemaphore sem, uint64_t value) {
     if (!g_sm_calllog_enabled || !sem) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (g_cl.snapshot_mode && !g_cl.recording) return;
     auto& dst = obj_sink_locked();
     append_u8(dst, SMCL_OP_HOST_SIGNAL_SEM);
     append_u64(dst, (uint64_t)(uintptr_t)sem);
@@ -850,8 +853,9 @@ void sm_calllog_on_register_queue(uint64_t queue_id, uint32_t family, uint32_t i
                                   uint32_t create_flags, uint32_t qfam_flags, uint8_t compat_slot) {
     if (!g_sm_calllog_enabled || queue_id == 0ull) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    auto& dst = g_cl.init_stream;
-    g_cl.init_dirty = true;
+    auto& dst = g_cl.snapshot_mode ? obj_sink_locked() : g_cl.init_stream;
+    if (!g_cl.snapshot_mode) g_cl.init_dirty = true;
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_REGISTER_QUEUE);
     append_u64(dst, queue_id);
     append_u32(dst, family);
@@ -859,6 +863,7 @@ void sm_calllog_on_register_queue(uint64_t queue_id, uint32_t family, uint32_t i
     append_u32(dst, create_flags);
     append_u32(dst, qfam_flags);
     append_u8(dst, compat_slot);
+    mid_snap_notify_create_locked(MID_SNAP_QUEUE, queue_id, dst, snap_op_off);
 }
 
 uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, uint8_t flags,
@@ -871,7 +876,7 @@ uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, ui
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = nullptr;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return 0ull;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return 0ull;
         g_cl.init_dirty = true;
         dst_p = &g_cl.init_stream;
     } else {
@@ -916,7 +921,7 @@ void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -933,7 +938,7 @@ void sm_calllog_on_host_wait_sync(uint8_t wait_kind, uint64_t obj_id, uint64_t v
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -949,7 +954,7 @@ void sm_calllog_on_acquire_sync(uint64_t swapchain_id, uint32_t img_idx, uint64_
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -967,7 +972,7 @@ void sm_calllog_on_present_sync(uint64_t queue_id, uint64_t swapchain_id, uint32
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -990,7 +995,7 @@ void sm_calllog_emit_submit_mq(uint8_t queue_slot,
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = nullptr;
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
         dst_p = &g_cl.init_stream;
     } else {
@@ -1030,6 +1035,10 @@ void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
                                     uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
     if (!g_sm_calllog_enabled || !infos || bind_info_cnt == 0u) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_sparse_bind) {
+        g_cl.mid_snap_hook.on_sparse_bind(bind_info_cnt, infos);
+    }
+    if (g_cl.snapshot_mode && !g_cl.recording) return;
     std::vector<uint8_t> sp_pkt;
     if (!serialize_bind_sparse_locked(sp_pkt, bind_info_cnt, infos) || sp_pkt.size() <= 1) return;
     auto& dst = obj_sink_locked();
@@ -1062,19 +1071,201 @@ void sm_calllog_on_submit(void* const* cb_keys, uint32_t count) {
     emit_cbs_locked(cb_keys, count);
 }
 
+static void mkdir_p_clip(const std::string& path) {
+    if (path.empty()) return;
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            (void)mkdir(cur.c_str(), 0755);
+        }
+    }
+    (void)mkdir(path.c_str(), 0755);
+}
+
+// Snapshot shadow_sync, mapped_lookup, and spv_flush are wired inside hook_take_snapshot()
+
+static void stop_snapshot_clip_locked(uint64_t frame_id) {
+    flush_ds_pending_locked();
+    g_cl.recording = false;
+    drain_writer();
+    {
+        std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
+        if (g_cl.index_f) {
+            fflush(g_cl.index_f);
+            fclose(g_cl.index_f);
+            g_cl.index_f = nullptr;
+        }
+    }
+    // Race-free cleanup after encoder/writer drain: 0 idle RAM, 0 idle SIGSEGV faults
+    g_cl.cur_stream.clear();
+    g_cl.cur_cuts.clear();
+    g_cl.cur_arena.clear();
+    g_cl.cur_rp_blocks.clear();
+    g_cl.prev_frame_rp_hashes.clear();
+    g_cl.snap_scratch_stream.clear();
+    {
+        std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+        g_cl.ds_pending_buf.clear();
+    }
+    g_cl.ds_tracker = SmDescStateTracker{};
+    g_cl.shadows.clear();
+    ww_set_idle_disarmed_locked(true, /*zero_overflow=*/false);
+    g_cl.post_stop_idle = false;
+    fprintf(stderr, "[SmCallLog] Mid-session clip STOPPED at frame %llu (dir=%s frames=%llu, WRITEWATCH disarmed -> 0 faults)\n",
+            (unsigned long long)frame_id, g_cl.dir.c_str(), (unsigned long long)g_cl.present_frames);
+}
+
+static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& requested_dir) {
+    if (g_cl.recording) {
+        stop_snapshot_clip_locked(frame_id);
+    } else {
+        drain_writer();
+    }
+    std::string clip_dir = requested_dir;
+    const uint32_t seq = ++g_cl.clip_seq;
+    if (clip_dir.empty()) {
+        char cbuf[512];
+        snprintf(cbuf, sizeof(cbuf), "%s/clip_%04u", g_cl.base_dir.c_str(), seq);
+        clip_dir = cbuf;
+    }
+    mkdir_p_clip(clip_dir);
+    mkdir_p_clip(g_cl.pool_dir);
+
+    // Ensure <clip_dir>/pool resolves to shared g_cl.pool_dir (so smrast_replay <clip_dir> finds all .spv/.cb/.mem blobs)
+    const std::string clip_pool = clip_dir + "/pool";
+    if (clip_pool != g_cl.pool_dir && access(clip_pool.c_str(), F_OK) != 0) {
+        if (symlink(g_cl.pool_dir.c_str(), clip_pool.c_str()) != 0) {
+            fprintf(stderr, "[SmCallLog] WARN: symlink(%s -> %s) failed: %s\n",
+                    clip_pool.c_str(), g_cl.pool_dir.c_str(), strerror(errno));
+        }
+    }
+
+    // Idle-cached .spv shader blobs are flushed into g_cl.pool_dir by on_take_snapshot()
+
+    // Write cached app_info.json into clip_dir
+    if (!g_cl.app_info_json.empty()) {
+        std::string ai_path = clip_dir + "/app_info.json";
+        FILE* af = fopen(ai_path.c_str(), "w");
+        if (af) {
+            fwrite(g_cl.app_info_json.data(), 1, g_cl.app_info_json.size(), af);
+            fclose(af);
+        }
+    }
+
+    // Rotate active clip output directory & reset per-clip stream/shadow/DS state
+    g_cl.dir = clip_dir;
+    g_cl.present_frames = 0ull;
+    g_cl.init_chunk_seq = 0u;
+    g_cl.init_dirty = false;
+    g_cl.init_stream.clear();
+    g_cl.init_cuts.clear();
+    g_cl.init_arena.clear();
+    g_cl.cur_stream.clear();
+    g_cl.cur_cuts.clear();
+    g_cl.cur_arena.clear();
+    g_cl.cur_rp_blocks.clear();
+    g_cl.prev_frame_rp_hashes.clear();
+    g_cl.snap_scratch_stream.clear();
+    g_cl.frame_draws = 0u;
+    g_cl.frame_dispatches = 0u;
+    g_cl.frame_rp_repeats = 0u;
+    g_cl.frame_scan_us = 0ull;
+    g_cl.ds_tracker = SmDescStateTracker{};
+    g_cl.shadows.clear();
+    {
+        std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+        g_cl.ds_pending_buf.clear();
+    }
+
+    const std::string snap_path = clip_dir + "/snapshot.smsn";
+    if (!g_cl.mid_snap_hook.on_take_snapshot) {
+        fprintf(stderr, "[SmCallLog] ERROR: SMRAST_CALLLOG_SNAPSHOT_MODE=1 requires mid_snap_hook.on_take_snapshot (fail-closed)\n");
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        return false;
+    }
+    std::string snap_err;
+    const bool ok = g_cl.mid_snap_hook.on_take_snapshot(snap_path, &snap_err);
+    if (!ok) {
+        fprintf(stderr, "[SmCallLog] ERROR: Mid-session snapshot export FAILED (%s): %s — fail-closed, staying disarmed\n",
+                snap_path.c_str(), snap_err.c_str());
+        g_cl.shadows.clear();
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        return false;
+    }
+
+    // Open fresh <clip_dir>/index.jsonl
+    {
+        std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
+        if (g_cl.index_f) {
+            fflush(g_cl.index_f);
+            fclose(g_cl.index_f);
+            g_cl.index_f = nullptr;
+        }
+        std::string idx_path = clip_dir + "/index.jsonl";
+        g_cl.index_f = fopen(idx_path.c_str(), "w");
+        if (!g_cl.index_f) {
+            fprintf(stderr, "[SmCallLog] ERROR: failed to open %s: %s\n", idx_path.c_str(), strerror(errno));
+            g_cl.shadows.clear();
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+            g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+            return false;
+        }
+    }
+
+    // Arm WRITEWATCH with zero_overflow=true so ONLY pages dirtied AFTER snapshot.smsn are recorded in f000001+!
+    g_cl.post_stop_idle = false;
+    ww_set_idle_disarmed_locked(false, /*zero_overflow=*/true);
+    g_cl.recording = true;
+    g_cl.snapshot_auto_pending = false;
+    fprintf(stderr, "[SmCallLog] Mid-session clip #%u STARTED at frame %llu -> %s (snapshot=%s, WRITEWATCH armed zero_overflow=1)\n",
+            seq, (unsigned long long)frame_id, clip_dir.c_str(), snap_path.c_str());
+    return true;
+}
+
+static std::string parse_start_clip_dir(const char* buf) {
+    // Supports "start", "start <clip_dir>", "start:<clip_dir>"
+    const char* p = buf + 5;
+    if (*p == ':') ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    std::string out(p);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ' || out.back() == '\t')) {
+        out.pop_back();
+    }
+    return out;
+}
+
 void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, uint32_t h, VkFormat fmt,
                            uint64_t vclock_ns, uint64_t audio_sample_start, uint32_t audio_sample_count) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    std::string req = g_cl.dir + "/calllog.req";
+
+    // Handle auto-start in snapshot mode (when SMRAST_CALLLOG_RECORDING=1 was set at launch)
+    if (g_cl.snapshot_mode && g_cl.snapshot_auto_pending && !g_cl.recording) {
+        g_cl.snapshot_auto_pending = false;
+        (void)start_snapshot_clip_locked(frame_id, "");
+        return; // Snapshot captured end-of-frame N; clip f000001 starts cleanly on frame N+1!
+    }
+
+    // Always poll calllog.req in base_dir (original SMRAST_CALLLOG_DIR) so clip rotation never breaks control!
+    const std::string& ctrl_dir = g_cl.base_dir.empty() ? g_cl.dir : g_cl.base_dir;
+    std::string req = ctrl_dir + "/calllog.req";
     if (access(req.c_str(), F_OK) == 0) {
         FILE* rf = fopen(req.c_str(), "r");
-        char buf[64]{};
+        char buf[512]{};
         if (rf) { if (fgets(buf, sizeof(buf), rf)) {} fclose(rf); }
         // Leave "snap*" requests intact for sm_calllog_should_dump_live_frame() on the next Present!
         if (strncmp(buf, "snap", 4) != 0) {
             unlink(req.c_str());
-            if (strncmp(buf, "start", 5) == 0) {
+            if (strncmp(buf, "start", 5) == 0 && (buf[5] == '\0' || buf[5] == '\n' || buf[5] == '\r' || buf[5] == ' ' || buf[5] == '\t' || buf[5] == ':')) {
+                if (g_cl.snapshot_mode) {
+                    const std::string req_clip_dir = parse_start_clip_dir(buf);
+                    (void)start_snapshot_clip_locked(frame_id, req_clip_dir);
+                    // Snapshot captured end-of-frame N; clip f000001 records everything starting from frame N+1!
+                    return;
+                }
                 flush_ds_pending_locked();
                 if (g_cl.post_stop_idle) {
                     g_cl.post_stop_idle = false;
@@ -1090,6 +1281,12 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
                 fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu (init_chunks=%u)\n",
                         (unsigned long long)frame_id, g_cl.init_chunk_seq);
             } else if (strncmp(buf, "stop", 4) == 0) {
+                if (g_cl.snapshot_mode) {
+                    if (g_cl.recording) {
+                        stop_snapshot_clip_locked(frame_id);
+                    }
+                    return;
+                }
                 flush_ds_pending_locked();
                 g_cl.recording = false;
                 if (g_cl.present_frames == 0ull) enqueue_init_flush_locked();
@@ -1105,6 +1302,10 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
         }
     }
     if (!g_cl.recording) {
+        if (g_cl.snapshot_mode) {
+            if (!g_cl.snap_scratch_stream.empty()) g_cl.snap_scratch_stream.clear();
+            return;
+        }
         if (g_cl.post_stop_idle) {
             flush_ds_pending_locked();
             if (!g_cl.init_stream.empty()) g_cl.init_stream.clear();

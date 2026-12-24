@@ -25,7 +25,7 @@ static bool append_shader_stage_extras_locked(std::vector<uint8_t>& out, const V
             stage_uses_bda = true;
             activate_real_bda_locked();
         }
-        Hash128 h = store_pool_blob_locked(inline_sm->pCode, inline_sm->codeSize, "spv");
+        Hash128 h = store_spv_blob_locked(inline_sm->pCode, inline_sm->codeSize);
         append_u64(out, h.h0);
         append_u64(out, h.h1);
     }
@@ -48,6 +48,7 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
     if (!g_sm_calllog_enabled || !pipe || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_GFX_PIPE_V2);
     append_u64(dst, (uint64_t)(uintptr_t)pipe);
     append_u64(dst, (uint64_t)(uintptr_t)ci->layout);
@@ -231,12 +232,27 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
         append_u32(dst, (uint32_t)dbrep->depthBiasRepresentation);
         append_u32(dst, (uint32_t)dbrep->depthBiasExact);
     }
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        if (ci->layout) { dk.push_back(MID_SNAP_PIPE_LAYOUT); di.push_back((uint64_t)(uintptr_t)ci->layout); }
+        if (ci->renderPass) { dk.push_back(MID_SNAP_RENDER_PASS); di.push_back((uint64_t)(uintptr_t)ci->renderPass); }
+        for (uint32_t i = 0; i < stc; ++i) {
+            if (ci->pStages[i].module) {
+                dk.push_back(MID_SNAP_SHADER_MODULE);
+                di.push_back((uint64_t)(uintptr_t)ci->pStages[i].module);
+            }
+        }
+        mid_snap_notify_create_locked(MID_SNAP_PIPELINE, (uint64_t)(uintptr_t)pipe, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 
 void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !pipe || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_COMP_PIPE);
     append_u64(dst, (uint64_t)(uintptr_t)pipe);
     append_u64(dst, (uint64_t)(uintptr_t)ci->layout);
@@ -244,6 +260,14 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
     append_str(dst, ci->stage.pName);
     if (append_shader_stage_extras_locked(dst, ci->stage)) g_cl.bda_pipes.insert(pipe);
     else g_cl.bda_pipes.erase(pipe);
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        if (ci->layout) { dk.push_back(MID_SNAP_PIPE_LAYOUT); di.push_back((uint64_t)(uintptr_t)ci->layout); }
+        if (ci->stage.module) { dk.push_back(MID_SNAP_SHADER_MODULE); di.push_back((uint64_t)(uintptr_t)ci->stage.module); }
+        mid_snap_notify_create_locked(MID_SNAP_PIPELINE, (uint64_t)(uintptr_t)pipe, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 
 void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt) {
@@ -254,6 +278,7 @@ void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint3
         if (!g_cl.ds_imgs.empty()) g_cl.ds_imgs.erase(ds);
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     if (var_desc_cnt > 0u) {
         append_u8(dst, SMCL_OP_ALLOC_DS_V2);
         append_u64(dst, (uint64_t)(uintptr_t)ds);
@@ -264,11 +289,78 @@ void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint3
         append_u64(dst, (uint64_t)(uintptr_t)ds);
         append_u64(dst, (uint64_t)(uintptr_t)dsl);
     }
+    const uint8_t dk = MID_SNAP_DSL;
+    const uint64_t di = (uint64_t)(uintptr_t)dsl;
+    mid_snap_notify_create_locked(MID_SNAP_DESCRIPTOR_SET, (uint64_t)(uintptr_t)ds, dst, snap_op_off, &dk, &di, 1u);
 }
 
 void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
     if (!g_sm_calllog_enabled) return;
     if ((!writes || write_cnt == 0u) && (!copies || copy_cnt == 0u)) return;
+
+    // Mirror DS writes/copies into O(live) MidSessionTracker (even while idle in snapshot mode!)
+    if (g_cl.snapshot_mode) {
+        if (g_cl.mid_snap_hook.on_ds_write && writes && write_cnt > 0u) {
+            for (uint32_t i = 0u; i < write_cnt; ++i) {
+                const auto& w = writes[i];
+                if (!w.dstSet || w.descriptorCount == 0u) continue;
+                const uint8_t kind = smrast::capture::classify_ds_write_kind(w);
+                const uint64_t ds_id = (uint64_t)(uintptr_t)w.dstSet;
+                if (kind == 1u && w.pBufferInfo) {
+                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                        g_cl.mid_snap_hook.on_ds_write(
+                            ds_id, w.dstBinding, w.dstArrayElement + k, 1u, (uint32_t)w.descriptorType,
+                            (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer,
+                            (uint64_t)w.pBufferInfo[k].offset,
+                            (uint64_t)w.pBufferInfo[k].range);
+                    }
+                } else if (kind == 2u && w.pImageInfo) {
+                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                        g_cl.mid_snap_hook.on_ds_write(
+                            ds_id, w.dstBinding, w.dstArrayElement + k, 2u, (uint32_t)w.descriptorType,
+                            (uint64_t)(uintptr_t)w.pImageInfo[k].sampler,
+                            (uint64_t)(uintptr_t)w.pImageInfo[k].imageView,
+                            (uint64_t)w.pImageInfo[k].imageLayout);
+                    }
+                } else if (kind == 3u && w.pTexelBufferView) {
+                    for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                        g_cl.mid_snap_hook.on_ds_write(
+                            ds_id, w.dstBinding, w.dstArrayElement + k, 3u, (uint32_t)w.descriptorType,
+                            (uint64_t)(uintptr_t)w.pTexelBufferView[k], 0ull, 0ull);
+                    }
+                }
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                else if (kind == 4u) {
+                    const VkWriteDescriptorSetAccelerationStructureKHR* asw = nullptr;
+                    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
+                        if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+                            asw = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
+                            break;
+                        }
+                    }
+                    if (asw && asw->pAccelerationStructures) {
+                        const uint32_t cnt = std::min(w.descriptorCount, asw->accelerationStructureCount);
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            g_cl.mid_snap_hook.on_ds_write(
+                                ds_id, w.dstBinding, w.dstArrayElement + k, 4u, (uint32_t)w.descriptorType,
+                                (uint64_t)(uintptr_t)asw->pAccelerationStructures[k], 0ull, 0ull);
+                        }
+                    }
+                }
+#endif
+            }
+        }
+        if (g_cl.mid_snap_hook.on_ds_copy && copies && copy_cnt > 0u) {
+            for (uint32_t i = 0u; i < copy_cnt; ++i) {
+                const auto& c = copies[i];
+                if (!c.srcSet || !c.dstSet || c.descriptorCount == 0u) continue;
+                g_cl.mid_snap_hook.on_ds_copy(
+                    (uint64_t)(uintptr_t)c.srcSet, c.srcBinding, c.srcArrayElement,
+                    (uint64_t)(uintptr_t)c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount);
+            }
+        }
+        if (!g_cl.recording) return;
+    }
 
     // P2-2: Pre-serialize entire SMCL_OP_UPDATE_DS + SMCL_OP_COPY_DS payload into a thread-local
     // scratch arena OUTSIDE g_cl.mtx — eliminates per-scalar vector::insert churn and slashes lock contention!
@@ -407,12 +499,14 @@ void sm_calllog_on_create_query_pool(VkQueryPool qp, const VkQueryPoolCreateInfo
     if (!g_sm_calllog_enabled || !qp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_QUERY_POOL);
     append_u64(dst, (uint64_t)(uintptr_t)qp);
     append_u32(dst, (uint32_t)ci->flags);
     append_u32(dst, (uint32_t)ci->queryType);
     append_u32(dst, ci->queryCount);
     append_u32(dst, (uint32_t)ci->pipelineStatistics);
+    mid_snap_notify_create_locked(MID_SNAP_QUERY_POOL, (uint64_t)(uintptr_t)qp, dst, snap_op_off);
 }
 
 void sm_calllog_on_host_reset_query_pool(VkQueryPool qp, uint32_t first_query, uint32_t query_count) {
@@ -437,6 +531,7 @@ void sm_calllog_on_create_as(VkAccelerationStructureKHR as, const VkAcceleration
         if (bit != g_cl.buf_bindings.end()) upgrade_touched_slab_to_ww_locked(bit->second.mem);
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_AS);
     append_u64(dst, (uint64_t)(uintptr_t)as);
     append_u32(dst, (uint32_t)ci->createFlags);
@@ -445,6 +540,10 @@ void sm_calllog_on_create_as(VkAccelerationStructureKHR as, const VkAcceleration
     append_u64(dst, ci->size);
     append_u32(dst, (uint32_t)ci->type);
     append_u64(dst, as_bda ? as_bda : ci->deviceAddress);
+    const uint8_t dk = MID_SNAP_BUFFER;
+    const uint64_t di = (uint64_t)(uintptr_t)ci->buffer;
+    mid_snap_notify_create_locked(MID_SNAP_ACCEL_STRUCT, (uint64_t)(uintptr_t)as, dst, snap_op_off,
+                                  ci->buffer ? &dk : nullptr, ci->buffer ? &di : nullptr, ci->buffer ? 1u : 0u);
 }
 
 void sm_calllog_on_get_as_bda(VkAccelerationStructureKHR as, VkDeviceAddress bda) {
@@ -455,10 +554,12 @@ void sm_calllog_on_get_as_bda(VkAccelerationStructureKHR as, VkDeviceAddress bda
     auto sit = g_cl.as_sizes.find(as_id);
     if (sit != g_cl.as_sizes.end()) sz = sit->second;
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_GET_AS_BDA);
     append_u64(dst, as_id);
     append_u64(dst, (uint64_t)bda);
     append_u64(dst, sz);
+    mid_snap_notify_attach_locked(MID_SNAP_ACCEL_STRUCT, as_id, dst, snap_op_off);
 }
 #endif
 
@@ -467,6 +568,7 @@ void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCre
     if (!g_sm_calllog_enabled || !pipe || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     const bool has_iface = (ci->pLibraryInterface != nullptr);
     const uint32_t lib_cnt = (ci->pLibraryInfo && ci->pLibraryInfo->pLibraries) ? ci->pLibraryInfo->libraryCount : 0u;
     const bool is_v2 = has_iface || (lib_cnt > 0u);
@@ -511,18 +613,33 @@ void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCre
         }
     }
     if (pipe_bda) g_cl.bda_pipes.insert(pipe);
+    if (g_cl.snapshot_mode) {
+        std::vector<uint8_t> dk;
+        std::vector<uint64_t> di;
+        if (ci->layout) { dk.push_back(MID_SNAP_PIPE_LAYOUT); di.push_back((uint64_t)(uintptr_t)ci->layout); }
+        for (uint32_t i = 0; i < stc; ++i) {
+            if (ci->pStages[i].module) { dk.push_back(MID_SNAP_SHADER_MODULE); di.push_back((uint64_t)(uintptr_t)ci->pStages[i].module); }
+        }
+        for (uint32_t i = 0; i < lib_cnt; ++i) {
+            if (ci->pLibraryInfo->pLibraries[i]) { dk.push_back(MID_SNAP_PIPELINE); di.push_back((uint64_t)(uintptr_t)ci->pLibraryInfo->pLibraries[i]); }
+        }
+        mid_snap_notify_create_locked(MID_SNAP_PIPELINE, (uint64_t)(uintptr_t)pipe, dst, snap_op_off,
+                                      dk.data(), di.data(), dk.size());
+    }
 }
 
 void sm_calllog_on_rt_group_handles(VkPipeline pipe, uint32_t first_group, uint32_t group_count, uint32_t handle_size, const void* data) {
     if (!g_sm_calllog_enabled || !pipe || !data || group_count == 0 || handle_size == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_RT_GROUP_HANDLES);
     append_u64(dst, (uint64_t)(uintptr_t)pipe);
     append_u32(dst, first_group);
     append_u32(dst, group_count);
     append_u32(dst, handle_size);
     append_bytes(dst, data, (size_t)group_count * (size_t)handle_size);
+    mid_snap_notify_attach_locked(MID_SNAP_PIPELINE, (uint64_t)(uintptr_t)pipe, dst, snap_op_off);
 }
 #endif
 
@@ -536,6 +653,7 @@ void sm_calllog_on_create_micromap(VkMicromapEXT mm, const VkMicromapCreateInfoE
         if (bit != g_cl.buf_bindings.end()) upgrade_touched_slab_to_ww_locked(bit->second.mem);
     }
     auto& dst = obj_sink_locked();
+    const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_CREATE_MICROMAP);
     append_u64(dst, (uint64_t)(uintptr_t)mm);
     append_u32(dst, (uint32_t)ci->createFlags);
@@ -544,6 +662,10 @@ void sm_calllog_on_create_micromap(VkMicromapEXT mm, const VkMicromapCreateInfoE
     append_u64(dst, ci->size);
     append_u32(dst, (uint32_t)ci->type);
     append_u64(dst, mm_bda ? mm_bda : ci->deviceAddress);
+    const uint8_t dk = MID_SNAP_BUFFER;
+    const uint64_t di = (uint64_t)(uintptr_t)ci->buffer;
+    mid_snap_notify_create_locked(MID_SNAP_MICROMAP, (uint64_t)(uintptr_t)mm, dst, snap_op_off,
+                                  ci->buffer ? &dk : nullptr, ci->buffer ? &di : nullptr, ci->buffer ? 1u : 0u);
 }
 #endif
 
@@ -606,7 +728,8 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     // (DXVK sub-allocator tags all heaps with usage=0x219ff incl. STORAGE_BUFFER_BIT, but CPU never reads back from BAR1).
     // Shadowing them in cached DDR5 + byte-selective writeback (when may_gpu_write) eliminates 237 MB/s BAR1 readbacks
     // while never clobbering any GPU-written bytes on the same page!
-    bool want_uffd = (g_cl.dirty_mode == DirtyMode::UFFD_WP || g_cl.dirty_mode == DirtyMode::AUTO) &&
+    bool want_uffd = !g_cl.snapshot_mode &&
+                     (g_cl.dirty_mode == DirtyMode::UFFD_WP || g_cl.dirty_mode == DirtyMode::AUTO) &&
                      g_cl.uffd_wp_ready && out_app_ptr != nullptr && !is_cached && size >= 65536u &&
                      size <= 1024ull * 1024ull * 1024ull;
     auto bit_bda = g_cl.mem_bda_ranges.find(mem);
@@ -615,7 +738,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     const bool has_touched_deny = (bound_usage & kTouchedDenyUsage) != 0u;
     bool touched_bar1 = (g_cl.dirty_mode == DirtyMode::TOUCHED);
     if (const char* tb = getenv("SMRAST_CALLLOG_TOUCHED_BAR1"); tb && *tb) touched_bar1 = (atoi(tb) != 0);
-    bool ww_shadow_avail = (!is_cached && out_app_ptr != nullptr && size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
+    bool ww_shadow_avail = (!g_cl.snapshot_mode && !is_cached && out_app_ptr != nullptr && size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
     if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws && atoi(ws) == 0) ww_shadow_avail = false;
     // In AUTO mode without UFFD_WP: uncached WC BAR1 uses DDR5 ww_shadow + VecWB (eliminating 237 MB/s PCIe reads),
     // while HOST_CACHED and small non-BDA slabs use zero-SIGSEGV TOUCHED_RANGE (unless TOUCHED_BAR1=1 or DIRTY_MODE=touched).
@@ -679,9 +802,11 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
         r.track_mode = SlabTrackMode::READBACK_SKIP;
     } else if (r.track_mode == SlabTrackMode::MEMCMP && sd_vma_ok) {
         // Harvest existing soft-dirty pages BEFORE clearing clear_refs for the new mapping
-        auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
-        harvest_softdirty_all_locked(sink);
-        if (!g_cl.recording) g_cl.init_dirty = true;
+        if (g_cl.recording || !g_cl.snapshot_mode) {
+            auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+            harvest_softdirty_all_locked(sink);
+            if (!g_cl.recording) g_cl.init_dirty = true;
+        }
         r.track_mode = SlabTrackMode::SOFTDIRTY;
         r.sd_dirty_ever = true;
     } else if (r.track_mode == SlabTrackMode::MEMCMP && want_touched) {
@@ -693,7 +818,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
         // eliminates slow PCIe BAR1 / WC readbacks AND avoids mprotect on NVIDIA VM_PFNMAP VMAs!
         bool ww_shadow_en = true;
         if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws) ww_shadow_en = (atoi(ws) != 0);
-        const bool want_ww_shadow = ww_shadow_en && !is_cached && out_app_ptr != nullptr &&
+        const bool want_ww_shadow = !g_cl.snapshot_mode && ww_shadow_en && !is_cached && out_app_ptr != nullptr &&
                                     size >= 65536u && size <= 1024ull * 1024ull * 1024ull;
         if (want_ww_shadow) {
             size_t aligned_sz = ((size_t)size + pg_geom.mask) & ~pg_geom.mask;
@@ -785,9 +910,11 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto it = g_cl.mapped.find(mem);
     if (it != g_cl.mapped.end()) {
-        auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
-        if (it->second.track_mode != SlabTrackMode::READBACK_SKIP) scan_single_mapped_locked(mem, it->second, sink, /*is_unmap=*/true);
-        if (!g_cl.recording) g_cl.init_dirty = true;
+        if (g_cl.recording || !g_cl.snapshot_mode) {
+            auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+            if (it->second.track_mode != SlabTrackMode::READBACK_SKIP) scan_single_mapped_locked(mem, it->second, sink, /*is_unmap=*/true);
+            if (!g_cl.recording) g_cl.init_dirty = true;
+        }
         if (it->second.ww_slot >= 0) {
             ww_unregister_slab(it->second.ww_slot);
             it->second.ww_slot = -1;

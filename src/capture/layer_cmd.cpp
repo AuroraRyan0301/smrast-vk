@@ -419,6 +419,33 @@ static void rec_begin_rp(CbRec* rec, const VkRenderPassBeginInfo* rbi) {
     if (rbi->clearValueCount && rbi->pClearValues)
         append_bytes(c.blob, rbi->pClearValues, rbi->clearValueCount * sizeof(VkClearValue));
     rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode()) {
+        CbRec::ActiveRp arp{};
+        arp.rp = rbi->renderPass;
+        arp.fb = rbi->framebuffer;
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(rbi->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+                const auto* abi = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(n);
+                if (abi->attachmentCount && abi->pAttachments) {
+                    arp.imageless_views.assign(abi->pAttachments, abi->pAttachments + abi->attachmentCount);
+                }
+                break;
+            }
+        }
+        rec->active_rps.push_back(std::move(arp));
+    }
+}
+static void rec_end_rp(CbRec* rec) {
+    SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && !rec->active_rps.empty()) {
+        CbRec::ActiveRp arp = std::move(rec->active_rps.back());
+        rec->active_rps.pop_back();
+        smrast::capture::mid_session_tracker().resolve_render_pass_end_ops(
+            arp.rp, arp.fb,
+            arp.imageless_views.empty() ? nullptr : arp.imageless_views.data(),
+            (uint32_t)arp.imageless_views.size(),
+            rec->snap_ops);
+    }
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* rbi, VkSubpassContents sc) {
     REC_BEGIN(cb) rec_begin_rp(rec, rbi); REC_END()
@@ -433,15 +460,15 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass2KHR(VkCommandBuffer cb, const V
     dd->CmdBeginRenderPass2KHR(cb, rbi, sbi);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass(VkCommandBuffer cb) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb) rec_end_rp(rec); REC_END()
     dd->CmdEndRenderPass(cb);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* ei) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb) rec_end_rp(rec); REC_END()
     dd->CmdEndRenderPass2(cb, ei);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass2KHR(VkCommandBuffer cb, const VkSubpassEndInfo* ei) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb) rec_end_rp(rec); REC_END()
     dd->CmdEndRenderPass2KHR(cb, ei);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents sc) {
@@ -672,6 +699,18 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdPipelineBarrier(
     for (uint32_t k = 0; k < b; ++k) { VkBufferMemoryBarrier x = bbs[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
     for (uint32_t k = 0; k < im; ++k) { VkImageMemoryBarrier x = ibs[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
     rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode()) {
+        for (uint32_t k = 0; k < im; ++k) {
+            if (ibs[k].image) {
+                smrast::capture::CbSnapOp op{};
+                op.kind = smrast::capture::CbSnapOp::Kind::ImageBarrier;
+                op.image = ibs[k].image;
+                op.range = ibs[k].subresourceRange;
+                op.new_layout = ibs[k].newLayout;
+                rec->snap_ops.push_back(op);
+            }
+        }
+    }
     REC_END()
     dd->CmdPipelineBarrier(cb, ss, ds, dep, mbc, mbs, bbc, bbs, ibc, ibs);
 }
@@ -687,6 +726,18 @@ static void do_Barrier2(PFN_vkCmdPipelineBarrier2 fn, VkCommandBuffer cb, const 
         for (uint32_t k = 0; k < b; ++k) { VkBufferMemoryBarrier2 x = di->pBufferMemoryBarriers[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
         for (uint32_t k = 0; k < im; ++k) { VkImageMemoryBarrier2 x = di->pImageMemoryBarriers[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode()) {
+            for (uint32_t k = 0; k < im; ++k) {
+                if (di->pImageMemoryBarriers[k].image) {
+                    smrast::capture::CbSnapOp op{};
+                    op.kind = smrast::capture::CbSnapOp::Kind::ImageBarrier;
+                    op.image = di->pImageMemoryBarriers[k].image;
+                    op.range = di->pImageMemoryBarriers[k].subresourceRange;
+                    op.new_layout = di->pImageMemoryBarriers[k].newLayout;
+                    rec->snap_ops.push_back(op);
+                }
+            }
+        }
     }
     REC_END()
     fn(cb, di);
@@ -710,6 +761,18 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdWaitEvents(
     for (uint32_t k = 0; k < b; ++k) { VkBufferMemoryBarrier x = bbs[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
     for (uint32_t k = 0; k < im; ++k) { VkImageMemoryBarrier x = ibs[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
     rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode()) {
+        for (uint32_t k = 0; k < im; ++k) {
+            if (ibs[k].image) {
+                smrast::capture::CbSnapOp op{};
+                op.kind = smrast::capture::CbSnapOp::Kind::ImageBarrier;
+                op.image = ibs[k].image;
+                op.range = ibs[k].subresourceRange;
+                op.new_layout = ibs[k].newLayout;
+                rec->snap_ops.push_back(op);
+            }
+        }
+    }
     REC_END()
     dd->CmdWaitEvents(cb, ec, evs, ss, ds, mbc, mbs, bbc, bbs, ibc, ibs);
 }
@@ -727,6 +790,18 @@ static void do_WaitEvents2(PFN_vkCmdWaitEvents2 fn, VkCommandBuffer cb, uint32_t
             for (uint32_t k = 0; k < b; ++k) { VkBufferMemoryBarrier2 x = di.pBufferMemoryBarriers[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
             for (uint32_t k = 0; k < im; ++k) { VkImageMemoryBarrier2 x = di.pImageMemoryBarriers[k]; x.pNext = nullptr; append_bytes(c.blob, &x, sizeof(x)); }
             rec->cmds.push_back(std::move(c));
+            if (sm_calllog_is_snapshot_mode()) {
+                for (uint32_t k = 0; k < im; ++k) {
+                    if (di.pImageMemoryBarriers[k].image) {
+                        smrast::capture::CbSnapOp op{};
+                        op.kind = smrast::capture::CbSnapOp::Kind::ImageBarrier;
+                        op.image = di.pImageMemoryBarriers[k].image;
+                        op.range = di.pImageMemoryBarriers[k].subresourceRange;
+                        op.new_layout = di.pImageMemoryBarriers[k].newLayout;
+                        rec->snap_ops.push_back(op);
+                    }
+                }
+            }
         }
     }
     REC_END()
@@ -846,6 +921,16 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdExecuteCommands(VkCommandBuffer cb, uint32_t cn
         for (uint32_t k = 0; k < cnt; ++k) append_u64(c.blob, (uint64_t)(uintptr_t)scbs[k]);
         rec->has_exec_cmds = true;
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode()) {
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (scbs[k]) {
+                    smrast::capture::CbSnapOp op{};
+                    op.kind = smrast::capture::CbSnapOp::Kind::ExecSecondary;
+                    op.obj_id = (uint64_t)(uintptr_t)scbs[k];
+                    rec->snap_ops.push_back(op);
+                }
+            }
+        }
     }
     REC_END()
     dd->CmdExecuteCommands(cb, cnt, scbs);
@@ -853,11 +938,25 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdExecuteCommands(VkCommandBuffer cb, uint32_t cn
 
 // Query Commands
 VKAPI_ATTR void VKAPI_CALL hk_CmdResetQueryPool(VkCommandBuffer cb, VkQueryPool qp, uint32_t fq, uint32_t qc) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::RESET_QPOOL; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = fq; c.u[1] = qc; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::RESET_QPOOL; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = fq; c.u[1] = qc; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && qp && qc > 0u) {
+        smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryReset;
+        op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = fq; op.u1 = qc;
+        rec->snap_ops.push_back(op);
+    }
+    REC_END()
     dd->CmdResetQueryPool(cb, qp, fq, qc);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags fl) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::BEGIN_Q; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = (uint32_t)fl; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::BEGIN_Q; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = (uint32_t)fl; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && qp) {
+        smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryWrite;
+        op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
+        rec->snap_ops.push_back(op);
+    }
+    REC_END()
     dd->CmdBeginQuery(cb, qp, q, fl);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q) {
@@ -865,7 +964,14 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, ui
     dd->CmdEndQuery(cb, qp, q);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags fl, uint32_t idx) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::BEGIN_Q_IDX; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = (uint32_t)fl; c.u[2] = idx; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::BEGIN_Q_IDX; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = (uint32_t)fl; c.u[2] = idx; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && qp) {
+        smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryWrite;
+        op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
+        rec->snap_ops.push_back(op);
+    }
+    REC_END()
     dd->CmdBeginQueryIndexedEXT(cb, qp, q, fl, idx);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, uint32_t idx) {
@@ -883,11 +989,25 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdCopyQueryPoolResults(
     dd->CmdCopyQueryPoolResults(cb, qp, fq, qc, dst, doff, stride, fl);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool qp, uint32_t q) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::WRITE_TS; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = (uint32_t)st; c.u[1] = q; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::WRITE_TS; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = (uint32_t)st; c.u[1] = q; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && qp) {
+        smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryWrite;
+        op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
+        rec->snap_ops.push_back(op);
+    }
+    REC_END()
     dd->CmdWriteTimestamp(cb, st, qp, q);
 }
 static void do_WriteTS2(PFN_vkCmdWriteTimestamp2 fn, VkCommandBuffer cb, VkPipelineStageFlags2 st, VkQueryPool qp, uint32_t q) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::WRITE_TS2; c.h[0] = (uint64_t)(uintptr_t)qp; c.off[0] = (uint64_t)st; c.u[0] = q; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::WRITE_TS2; c.h[0] = (uint64_t)(uintptr_t)qp; c.off[0] = (uint64_t)st; c.u[0] = q; rec->cmds.push_back(std::move(c));
+    if (sm_calllog_is_snapshot_mode() && qp) {
+        smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryWrite;
+        op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
+        rec->snap_ops.push_back(op);
+    }
+    REC_END()
     fn(cb, st, qp, q);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 st, VkQueryPool qp, uint32_t q) { do_WriteTS2(get_dev(cb)->CmdWriteTimestamp2, cb, st, qp, q); }
@@ -961,6 +1081,15 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBuildAccelerationStructuresKHR(
                 append_bytes(c.blob, ppBuildRangeInfos[i], pInfos[i].geometryCount * sizeof(VkAccelerationStructureBuildRangeInfoKHR));
         }
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode()) {
+            for (uint32_t i = 0; i < infoCount; ++i) {
+                if (pInfos[i].dstAccelerationStructure) {
+                    smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::AsBuild;
+                    op.obj_id = (uint64_t)(uintptr_t)pInfos[i].dstAccelerationStructure;
+                    rec->snap_ops.push_back(op);
+                }
+            }
+        }
     }
     REC_END()
     dd->CmdBuildAccelerationStructuresKHR(cb, infoCount, pInfos, ppBuildRangeInfos);
@@ -980,6 +1109,15 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBuildAccelerationStructuresIndirectKHR(
                 append_bytes(c.blob, ppMaxPrims[i], pInfos[i].geometryCount * sizeof(uint32_t));
         }
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode()) {
+            for (uint32_t i = 0; i < infoCount; ++i) {
+                if (pInfos[i].dstAccelerationStructure) {
+                    smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::AsBuild;
+                    op.obj_id = (uint64_t)(uintptr_t)pInfos[i].dstAccelerationStructure;
+                    rec->snap_ops.push_back(op);
+                }
+            }
+        }
     }
     REC_END()
     dd->CmdBuildAccelerationStructuresIndirectKHR(cb, infoCount, pInfos, pIndAddrs, pIndStrides, ppMaxPrims);
@@ -991,6 +1129,11 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdCopyAccelerationStructureKHR(VkCommandBuffer cb
         SmSecCmd c{}; c.type = SmSecCmd::COPY_AS;
         c.h[0] = (uint64_t)(uintptr_t)info->src; c.h[1] = (uint64_t)(uintptr_t)info->dst; c.u[0] = (uint32_t)info->mode;
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode() && info->dst) {
+            smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::AsBuild;
+            op.obj_id = (uint64_t)(uintptr_t)info->dst;
+            rec->snap_ops.push_back(op);
+        }
     }
     REC_END()
     dd->CmdCopyAccelerationStructureKHR(cb, info);
@@ -1004,6 +1147,11 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdWriteAccelerationStructuresPropertiesKHR(
         c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = cnt; c.u[1] = (uint32_t)qt; c.u[2] = fq;
         for (uint32_t i = 0; i < cnt; ++i) append_u64(c.blob, (uint64_t)(uintptr_t)pAS[i]);
         rec->cmds.push_back(std::move(c));
+        if (sm_calllog_is_snapshot_mode() && qp) {
+            smrast::capture::CbSnapOp op{}; op.kind = smrast::capture::CbSnapOp::Kind::QueryWrite;
+            op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = fq; op.u1 = cnt;
+            rec->snap_ops.push_back(op);
+        }
     }
     REC_END()
     dd->CmdWriteAccelerationStructuresPropertiesKHR(cb, cnt, pAS, qt, qp, fq);

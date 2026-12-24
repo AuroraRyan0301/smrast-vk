@@ -513,12 +513,55 @@ struct LiveDumpRule {
     }
 };
 
+struct MidSessionHook {
+    void (*on_obj_create)(uint8_t snap_kind, uint64_t obj_id, uint8_t op,
+                          const uint8_t* payload, size_t len,
+                          const uint8_t* dep_kinds, const uint64_t* dep_ids, size_t dep_cnt) = nullptr;
+    void (*on_obj_attach)(uint8_t snap_kind, uint64_t obj_id, uint8_t op,
+                          const uint8_t* payload, size_t len,
+                          const uint8_t* dep_kinds, const uint64_t* dep_ids, size_t dep_cnt) = nullptr;
+    void (*on_obj_destroy)(uint8_t snap_kind, uint64_t obj_id, uint8_t destroy_op,
+                           const uint8_t* destroy_payload, size_t destroy_len) = nullptr;
+    void (*on_ds_clear)(uint64_t ds_id) = nullptr;
+    void (*on_ds_write)(uint64_t ds_id, uint32_t binding, uint32_t elem,
+                        uint8_t slot_kind, uint32_t desc_type,
+                        uint64_t id0, uint64_t id1, uint64_t id2) = nullptr;
+    void (*on_ds_copy)(uint64_t src_ds, uint32_t sb, uint32_t sae,
+                       uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) = nullptr;
+    void (*on_sparse_bind)(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) = nullptr;
+    void (*on_spv_cache)(uint64_t h0, uint64_t h1, const void* code, size_t code_bytes) = nullptr;
+    bool (*on_take_snapshot)(const std::string& snap_path, std::string* err_out) = nullptr;
+};
+
+// Mirror of smrast::replay::SnapObjKind values (kept decoupled from replay headers for libsmrast_capture.a)
+enum MidSnapObjKind : uint8_t {
+    MID_SNAP_QUEUE          = 0,
+    MID_SNAP_SEMAPHORE      = 1,
+    MID_SNAP_BUFFER         = 2,
+    MID_SNAP_IMAGE          = 3,
+    MID_SNAP_MEMORY         = 4,
+    MID_SNAP_SAMPLER        = 5,
+    MID_SNAP_IMAGE_VIEW     = 6,
+    MID_SNAP_BUFFER_VIEW    = 7,
+    MID_SNAP_SHADER_MODULE  = 8,
+    MID_SNAP_DSL            = 9,
+    MID_SNAP_PIPE_LAYOUT    = 10,
+    MID_SNAP_RENDER_PASS    = 11,
+    MID_SNAP_FRAMEBUFFER    = 12,
+    MID_SNAP_PIPELINE       = 13,
+    MID_SNAP_QUERY_POOL     = 14,
+    MID_SNAP_ACCEL_STRUCT   = 15,
+    MID_SNAP_MICROMAP       = 16,
+    MID_SNAP_DESCRIPTOR_SET = 17,
+};
+
 struct CallLogState {
     std::mutex mtx;
     std::atomic<uint8_t> session_state{static_cast<uint8_t>(SmCaptureSessionState::Uninitialized)};
     bool inited = false;
     bool recording = false; // armed via SMRAST_CALLLOG_AUTO=1 or <dir>/calllog.req ("start"/"stop")
-    std::string dir;
+    std::string base_dir; // immutable SMRAST_CALLLOG_DIR (always polled for calllog.req & calllog.snap)
+    std::string dir;      // active clip output directory (rotates per start in snapshot mode)
     std::string pool_dir;
     std::string live_dir;
     LiveDumpRule live_dump;
@@ -566,6 +609,12 @@ struct CallLogState {
     size_t init_flush_bytes = 32ull * 1024ull * 1024ull; // SMRAST_CALLLOG_INIT_FLUSH_MB (default 32 MB)
     bool post_stop_idle = false;    // true after stop when present_frames > 0 (protects completed trace, 0 idle growth)
     bool ww_idle_disarmed = false;  // true while WRITEWATCH slabs are mprotect(RW) parked in post_stop_idle
+    bool snapshot_mode = false;     // SMRAST_CALLLOG_SNAPSHOT_MODE=1: zero-idle-overhead SMSN01 mid-session snapshot + multi-clip
+    bool snapshot_auto_pending = false; // SMRAST_CALLLOG_AUTO=1 + SNAPSHOT_MODE=1: auto-start clip_0001 on first Present
+    uint32_t clip_seq = 0u;
+    std::string app_info_json;
+    std::vector<uint8_t> snap_scratch_stream;
+    MidSessionHook mid_snap_hook{};
 
     // Global deduplicated resource pool index (own mutex so async encoder never contends with game thread!)
     struct PoolBlobKey {
@@ -806,7 +855,7 @@ struct CallLogState {
         if (pagemap_fd >= 0) { close(pagemap_fd); pagemap_fd = -1; }
         scanner.shutdown();
         if (w_started) {
-            if (!post_stop_idle && init_dirty && (!init_stream.empty() || !init_cuts.empty()) && !dir.empty()) {
+            if (!snapshot_mode && !post_stop_idle && init_dirty && (!init_stream.empty() || !init_cuts.empty()) && !dir.empty()) {
                 EncodeJob ij;
                 ij.is_init = true;
                 ij.init_chunk_idx = init_chunk_seq++;
@@ -901,6 +950,10 @@ inline std::vector<uint8_t>& active_sink_locked(void* cb_key = nullptr) {
 inline void flush_ds_pending_locked() {
     std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
     if (g_cl.ds_pending_buf.empty()) return;
+    if (g_cl.snapshot_mode && !g_cl.recording) {
+        g_cl.ds_pending_buf.clear();
+        return;
+    }
     if (!g_cl.recording) g_cl.init_dirty = true;
     auto& dst = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
     const size_t old_sz = dst.size();
@@ -914,9 +967,45 @@ inline void flush_ds_pending_locked() {
 }
 
 inline std::vector<uint8_t>& obj_sink_locked() {
+    if (g_cl.snapshot_mode && !g_cl.recording) {
+        g_cl.snap_scratch_stream.clear();
+        return g_cl.snap_scratch_stream;
+    }
     flush_ds_pending_locked();
     if (!g_cl.recording) g_cl.init_dirty = true;
     return g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+}
+
+inline void mid_snap_notify_create_locked(uint8_t kind, uint64_t obj_id,
+                                          const std::vector<uint8_t>& dst, size_t op_off,
+                                          const uint8_t* dep_kinds = nullptr,
+                                          const uint64_t* dep_ids = nullptr,
+                                          size_t dep_cnt = 0u) {
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_obj_create && dst.size() > op_off) {
+        g_cl.mid_snap_hook.on_obj_create(kind, obj_id, dst[op_off],
+                                         dst.data() + op_off + 1u, dst.size() - op_off - 1u,
+                                         dep_kinds, dep_ids, dep_cnt);
+    }
+}
+
+inline void mid_snap_notify_attach_locked(uint8_t kind, uint64_t obj_id,
+                                          const std::vector<uint8_t>& dst, size_t op_off,
+                                          const uint8_t* dep_kinds = nullptr,
+                                          const uint64_t* dep_ids = nullptr,
+                                          size_t dep_cnt = 0u) {
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_obj_attach && dst.size() > op_off) {
+        g_cl.mid_snap_hook.on_obj_attach(kind, obj_id, dst[op_off],
+                                         dst.data() + op_off + 1u, dst.size() - op_off - 1u,
+                                         dep_kinds, dep_ids, dep_cnt);
+    }
+}
+
+inline void mid_snap_notify_destroy_locked(uint8_t kind, uint64_t obj_id,
+                                           const std::vector<uint8_t>& dst, size_t op_off) {
+    if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_obj_destroy && dst.size() > op_off) {
+        g_cl.mid_snap_hook.on_obj_destroy(kind, obj_id, dst[op_off],
+                                          dst.data() + op_off + 1u, dst.size() - op_off - 1u);
+    }
 }
 
 // Returns true ONLY if the SPIR-V module can actually dereference a 64-bit BDA address
@@ -995,8 +1084,19 @@ void encoder_loop();
 void writer_loop();
 void enqueue_init_flush_locked();
 void maybe_auto_flush_init_locked(bool half_threshold = false);
-void ww_set_idle_disarmed_locked(bool disarm);
+void ww_set_idle_disarmed_locked(bool disarm, bool zero_overflow = false);
 void drain_writer();
+
+inline Hash128 store_spv_blob_locked(const void* code, size_t code_bytes) {
+    if (g_cl.snapshot_mode && !g_cl.recording && g_cl.mid_snap_hook.on_spv_cache) {
+        Hash128 h = hash128(code, code_bytes);
+        if (!pool_has_key(pool_seen_key(h, code_bytes, "spv"))) {
+            g_cl.mid_snap_hook.on_spv_cache(h.h0, h.h1, code, code_bytes);
+        }
+        return h;
+    }
+    return store_pool_blob_locked(code, code_bytes, "spv");
+}
 
 } // namespace smrast::capture
 

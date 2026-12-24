@@ -169,14 +169,21 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc,
     DevData* dd = get_dev(d);
     if (sc) {
         ScInfo removed;
+        std::vector<VkImage> removed_imgs;
         bool was_virtual = false;
         {
             std::lock_guard<std::mutex> lk(dd->res_mtx);
             auto it = dd->swapchains.find(sc);
             if (it != dd->swapchains.end()) {
                 was_virtual = it->second.is_virtual;
+                removed_imgs = it->second.images;
                 if (was_virtual) removed = std::move(it->second);
                 dd->swapchains.erase(it);
+            }
+        }
+        if (g_sm_calllog_enabled) {
+            for (VkImage im : removed_imgs) {
+                if (im) sm_calllog_on_destroy_obj(SMCL_DESTROY_IMG, (uint64_t)(uintptr_t)im);
             }
         }
         if (was_virtual) {
@@ -210,23 +217,34 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_GetSwapchainImagesKHR(VkDevice d, VkSwapchainK
             for (uint32_t i = 0; i < n; ++i) imgs[i] = vimgs[i];
             *cnt = n;
             if (g_sm_calllog_enabled) {
-                for (uint32_t i = 0; i < n; ++i) sm_calllog_on_swapchain_image(imgs[i], fmt, w, h);
+                for (uint32_t i = 0; i < n; ++i) {
+                    sm_calllog_on_swapchain_image(imgs[i], fmt, w, h);
+                    if (sm_calllog_is_snapshot_mode()) {
+                        smrast::capture::mid_session_tracker().on_swapchain_img_meta(imgs[i], fmt, w, h, true);
+                    }
+                }
             }
             return (n < total) ? VK_INCOMPLETE : VK_SUCCESS;
         }
     }
     VkResult r = dd->GetSwapchainImagesKHR(d, sc, cnt, imgs);
     if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && g_sm_calllog_enabled && cnt && imgs) {
-        VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM; uint32_t w = 0, h = 0;
+        VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM; uint32_t w = 0, h = 0; bool can_tsrc = false;
         {
             std::lock_guard<std::mutex> lk(dd->res_mtx);
             auto it = dd->swapchains.find(sc);
             if (it != dd->swapchains.end()) {
                 fmt = it->second.format; w = it->second.width; h = it->second.height;
+                can_tsrc = it->second.has_transfer_src;
                 it->second.images.assign(imgs, imgs + *cnt);
             }
         }
-        for (uint32_t i = 0; i < *cnt; ++i) sm_calllog_on_swapchain_image(imgs[i], fmt, w, h);
+        for (uint32_t i = 0; i < *cnt; ++i) {
+            sm_calllog_on_swapchain_image(imgs[i], fmt, w, h);
+            if (sm_calllog_is_snapshot_mode()) {
+                smrast::capture::mid_session_tracker().on_swapchain_img_meta(imgs[i], fmt, w, h, can_tsrc);
+            }
+        }
     }
     return r;
 }
@@ -261,6 +279,7 @@ static VkResult virtual_acquire_next_image(DevData* dd, VkDevice d, VkSwapchainK
     }
     if (pImgIdx) *pImgIdx = idx;
     if (g_sm_calllog_enabled) {
+        if (sm_calllog_is_snapshot_mode() && sem) smrast::capture::mid_session_tracker().on_binary_sem_signal(sem);
         sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)sc, idx,
                                    (uint64_t)(uintptr_t)sem, (uint64_t)(uintptr_t)fence, (int32_t)VK_SUCCESS);
     }
@@ -283,6 +302,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImageKHR(
     if (!dd->AcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->AcquireNextImageKHR(d, sc, timeout, sem, fence, pImgIdx);
     if (g_sm_calllog_enabled) {
+        if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && sm_calllog_is_snapshot_mode() && sem) {
+            smrast::capture::mid_session_tracker().on_binary_sem_signal(sem);
+        }
         sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)sc, pImgIdx ? *pImgIdx : 0u,
                                    (uint64_t)(uintptr_t)sem, (uint64_t)(uintptr_t)fence, (int32_t)r);
     }
@@ -305,6 +327,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(
     if (!dd->AcquireNextImage2KHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->AcquireNextImage2KHR(d, info, pImgIdx);
     if (g_sm_calllog_enabled && info) {
+        if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && sm_calllog_is_snapshot_mode() && info->semaphore) {
+            smrast::capture::mid_session_tracker().on_binary_sem_signal(info->semaphore);
+        }
         sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)info->swapchain, pImgIdx ? *pImgIdx : 0u,
                                    (uint64_t)(uintptr_t)info->semaphore, (uint64_t)(uintptr_t)info->fence, (int32_t)r);
     }
@@ -719,6 +744,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
     uint32_t aud_cnt = 0;
     if (g_vclock_on_present) {
         g_vclock_on_present(next_fid, &vclock_ns, &aud_start, &aud_cnt);
+    }
+    if (sm_calllog_is_snapshot_mode()) {
+        smrast::capture::mid_session_tracker().on_present_apply(pimg, pi->pWaitSemaphores, pi->waitSemaphoreCount);
     }
     sm_calllog_on_present(seq, pimg, pw, ph, pfmt, vclock_ns, aud_start, aud_cnt);
     if (__builtin_expect(dd->live_inflight_cnt.load(std::memory_order_acquire) > 0u && !sm_calllog_is_recording(), 0)) {

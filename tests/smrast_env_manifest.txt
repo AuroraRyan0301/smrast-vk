@@ -35,6 +35,7 @@ SMRAST_CALLLOG_PROC                        capture
 SMRAST_CALLLOG_PROFILE                     capture
 SMRAST_CALLLOG_SINGLE_QUEUE                capture
 SMRAST_CALLLOG_SKIP_READBACK               capture
+SMRAST_CALLLOG_SNAPSHOT_MODE               capture
 SMRAST_CALLLOG_TOUCHED_BAR1                capture
 SMRAST_CALLLOG_UPGRADE_CACHED              capture
 SMRAST_CALLLOG_WW_GRAN_KB                  capture
@@ -71,7 +72,7 @@ SMRAST_EAGER_MODE_VARIANTS                 internal_knob
 SMRAST_FAULT_SYNC                          debug
 SMRAST_FAULT_TRACE                         debug
 SMRAST_FORCE_COMPUTE_QF                    internal_knob
-SMRAST_GPU_INDEX                           public
+SMRAST_GPU_INDEX                           public dual_read
 SMRAST_GPU_TIMESTAMPS_SW                   replay
 SMRAST_GPU_UUID                            capture
 SMRAST_HOPPER_CLUSTER                      internal_knob

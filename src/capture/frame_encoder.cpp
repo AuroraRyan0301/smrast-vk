@@ -829,7 +829,7 @@ static std::string alloc_init_chunk_path_locked(uint32_t& out_idx) {
 }
 
 void enqueue_init_flush_locked() {
-    if (g_cl.post_stop_idle) return;
+    if (g_cl.post_stop_idle || g_cl.snapshot_mode) return;
     if (!g_cl.recording) flush_ds_pending_locked();
     if (g_cl.init_stream.empty() && g_cl.init_cuts.empty()) {
         g_cl.init_dirty = false;
@@ -883,7 +883,7 @@ void enqueue_init_flush_locked() {
 }
 
 void maybe_auto_flush_init_locked(bool half_threshold) {
-    if (g_cl.recording || g_cl.post_stop_idle || g_cl.present_frames != 0ull) return;
+    if (g_cl.recording || g_cl.post_stop_idle || g_cl.snapshot_mode || g_cl.present_frames != 0ull) return;
     if (g_cl.init_flush_bytes == 0u || !g_cl.w_started || !g_cl.init_dirty) return;
     const size_t thresh = half_threshold ? std::max<size_t>(4ull * 1024ull * 1024ull, g_cl.init_flush_bytes / 2u)
                                          : g_cl.init_flush_bytes;

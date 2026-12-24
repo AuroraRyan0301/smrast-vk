@@ -3,6 +3,7 @@
 #include <vulkan/vk_layer.h>
 #include "smrast_calllog.h"
 #include "smrast_seccmd.h"
+#include "smrast/capture/mid_session_snapshot.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +67,7 @@ struct InstData {
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceProperties2KHR GetPhysicalDeviceProperties2KHR = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties GetPhysicalDeviceImageFormatProperties = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2 GetPhysicalDeviceQueueFamilyProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR GetPhysicalDeviceQueueFamilyProperties2KHR = nullptr;
@@ -79,6 +81,7 @@ struct InstData {
     bool headless_wsi = false;
     bool gpu_filter_active = false;
     bool gpu_filter_by_uuid = false;
+    bool gpu_filter_invalid = false;
     uint8_t gpu_filter_uuid[VK_UUID_SIZE]{};
     int32_t gpu_filter_index = -1;
     std::string gpu_filter_raw;
@@ -131,6 +134,13 @@ struct CbRec {
     bool is_secondary = false;
     bool has_exec_cmds = false;
     std::vector<SmSecCmd> cmds;
+    std::vector<smrast::capture::CbSnapOp> snap_ops;
+    struct ActiveRp {
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        std::vector<VkImageView> imageless_views;
+    };
+    std::vector<ActiveRp> active_rps;
 };
 
 struct ScInfo {
@@ -182,6 +192,11 @@ struct DevData {
     uint32_t app_ver = 0, engine_ver = 0, api_ver = 0;
     uint32_t graphics_qfam = 0;
     uint32_t rt_handle_size = 32;
+    std::string gpu_name;
+    std::string device_uuid_hex;
+    std::string driver_version_str;
+    uint32_t driver_version = 0u;
+    bool is_sw_icd = false;
     std::atomic<uint64_t> present_seq{0};
 
     // Per-device tracking
@@ -311,7 +326,13 @@ struct DevData {
     PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines = nullptr;
     PFN_vkCreateComputePipelines CreateComputePipelines = nullptr;
     PFN_vkDestroyPipeline DestroyPipeline = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges = nullptr;
+    PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges = nullptr;
+    PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
+    PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
+    PFN_vkResetDescriptorPool ResetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
+    PFN_vkFreeDescriptorSets FreeDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets = nullptr;
     PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate = nullptr;
     PFN_vkCreateDescriptorUpdateTemplateKHR CreateDescriptorUpdateTemplateKHR = nullptr;
@@ -323,6 +344,7 @@ struct DevData {
     PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
     PFN_vkResetQueryPool ResetQueryPool = nullptr;
     PFN_vkResetQueryPoolEXT ResetQueryPoolEXT = nullptr;
+    PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
@@ -375,6 +397,8 @@ struct DevData {
     PFN_vkQueueSubmit2KHR QueueSubmit2KHR = nullptr;
     PFN_vkSignalSemaphore SignalSemaphore = nullptr;
     PFN_vkSignalSemaphoreKHR SignalSemaphoreKHR = nullptr;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+    PFN_vkGetSemaphoreCounterValueKHR GetSemaphoreCounterValueKHR = nullptr;
     PFN_vkWaitSemaphores WaitSemaphores = nullptr;
     PFN_vkWaitSemaphoresKHR WaitSemaphoresKHR = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
@@ -532,6 +556,7 @@ struct DevData {
     PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR = nullptr;
     PFN_vkCmdBuildAccelerationStructuresIndirectKHR CmdBuildAccelerationStructuresIndirectKHR = nullptr;
     PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR = nullptr;
+    PFN_vkCmdCopyAccelerationStructureToMemoryKHR CmdCopyAccelerationStructureToMemoryKHR = nullptr;
     PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
@@ -697,6 +722,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateComputePipelines(
     VkDevice d, VkPipelineCache pc, uint32_t cnt, const VkComputePipelineCreateInfo* cis, const VkAllocationCallbacks* c, VkPipeline* outs);
 VKAPI_ATTR void VKAPI_CALL hk_DestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks* c);
 VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo* ai, VkDescriptorSet* outs);
+VKAPI_ATTR VkResult VKAPI_CALL hk_FreeDescriptorSets(VkDevice d, VkDescriptorPool pool, uint32_t cnt, const VkDescriptorSet* sets);
+VKAPI_ATTR VkResult VKAPI_CALL hk_ResetDescriptorPool(VkDevice d, VkDescriptorPool pool, VkDescriptorPoolResetFlags fl);
+VKAPI_ATTR void VKAPI_CALL hk_DestroyDescriptorPool(VkDevice d, VkDescriptorPool pool, const VkAllocationCallbacks* c);
 VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSets(
     VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs);
 void expand_desc_template(const DevData::DescTemplateRec& tpl,

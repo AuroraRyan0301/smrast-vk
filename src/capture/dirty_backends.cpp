@@ -619,10 +619,11 @@ static inline void writeback_diff_bytes(uint8_t* real_dst, uint8_t* prev, const 
     }
 }
 
-void ww_set_idle_disarmed_locked(bool disarm) {
+void ww_set_idle_disarmed_locked(bool disarm, bool zero_overflow) {
     g_cl.ww_idle_disarmed = disarm;
     const ClPageGeom& pg_geom = cl_page_geom();
     uint32_t changed = 0u;
+    uint32_t fallback_memcmp = 0u;
     for (auto& kv : g_cl.mapped) {
         MappedRegion& r = kv.second;
         if (r.track_mode != SlabTrackMode::WRITEWATCH || r.ww_slot < 0) continue;
@@ -652,17 +653,32 @@ void ww_set_idle_disarmed_locked(bool disarm) {
             }
         } else {
             s.dirty_cnt.store(0u, std::memory_order_relaxed);
-            s.overflow.store(1u, std::memory_order_release);
+            s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);
+            if (s.dirty_bytes) std::memset(s.dirty_bytes, 0, s.num_pages);
+            if (s.overflow_bytes) std::memset(s.overflow_bytes, 0, s.num_pages);
+            s.overflow.store(zero_overflow ? 0u : 1u, std::memory_order_release);
             s.disarmed.store(0u, std::memory_order_release);
-            (void)mprotect((void*)slo, len, PROT_READ);
+            if (mprotect((void*)slo, len, PROT_READ) != 0) {
+                // Fail-closed: if mprotect fails (e.g. VMA limit), fall back to MEMCMP so no writes are missed
+                s.disarmed.store(1u, std::memory_order_release);
+                (void)mprotect((void*)slo, len, PROT_READ | PROT_WRITE);
+                s.snap_lock.store(0u, std::memory_order_seq_cst);
+                s.snap_owner.store(0u, std::memory_order_release);
+                ww_unregister_slab(r.ww_slot);
+                r.ww_slot = -1;
+                r.track_mode = SlabTrackMode::MEMCMP;
+                ++fallback_memcmp;
+                continue;
+            }
         }
         s.snap_lock.store(0u, std::memory_order_seq_cst);
         s.snap_owner.store(0u, std::memory_order_release);
         ++changed;
     }
-    if (changed > 0u) {
-        fprintf(stderr, "[SmCallLog] WriteWatch %s (%u slabs)\n",
-                disarm ? "DISARMED for idle standby (0 SIGSEGV)" : "RE-ARMED for recording", changed);
+    if (changed > 0u || fallback_memcmp > 0u) {
+        fprintf(stderr, "[SmCallLog] WriteWatch %s (%u slabs, %u memcmp-fallback, zero_overflow=%d)\n",
+                disarm ? "DISARMED for idle standby (0 SIGSEGV)" : "RE-ARMED for recording",
+                changed, fallback_memcmp, (int)zero_overflow);
     }
 }
 

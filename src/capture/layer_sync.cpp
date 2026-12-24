@@ -54,6 +54,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandPool(VkDevice d, VkCommandPool poo
         for (auto& kv : dd->cb_map) {
             if (kv.second->pool == pool) {
                 kv.second->cmds.clear();
+                kv.second->snap_ops.clear();
+                kv.second->active_rps.clear();
                 kv.second->has_exec_cmds = false;
                 if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)kv.first);
             }
@@ -65,6 +67,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandBuffer(VkCommandBuffer cb, VkComma
     DevData* dd = get_dev(cb);
     if (CbRec* rec = get_cb(dd, cb)) {
         rec->cmds.clear();
+        rec->snap_ops.clear();
+        rec->active_rps.clear();
         rec->has_exec_cmds = false;
     }
     if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)cb);
@@ -74,10 +78,72 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
     DevData* dd = get_dev(cb);
     if (CbRec* rec = get_cb(dd, cb)) {
         rec->cmds.clear();
+        rec->snap_ops.clear();
+        rec->active_rps.clear();
         rec->has_exec_cmds = false;
     }
     return dd->BeginCommandBuffer(cb, bi);
 }
+static void register_primary_cb_cmds(DevData* dd, VkCommandBuffer cb, CbRec* rec) {
+    if (!rec || rec->is_secondary) return;
+    if (!rec->has_exec_cmds) {
+        sm_calllog_register_cb((void*)cb, rec->cmds);
+        return;
+    }
+    thread_local std::vector<SmSecCmd> flat;
+    flat.clear();
+    if (flat.capacity() < rec->cmds.size() * 2u) flat.reserve(rec->cmds.size() * 2u);
+    {
+        std::shared_lock<std::shared_mutex> lk(dd->cb_mtx);
+        for (const auto& c : rec->cmds) {
+            if (c.type == SmSecCmd::EXEC_CMDS && c.u[0] > 0 && c.blob.size() >= c.u[0] * 8u) {
+                const uint64_t* scbs = reinterpret_cast<const uint64_t*>(c.blob.data());
+                for (uint32_t k = 0; k < c.u[0]; ++k) {
+                    auto it = dd->cb_map.find((VkCommandBuffer)(uintptr_t)scbs[k]);
+                    if (it != dd->cb_map.end())
+                        flat.insert(flat.end(), it->second->cmds.begin(), it->second->cmds.end());
+                }
+            } else {
+                flat.push_back(c);
+            }
+        }
+    }
+    sm_calllog_register_cb((void*)cb, flat);
+}
+
+static bool snapshot_cb_ref_lazy(DevData* dd, VkCommandBuffer cb, SmClCbRef& out_ref) {
+    if (sm_calllog_snapshot_cb_ref((void*)cb, out_ref)) return true;
+    if (sm_calllog_is_snapshot_mode()) {
+        if (CbRec* rec = get_cb(dd, cb)) {
+            register_primary_cb_cmds(dd, cb, rec);
+            return sm_calllog_snapshot_cb_ref((void*)cb, out_ref);
+        }
+    }
+    return false;
+}
+
+static void apply_cb_snap_ops_submit(DevData* dd,
+                                     const uint64_t* wait_bin, uint32_t wait_cnt,
+                                     const VkCommandBuffer* cbs, uint32_t cb_cnt,
+                                     const uint64_t* sig_bin, uint32_t sig_cnt) {
+    if (!sm_calllog_is_snapshot_mode()) return;
+    std::vector<const std::vector<smrast::capture::CbSnapOp>*> op_ptrs;
+    std::shared_lock<std::shared_mutex> clk(dd->cb_mtx);
+    if (cbs && cb_cnt > 0u) {
+        op_ptrs.reserve(cb_cnt);
+        for (uint32_t j = 0; j < cb_cnt; ++j) {
+            auto it = dd->cb_map.find(cbs[j]);
+            if (it != dd->cb_map.end() && !it->second->snap_ops.empty()) {
+                op_ptrs.push_back(&it->second->snap_ops);
+            }
+        }
+    }
+    smrast::capture::mid_session_tracker().on_submit_apply(
+        wait_bin, wait_cnt,
+        op_ptrs.empty() ? nullptr : op_ptrs.data(), (uint32_t)op_ptrs.size(),
+        sig_bin, sig_cnt);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_EndCommandBuffer(VkCommandBuffer cb) {
     DevData* dd = get_dev(cb);
     VkResult r = dd->EndCommandBuffer(cb);
@@ -85,27 +151,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_EndCommandBuffer(VkCommandBuffer cb) {
         uint64_t t0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
         if (CbRec* rec = get_cb(dd, cb)) {
             if (!rec->is_secondary) {
-                if (!rec->has_exec_cmds) {
-                    sm_calllog_register_cb((void*)cb, rec->cmds);
-                } else {
-                    thread_local std::vector<SmSecCmd> flat;
-                    flat.clear();
-                    if (flat.capacity() < rec->cmds.size() * 2u) flat.reserve(rec->cmds.size() * 2u);
-                    std::shared_lock<std::shared_mutex> lk(dd->cb_mtx);
-                    for (const auto& c : rec->cmds) {
-                        if (c.type == SmSecCmd::EXEC_CMDS && c.u[0] > 0 && c.blob.size() >= c.u[0] * 8u) {
-                            const uint64_t* scbs = reinterpret_cast<const uint64_t*>(c.blob.data());
-                            for (uint32_t k = 0; k < c.u[0]; ++k) {
-                                auto it = dd->cb_map.find((VkCommandBuffer)(uintptr_t)scbs[k]);
-                                if (it != dd->cb_map.end())
-                                    flat.insert(flat.end(), it->second->cmds.begin(), it->second->cmds.end());
+                if (sm_calllog_is_snapshot_mode() && rec->has_exec_cmds && !rec->snap_ops.empty()) {
+                    std::vector<smrast::capture::CbSnapOp> flat_ops;
+                    flat_ops.reserve(rec->snap_ops.size() * 2u);
+                    {
+                        std::shared_lock<std::shared_mutex> lk(dd->cb_mtx);
+                        for (const auto& op : rec->snap_ops) {
+                            if (op.kind == smrast::capture::CbSnapOp::Kind::ExecSecondary) {
+                                auto it = dd->cb_map.find((VkCommandBuffer)(uintptr_t)op.obj_id);
+                                if (it != dd->cb_map.end()) {
+                                    flat_ops.insert(flat_ops.end(), it->second->snap_ops.begin(), it->second->snap_ops.end());
+                                }
+                            } else {
+                                flat_ops.push_back(op);
                             }
-                        } else {
-                            flat.push_back(c);
                         }
                     }
-                    lk.unlock();
-                    sm_calllog_register_cb((void*)cb, flat);
+                    rec->snap_ops = std::move(flat_ops);
+                }
+                if (!sm_calllog_is_snapshot_mode() || sm_calllog_is_recording()) {
+                    register_primary_cb_cmds(dd, cb, rec);
                 }
             }
         }
@@ -282,8 +347,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSemaphore(VkDevice d, const VkSemaphoreC
             dd->sem_val[sh] = init_val;
             dd->sem_is_timeline.insert(sh);
         }
-        if (g_sm_calllog_enabled && dd->mq_mode) {
+        if (g_sm_calllog_enabled && (dd->mq_mode || sm_calllog_is_snapshot_mode())) {
             sm_calllog_on_create_semaphore(*out, is_tl ? 1u : 0u, init_val);
+            if (sm_calllog_is_snapshot_mode()) {
+                smrast::capture::mid_session_tracker().on_create_sem_meta(*out, is_tl);
+            }
         }
     }
     return r;
@@ -297,7 +365,7 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroySemaphore(VkDevice d, VkSemaphore sem, cons
             dd->sem_val.erase(sh);
             dd->sem_is_timeline.erase(sh);
         }
-        if (g_sm_calllog_enabled && dd->mq_mode) {
+        if (g_sm_calllog_enabled && (dd->mq_mode || sm_calllog_is_snapshot_mode())) {
             sm_calllog_on_destroy_obj(SMCL_DESTROY_SEM, sh);
         }
     }
@@ -315,14 +383,17 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
                 uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
-                std::vector<void*> submit_cbs;
-                for (uint32_t i = 0; i < cnt; ++i) {
-                    if (!ps[i].pCommandBuffers) continue;
-                    for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
-                        submit_cbs.push_back((void*)ps[i].pCommandBuffers[j]);
+                const bool snap_idle = sm_calllog_is_snapshot_mode() && !sm_calllog_is_recording();
+                if (!snap_idle) {
+                    std::vector<void*> submit_cbs;
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        if (!ps[i].pCommandBuffers) continue;
+                        for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                            submit_cbs.push_back((void*)ps[i].pCommandBuffers[j]);
+                        }
                     }
+                    if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 }
-                if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
                     dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
@@ -336,27 +407,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
                             break;
                         }
                     }
-                    std::vector<SmClCbRef> cbs;
-                    cbs.reserve(ps[i].commandBufferCount);
-                    for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
-                        SmClCbRef ref{};
-                        if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBuffers[j], ref)) {
-                            cbs.push_back(ref);
-                        } else {
-                            fprintf(stderr, "[SmCallLog-Layer] ERROR: CB snapshot failed on QueueSubmit (cb=%p)\n",
-                                    (void*)ps[i].pCommandBuffers[j]);
-                        }
-                    }
+                    std::vector<uint64_t> bin_waits, bin_sigs;
                     std::vector<SmClSemOpV2> waits, sigs;
                     if (ps[i].pWaitSemaphores) {
                         for (uint32_t w = 0; w < ps[i].waitSemaphoreCount; ++w) {
                             uint64_t sh = (uint64_t)(uintptr_t)ps[i].pWaitSemaphores[w];
                             if (!sh) continue;
                             const bool is_tl = (dd->sem_is_timeline.count(sh) != 0);
-                            const uint64_t val = (is_tl && tsi && tsi->pWaitSemaphoreValues && w < tsi->waitSemaphoreValueCount)
-                                ? tsi->pWaitSemaphoreValues[w] : 0ull;
-                            const uint64_t stg = ps[i].pWaitDstStageMask ? (uint64_t)ps[i].pWaitDstStageMask[w] : 0ull;
-                            waits.push_back({sh, val, stg, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                            if (!is_tl && sm_calllog_is_snapshot_mode()) bin_waits.push_back(sh);
+                            if (!snap_idle) {
+                                const uint64_t val = (is_tl && tsi && tsi->pWaitSemaphoreValues && w < tsi->waitSemaphoreValueCount)
+                                    ? tsi->pWaitSemaphoreValues[w] : 0ull;
+                                const uint64_t stg = ps[i].pWaitDstStageMask ? (uint64_t)ps[i].pWaitDstStageMask[w] : 0ull;
+                                waits.push_back({sh, val, stg, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                            }
                         }
                     }
                     if (ps[i].pSignalSemaphores) {
@@ -364,19 +428,41 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
                             uint64_t sh = (uint64_t)(uintptr_t)ps[i].pSignalSemaphores[s];
                             if (!sh) continue;
                             const bool is_tl = (dd->sem_is_timeline.count(sh) != 0);
-                            const uint64_t val = (is_tl && tsi && tsi->pSignalSemaphoreValues && s < tsi->signalSemaphoreValueCount)
-                                ? tsi->pSignalSemaphoreValues[s] : 0ull;
-                            sigs.push_back({sh, val, (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                            if (!is_tl && sm_calllog_is_snapshot_mode()) bin_sigs.push_back(sh);
+                            if (!snap_idle) {
+                                const uint64_t val = (is_tl && tsi && tsi->pSignalSemaphoreValues && s < tsi->signalSemaphoreValueCount)
+                                    ? tsi->pSignalSemaphoreValues[s] : 0ull;
+                                sigs.push_back({sh, val, (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                            }
                         }
                     }
-                    if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
-                        uint64_t sid = sm_calllog_emit_submit_mq_v2(
-                            (uint64_t)(uintptr_t)q, qslot, 0u,
-                            waits.data(), (uint32_t)waits.size(),
-                            cbs.data(), (uint32_t)cbs.size(),
-                            sigs.data(), (uint32_t)sigs.size());
-                        if (sid) submit_ids.push_back(sid);
-                        dd->stat_mq_submits++;
+                    if (sm_calllog_is_snapshot_mode()) {
+                        apply_cb_snap_ops_submit(dd,
+                            bin_waits.empty() ? nullptr : bin_waits.data(), (uint32_t)bin_waits.size(),
+                            ps[i].pCommandBuffers, ps[i].commandBufferCount,
+                            bin_sigs.empty() ? nullptr : bin_sigs.data(), (uint32_t)bin_sigs.size());
+                    }
+                    if (!snap_idle) {
+                        std::vector<SmClCbRef> cbs;
+                        cbs.reserve(ps[i].commandBufferCount);
+                        for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                            SmClCbRef ref{};
+                            if (snapshot_cb_ref_lazy(dd, ps[i].pCommandBuffers[j], ref)) {
+                                cbs.push_back(ref);
+                            } else {
+                                fprintf(stderr, "[SmCallLog-Layer] ERROR: CB snapshot failed on QueueSubmit (cb=%p)\n",
+                                        (void*)ps[i].pCommandBuffers[j]);
+                            }
+                        }
+                        if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
+                            uint64_t sid = sm_calllog_emit_submit_mq_v2(
+                                (uint64_t)(uintptr_t)q, qslot, 0u,
+                                waits.data(), (uint32_t)waits.size(),
+                                cbs.data(), (uint32_t)cbs.size(),
+                                sigs.data(), (uint32_t)sigs.size());
+                            if (sid) submit_ids.push_back(sid);
+                            dd->stat_mq_submits++;
+                        }
                     }
                 }
             }
@@ -420,9 +506,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
             }
             DevData::PendingSubmit entry;
             entry.cbs.reserve(ps[i].commandBufferCount);
-            for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
-                SmClCbRef ref{};
-                if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBuffers[j], ref)) entry.cbs.push_back(ref);
+            if (sm_calllog_is_snapshot_mode()) {
+                std::vector<uint64_t> bw, bs;
+                for (uint32_t w = 0; w < ps[i].waitSemaphoreCount && ps[i].pWaitSemaphores; ++w) {
+                    uint64_t sh = (uint64_t)(uintptr_t)ps[i].pWaitSemaphores[w];
+                    if (sh && dd->sem_is_timeline.count(sh) == 0) bw.push_back(sh);
+                }
+                for (uint32_t s = 0; s < ps[i].signalSemaphoreCount && ps[i].pSignalSemaphores; ++s) {
+                    uint64_t sh = (uint64_t)(uintptr_t)ps[i].pSignalSemaphores[s];
+                    if (sh && dd->sem_is_timeline.count(sh) == 0) bs.push_back(sh);
+                }
+                apply_cb_snap_ops_submit(dd,
+                    bw.empty() ? nullptr : bw.data(), (uint32_t)bw.size(),
+                    ps[i].pCommandBuffers, ps[i].commandBufferCount,
+                    bs.empty() ? nullptr : bs.data(), (uint32_t)bs.size());
+            }
+            if (!sm_calllog_is_snapshot_mode() || sm_calllog_is_recording()) {
+                for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                    SmClCbRef ref{};
+                    if (snapshot_cb_ref_lazy(dd, ps[i].pCommandBuffers[j], ref)) entry.cbs.push_back(ref);
+                }
             }
             if (tsi && tsi->pWaitSemaphoreValues) {
                 uint32_t wc = std::min(ps[i].waitSemaphoreCount, tsi->waitSemaphoreValueCount);
@@ -462,54 +565,78 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
                 uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
-                std::vector<void*> submit_cbs;
-                for (uint32_t i = 0; i < cnt; ++i) {
-                    if (!ps[i].pCommandBufferInfos) continue;
-                    for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
-                        submit_cbs.push_back((void*)ps[i].pCommandBufferInfos[j].commandBuffer);
+                const bool snap_idle = sm_calllog_is_snapshot_mode() && !sm_calllog_is_recording();
+                if (!snap_idle) {
+                    std::vector<void*> submit_cbs;
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        if (!ps[i].pCommandBufferInfos) continue;
+                        for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                            submit_cbs.push_back((void*)ps[i].pCommandBufferInfos[j].commandBuffer);
+                        }
                     }
+                    if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 }
-                if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
                     dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
                     dd->prof_sub_cnt.fetch_add(1u, std::memory_order_relaxed);
                 }
                 for (uint32_t i = 0; i < cnt; ++i) {
-                    std::vector<SmClCbRef> cbs;
-                    cbs.reserve(ps[i].commandBufferInfoCount);
-                    for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
-                        SmClCbRef ref{};
-                        if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBufferInfos[j].commandBuffer, ref)) {
-                            cbs.push_back(ref);
-                        } else {
-                            fprintf(stderr, "[SmCallLog-Layer] ERROR: CB snapshot failed on QueueSubmit2 (cb=%p)\n",
-                                    (void*)ps[i].pCommandBufferInfos[j].commandBuffer);
-                        }
-                    }
+                    std::vector<uint64_t> bin_waits, bin_sigs;
                     std::vector<SmClSemOpV2> waits, sigs;
                     for (uint32_t w = 0; w < ps[i].waitSemaphoreInfoCount; ++w) {
                         const auto& wi = ps[i].pWaitSemaphoreInfos[w];
                         uint64_t sh = (uint64_t)(uintptr_t)wi.semaphore;
                         if (!sh) continue;
                         const bool is_tl = (dd->sem_is_timeline.count(sh) != 0);
-                        waits.push_back({sh, is_tl ? wi.value : 0ull, (uint64_t)wi.stageMask, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                        if (!is_tl && sm_calllog_is_snapshot_mode()) bin_waits.push_back(sh);
+                        if (!snap_idle) {
+                            waits.push_back({sh, is_tl ? wi.value : 0ull, (uint64_t)wi.stageMask, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                        }
                     }
                     for (uint32_t s = 0; s < ps[i].signalSemaphoreInfoCount; ++s) {
                         const auto& si = ps[i].pSignalSemaphoreInfos[s];
                         uint64_t sh = (uint64_t)(uintptr_t)si.semaphore;
                         if (!sh) continue;
                         const bool is_tl = (dd->sem_is_timeline.count(sh) != 0);
-                        sigs.push_back({sh, is_tl ? si.value : 0ull, (uint64_t)si.stageMask, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                        if (!is_tl && sm_calllog_is_snapshot_mode()) bin_sigs.push_back(sh);
+                        if (!snap_idle) {
+                            sigs.push_back({sh, is_tl ? si.value : 0ull, (uint64_t)si.stageMask, is_tl ? (uint8_t)1u : (uint8_t)0u});
+                        }
                     }
-                    if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
-                        uint64_t sid = sm_calllog_emit_submit_mq_v2(
-                            (uint64_t)(uintptr_t)q, qslot, (uint8_t)(ps[i].flags & 0xFFu),
-                            waits.data(), (uint32_t)waits.size(),
-                            cbs.data(), (uint32_t)cbs.size(),
-                            sigs.data(), (uint32_t)sigs.size());
-                        if (sid) submit_ids.push_back(sid);
-                        dd->stat_mq_submits++;
+                    if (sm_calllog_is_snapshot_mode()) {
+                        std::vector<VkCommandBuffer> sub_cbs;
+                        if (ps[i].pCommandBufferInfos && ps[i].commandBufferInfoCount > 0u) {
+                            sub_cbs.reserve(ps[i].commandBufferInfoCount);
+                            for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j)
+                                sub_cbs.push_back(ps[i].pCommandBufferInfos[j].commandBuffer);
+                        }
+                        apply_cb_snap_ops_submit(dd,
+                            bin_waits.empty() ? nullptr : bin_waits.data(), (uint32_t)bin_waits.size(),
+                            sub_cbs.empty() ? nullptr : sub_cbs.data(), (uint32_t)sub_cbs.size(),
+                            bin_sigs.empty() ? nullptr : bin_sigs.data(), (uint32_t)bin_sigs.size());
+                    }
+                    if (!snap_idle) {
+                        std::vector<SmClCbRef> cbs;
+                        cbs.reserve(ps[i].commandBufferInfoCount);
+                        for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                            SmClCbRef ref{};
+                            if (snapshot_cb_ref_lazy(dd, ps[i].pCommandBufferInfos[j].commandBuffer, ref)) {
+                                cbs.push_back(ref);
+                            } else {
+                                fprintf(stderr, "[SmCallLog-Layer] ERROR: CB snapshot failed on QueueSubmit2 (cb=%p)\n",
+                                        (void*)ps[i].pCommandBufferInfos[j].commandBuffer);
+                            }
+                        }
+                        if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
+                            uint64_t sid = sm_calllog_emit_submit_mq_v2(
+                                (uint64_t)(uintptr_t)q, qslot, (uint8_t)(ps[i].flags & 0xFFu),
+                                waits.data(), (uint32_t)waits.size(),
+                                cbs.data(), (uint32_t)cbs.size(),
+                                sigs.data(), (uint32_t)sigs.size());
+                            if (sid) submit_ids.push_back(sid);
+                            dd->stat_mq_submits++;
+                        }
                     }
                 }
             }
@@ -545,9 +672,32 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
         for (uint32_t i = 0; i < cnt; ++i) {
             DevData::PendingSubmit entry;
             entry.cbs.reserve(ps[i].commandBufferInfoCount);
-            for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
-                SmClCbRef ref{};
-                if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBufferInfos[j].commandBuffer, ref)) entry.cbs.push_back(ref);
+            if (sm_calllog_is_snapshot_mode()) {
+                std::vector<uint64_t> bw, bs;
+                for (uint32_t w = 0; w < ps[i].waitSemaphoreInfoCount && ps[i].pWaitSemaphoreInfos; ++w) {
+                    uint64_t sh = (uint64_t)(uintptr_t)ps[i].pWaitSemaphoreInfos[w].semaphore;
+                    if (sh && dd->sem_is_timeline.count(sh) == 0) bw.push_back(sh);
+                }
+                for (uint32_t s = 0; s < ps[i].signalSemaphoreInfoCount && ps[i].pSignalSemaphoreInfos; ++s) {
+                    uint64_t sh = (uint64_t)(uintptr_t)ps[i].pSignalSemaphoreInfos[s].semaphore;
+                    if (sh && dd->sem_is_timeline.count(sh) == 0) bs.push_back(sh);
+                }
+                std::vector<VkCommandBuffer> sub_cbs;
+                if (ps[i].pCommandBufferInfos && ps[i].commandBufferInfoCount > 0u) {
+                    sub_cbs.reserve(ps[i].commandBufferInfoCount);
+                    for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j)
+                        sub_cbs.push_back(ps[i].pCommandBufferInfos[j].commandBuffer);
+                }
+                apply_cb_snap_ops_submit(dd,
+                    bw.empty() ? nullptr : bw.data(), (uint32_t)bw.size(),
+                    sub_cbs.empty() ? nullptr : sub_cbs.data(), (uint32_t)sub_cbs.size(),
+                    bs.empty() ? nullptr : bs.data(), (uint32_t)bs.size());
+            }
+            if (!sm_calllog_is_snapshot_mode() || sm_calllog_is_recording()) {
+                for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                    SmClCbRef ref{};
+                    if (snapshot_cb_ref_lazy(dd, ps[i].pCommandBufferInfos[j].commandBuffer, ref)) entry.cbs.push_back(ref);
+                }
             }
             for (uint32_t w = 0; w < ps[i].waitSemaphoreInfoCount; ++w) {
                 const auto& wi = ps[i].pWaitSemaphoreInfos[w];

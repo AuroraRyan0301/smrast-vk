@@ -156,6 +156,8 @@ void sm_calllog_set_standalone_layer(bool standalone);
 void sm_calllog_init_env();
 void sm_calllog_shutdown();
 bool sm_calllog_is_recording();
+bool sm_calllog_is_snapshot_mode();
+void sm_calllog_on_free_ds(uint64_t ds_id);
 SmCaptureSessionState sm_calllog_session_state();
 uint64_t sm_calllog_capture_errors();
 uint64_t sm_calllog_next_frame_id();

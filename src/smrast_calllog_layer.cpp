@@ -138,17 +138,58 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     if (id && id->GetPhysicalDeviceMemoryProperties) {
         id->GetPhysicalDeviceMemoryProperties(pd, &dd->mem_props);
     }
-    if (id && id->GetPhysicalDeviceProperties && g_sm_calllog_enabled) {
+    if (ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) {
+        for (uint32_t i = 0; i < ci->queueCreateInfoCount; ++i) {
+            uint32_t qf = ci->pQueueCreateInfos[i].queueFamilyIndex;
+            auto qit = dd->qfam_flags.find(qf);
+            if (qit != dd->qfam_flags.end() && (qit->second & VK_QUEUE_GRAPHICS_BIT)) {
+                dd->graphics_qfam = qf;
+                break;
+            }
+        }
+    }
+    if (id && id->GetPhysicalDeviceProperties) {
         VkPhysicalDeviceProperties props{};
         id->GetPhysicalDeviceProperties(pd, &props);
-        fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' bda=%d bda_cr=%d as_cr=%d mq=%d sq=%d lockstep=%d/%d live_dump=%d headless_wsi=%d\n",
-                props.deviceName, (int)dd->has_bda, (int)dd->has_bda_cr, (int)dd->has_as_cr,
-                (int)dd->mq_mode, (int)is_sq, (int)dd->lockstep, (int)dd->lockstep_submit, (int)dd->want_live_dump, (int)dd->headless_wsi);
+        dd->gpu_name = props.deviceName;
+        dd->driver_version = props.driverVersion;
+        dd->is_sw_icd = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ||
+                        (strstr(props.deviceName, "llvmpipe") != nullptr) ||
+                        (strstr(props.deviceName, "SwiftShader") != nullptr) ||
+                        (strstr(props.deviceName, "SmRast") != nullptr);
+        uint8_t uuid_bytes[VK_UUID_SIZE]{};
+        std::memcpy(uuid_bytes, props.pipelineCacheUUID, VK_UUID_SIZE);
+        auto fn_p2 = id->GetPhysicalDeviceProperties2 ? id->GetPhysicalDeviceProperties2 : id->GetPhysicalDeviceProperties2KHR;
+        if (fn_p2) {
+            VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, nullptr};
+            VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &dp};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &idp};
+            fn_p2(pd, &p2);
+            bool any_nz = false;
+            for (size_t bi = 0; bi < VK_UUID_SIZE; ++bi) if (idp.deviceUUID[bi] != 0) { any_nz = true; break; }
+            if (any_nz) std::memcpy(uuid_bytes, idp.deviceUUID, VK_UUID_SIZE);
+            if (dp.driverInfo[0] != '\0') dd->driver_version_str = dp.driverInfo;
+            else if (dp.driverName[0] != '\0') dd->driver_version_str = dp.driverName;
+        }
+        char uhex[VK_UUID_SIZE * 2 + 1]{};
+        static const char kHex[] = "0123456789abcdef";
+        for (size_t bi = 0; bi < VK_UUID_SIZE; ++bi) {
+            uhex[bi * 2] = kHex[(uuid_bytes[bi] >> 4) & 0xF];
+            uhex[bi * 2 + 1] = kHex[uuid_bytes[bi] & 0xF];
+        }
+        dd->device_uuid_hex = uhex;
+        if (g_sm_calllog_enabled) {
+            fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' uuid=%s bda=%d bda_cr=%d as_cr=%d mq=%d sq=%d lockstep=%d/%d live_dump=%d headless_wsi=%d snap_mode=%d\n",
+                    props.deviceName, dd->device_uuid_hex.c_str(), (int)dd->has_bda, (int)dd->has_bda_cr, (int)dd->has_as_cr,
+                    (int)dd->mq_mode, (int)is_sq, (int)dd->lockstep, (int)dd->lockstep_submit,
+                    (int)dd->want_live_dump, (int)dd->headless_wsi, (int)sm_calllog_is_snapshot_mode());
+        }
     }
 
     #define LD(n) dd->n = (PFN_vk##n)gdpa(*dev, "vk" #n)
     LD(DestroyDevice); LD(GetDeviceQueue); LD(GetDeviceQueue2); LD(QueueWaitIdle); LD(DeviceWaitIdle);
     LD(AllocateMemory); LD(FreeMemory); LD(MapMemory); LD(UnmapMemory);
+    LD(InvalidateMappedMemoryRanges); LD(FlushMappedMemoryRanges);
 #ifdef VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
     LD(MapMemory2KHR); LD(UnmapMemory2KHR);
 #endif
@@ -166,11 +207,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(CreateRenderPass); LD(CreateRenderPass2); LD(CreateRenderPass2KHR); LD(DestroyRenderPass);
     LD(CreateFramebuffer); LD(DestroyFramebuffer);
     LD(CreateGraphicsPipelines); LD(CreateComputePipelines); LD(DestroyPipeline);
-    LD(AllocateDescriptorSets); LD(UpdateDescriptorSets);
+    LD(CreateDescriptorPool); LD(DestroyDescriptorPool); LD(ResetDescriptorPool);
+    LD(AllocateDescriptorSets); LD(FreeDescriptorSets); LD(UpdateDescriptorSets);
     LD(CreateDescriptorUpdateTemplate); LD(CreateDescriptorUpdateTemplateKHR);
     LD(DestroyDescriptorUpdateTemplate); LD(DestroyDescriptorUpdateTemplateKHR);
     LD(UpdateDescriptorSetWithTemplate); LD(UpdateDescriptorSetWithTemplateKHR);
-    LD(CreateQueryPool); LD(DestroyQueryPool); LD(ResetQueryPool); LD(ResetQueryPoolEXT);
+    LD(CreateQueryPool); LD(DestroyQueryPool); LD(ResetQueryPool); LD(ResetQueryPoolEXT); LD(GetQueryPoolResults);
     LD(CreateSwapchainKHR); LD(DestroySwapchainKHR); LD(GetSwapchainImagesKHR);
     LD(AcquireNextImageKHR); LD(AcquireNextImage2KHR); LD(QueuePresentKHR);
 #ifdef VK_KHR_present_wait
@@ -202,7 +244,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(BeginCommandBuffer); LD(EndCommandBuffer);
     LD(CreateFence); LD(DestroyFence); LD(ResetFences); LD(WaitForFences);
     LD(QueueSubmit); LD(QueueSubmit2); LD(QueueSubmit2KHR);
-    LD(SignalSemaphore); LD(SignalSemaphoreKHR); LD(WaitSemaphores); LD(WaitSemaphoresKHR); LD(CreateSemaphore); LD(DestroySemaphore);
+    LD(SignalSemaphore); LD(SignalSemaphoreKHR); LD(WaitSemaphores); LD(WaitSemaphoresKHR);
+    LD(GetSemaphoreCounterValue); LD(GetSemaphoreCounterValueKHR); LD(CreateSemaphore); LD(DestroySemaphore);
 
     LD(CmdBindPipeline); LD(CmdBindDescriptorSets); LD(CmdPushConstants);
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
@@ -269,7 +312,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(CreateAccelerationStructureKHR); LD(DestroyAccelerationStructureKHR);
     LD(GetAccelerationStructureDeviceAddressKHR);
     LD(CmdBuildAccelerationStructuresKHR); LD(CmdBuildAccelerationStructuresIndirectKHR);
-    LD(CmdCopyAccelerationStructureKHR); LD(CmdWriteAccelerationStructuresPropertiesKHR);
+    LD(CmdCopyAccelerationStructureKHR); LD(CmdCopyAccelerationStructureToMemoryKHR);
+    LD(CmdWriteAccelerationStructuresPropertiesKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     LD(CreateRayTracingPipelinesKHR); LD(GetRayTracingShaderGroupHandlesKHR);
@@ -296,22 +340,113 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
             g_fast_dev_ptr.store(nullptr, std::memory_order_release);
         }
     }
+    if (sm_calllog_is_snapshot_mode()) {
+        smrast::capture::MidSnapDeviceCtx ctx{};
+        ctx.device = *dev;
+        ctx.pd = pd;
+        ctx.gfx_q = dd->default_gfx_q;
+        ctx.gfx_qfam = dd->graphics_qfam;
+        ctx.mem_props = dd->mem_props;
+        ctx.has_bda = dd->has_bda;
+        ctx.mq_mode = dd->mq_mode;
+        ctx.is_sw_icd = dd->is_sw_icd;
+        ctx.gpu_name = dd->gpu_name;
+        ctx.device_uuid_hex = dd->device_uuid_hex;
+        ctx.driver_version_str = dd->driver_version_str;
+        ctx.driver_version = dd->driver_version;
+        ctx.headless_q_mtx = &dd->headless_q_mtx;
+        ctx.DeviceWaitIdle = dd->DeviceWaitIdle;
+        ctx.QueueSubmit = dd->QueueSubmit;
+        ctx.CreateCommandPool = dd->CreateCommandPool;
+        ctx.DestroyCommandPool = dd->DestroyCommandPool;
+        ctx.AllocateCommandBuffers = dd->AllocateCommandBuffers;
+        ctx.FreeCommandBuffers = dd->FreeCommandBuffers;
+        ctx.ResetCommandBuffer = dd->ResetCommandBuffer;
+        ctx.BeginCommandBuffer = dd->BeginCommandBuffer;
+        ctx.EndCommandBuffer = dd->EndCommandBuffer;
+        ctx.CreateFence = dd->CreateFence;
+        ctx.DestroyFence = dd->DestroyFence;
+        ctx.ResetFences = dd->ResetFences;
+        ctx.WaitForFences = dd->WaitForFences;
+        ctx.CreateBuffer = dd->CreateBuffer;
+        ctx.DestroyBuffer = dd->DestroyBuffer;
+        ctx.GetBufferMemoryRequirements = dd->GetBufferMemoryRequirements;
+        ctx.BindBufferMemory = dd->BindBufferMemory;
+        ctx.GetBufferDeviceAddress = dd->GetBufferDeviceAddress ? dd->GetBufferDeviceAddress
+                                   : (dd->GetBufferDeviceAddressKHR ? dd->GetBufferDeviceAddressKHR : dd->GetBufferDeviceAddressEXT);
+        ctx.AllocateMemory = dd->AllocateMemory;
+        ctx.FreeMemory = dd->FreeMemory;
+        ctx.MapMemory = dd->MapMemory;
+        ctx.UnmapMemory = dd->UnmapMemory;
+        ctx.InvalidateMappedMemoryRanges = dd->InvalidateMappedMemoryRanges;
+        ctx.FlushMappedMemoryRanges = dd->FlushMappedMemoryRanges;
+        ctx.CreateImage = dd->CreateImage;
+        ctx.DestroyImage = dd->DestroyImage;
+        ctx.GetImageMemoryRequirements = dd->GetImageMemoryRequirements;
+        ctx.BindImageMemory = dd->BindImageMemory;
+        ctx.CreateImageView = dd->CreateImageView;
+        ctx.DestroyImageView = dd->DestroyImageView;
+        ctx.CreateSampler = dd->CreateSampler;
+        ctx.DestroySampler = dd->DestroySampler;
+        ctx.CreateShaderModule = dd->CreateShaderModule;
+        ctx.DestroyShaderModule = dd->DestroyShaderModule;
+        ctx.CreateDescriptorSetLayout = dd->CreateDescriptorSetLayout;
+        ctx.DestroyDescriptorSetLayout = dd->DestroyDescriptorSetLayout;
+        ctx.CreatePipelineLayout = dd->CreatePipelineLayout;
+        ctx.DestroyPipelineLayout = dd->DestroyPipelineLayout;
+        ctx.CreateDescriptorPool = dd->CreateDescriptorPool;
+        ctx.DestroyDescriptorPool = dd->DestroyDescriptorPool;
+        ctx.AllocateDescriptorSets = dd->AllocateDescriptorSets;
+        ctx.UpdateDescriptorSets = dd->UpdateDescriptorSets;
+        ctx.CreateRenderPass = dd->CreateRenderPass;
+        ctx.DestroyRenderPass = dd->DestroyRenderPass;
+        ctx.CreateFramebuffer = dd->CreateFramebuffer;
+        ctx.DestroyFramebuffer = dd->DestroyFramebuffer;
+        ctx.CreateGraphicsPipelines = dd->CreateGraphicsPipelines;
+        ctx.DestroyPipeline = dd->DestroyPipeline;
+        ctx.CreateQueryPool = dd->CreateQueryPool;
+        ctx.DestroyQueryPool = dd->DestroyQueryPool;
+        ctx.GetQueryPoolResults = dd->GetQueryPoolResults;
+        ctx.GetSemaphoreCounterValue = dd->GetSemaphoreCounterValue ? dd->GetSemaphoreCounterValue : dd->GetSemaphoreCounterValueKHR;
+        ctx.CmdPipelineBarrier = dd->CmdPipelineBarrier;
+        ctx.CmdCopyBuffer = dd->CmdCopyBuffer;
+        ctx.CmdCopyImageToBuffer = dd->CmdCopyImageToBuffer;
+        ctx.CmdBeginRenderPass = dd->CmdBeginRenderPass;
+        ctx.CmdEndRenderPass = dd->CmdEndRenderPass;
+        ctx.CmdBindPipeline = dd->CmdBindPipeline;
+        ctx.CmdBindDescriptorSets = dd->CmdBindDescriptorSets;
+        ctx.CmdPushConstants = dd->CmdPushConstants;
+        ctx.CmdSetViewport = dd->CmdSetViewport;
+        ctx.CmdSetScissor = dd->CmdSetScissor;
+        ctx.CmdDraw = dd->CmdDraw;
+        ctx.CmdResetQueryPool = dd->CmdResetQueryPool;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        ctx.CmdWriteAccelerationStructuresPropertiesKHR = dd->CmdWriteAccelerationStructuresPropertiesKHR;
+        ctx.CmdCopyAccelerationStructureToMemoryKHR = dd->CmdCopyAccelerationStructureToMemoryKHR;
+#endif
+        smrast::capture::mid_session_tracker().set_active_device(ctx);
+    }
     return r;
 }
 
 static VKAPI_ATTR void VKAPI_CALL hk_DestroyDevice(VkDevice d, const VkAllocationCallbacks* a) {
     DevData* dd = nullptr;
+    bool no_devs_left = false;
     {
         std::unique_lock<std::shared_mutex> lk(g_tbl_mtx);
         g_fast_dev_key.store(nullptr, std::memory_order_seq_cst);
         g_fast_dev_ptr.store(nullptr, std::memory_order_seq_cst);
         auto it = g_dev_map.find(dkey(d));
         if (it != g_dev_map.end()) { dd = it->second; g_dev_map.erase(it); }
+        no_devs_left = g_dev_map.empty();
         if (g_dev_map.size() == 1u) {
             auto only = g_dev_map.begin();
             g_fast_dev_ptr.store(only->second, std::memory_order_release);
             g_fast_dev_key.store(only->first, std::memory_order_release);
         }
+    }
+    if (sm_calllog_is_snapshot_mode()) {
+        smrast::capture::mid_session_tracker().on_device_destroyed(d, no_devs_left);
     }
     if (dd) {
         dd->cb_epoch.fetch_add(1u, std::memory_order_seq_cst);
@@ -389,6 +524,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     id->GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)gipa(*inst, "vkGetPhysicalDeviceProperties");
     id->GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(*inst, "vkGetPhysicalDeviceProperties2");
     id->GetPhysicalDeviceProperties2KHR = (PFN_vkGetPhysicalDeviceProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceProperties2KHR");
+    id->GetPhysicalDeviceImageFormatProperties = (PFN_vkGetPhysicalDeviceImageFormatProperties)gipa(*inst, "vkGetPhysicalDeviceImageFormatProperties");
+    smrast::capture::install_mid_session_hooks();
     id->GetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     id->GetPhysicalDeviceQueueFamilyProperties2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
     id->GetPhysicalDeviceQueueFamilyProperties2KHR = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
@@ -421,10 +558,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
         if (ok && nibs == (uint32_t)(VK_UUID_SIZE * 2u)) {
             id->gpu_filter_active = true;
             id->gpu_filter_by_uuid = true;
+            id->gpu_filter_invalid = false;
             std::memcpy(id->gpu_filter_uuid, parsed, VK_UUID_SIZE);
             id->gpu_filter_raw = guuid;
         } else {
-            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_UUID='%s' (expected 32 hex chars)\n", guuid);
+            id->gpu_filter_active = true;
+            id->gpu_filter_by_uuid = true;
+            id->gpu_filter_invalid = true;
+            id->gpu_filter_raw = guuid;
+            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_UUID='%s' (expected 32 hex chars) — fail-closed (exposing 0 GPUs)\n", guuid);
         }
     } else if (const char* gidx = getenv("SMRAST_GPU_INDEX"); gidx && *gidx) {
         char* endp = nullptr;
@@ -432,10 +574,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
         if (endp && endp != gidx && *endp == '\0' && v >= 0 && v < 256) {
             id->gpu_filter_active = true;
             id->gpu_filter_by_uuid = false;
+            id->gpu_filter_invalid = false;
             id->gpu_filter_index = (int32_t)v;
             id->gpu_filter_raw = gidx;
         } else {
-            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_INDEX='%s'\n", gidx);
+            id->gpu_filter_active = true;
+            id->gpu_filter_by_uuid = false;
+            id->gpu_filter_invalid = true;
+            id->gpu_filter_raw = gidx;
+            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_INDEX='%s' — fail-closed (exposing 0 GPUs)\n", gidx);
         }
     }
     if (ci && ci->pApplicationInfo) {
@@ -466,6 +613,14 @@ static VkResult filter_physical_devices(InstData* id, VkInstance inst, std::vect
     all.resize(total);
     if (!id->gpu_filter_active) {
         out = std::move(all);
+        return VK_SUCCESS;
+    }
+    if (id->gpu_filter_invalid) {
+        if (!id->gpu_filter_logged.exchange(true, std::memory_order_acq_rel)) {
+            fprintf(stderr, "[SmCallLog-Layer] ERROR: Single-GPU filter (%s=%s) is malformed — fail-closed, exposing 0 of %zu GPUs\n",
+                    id->gpu_filter_by_uuid ? "SMRAST_GPU_UUID" : "SMRAST_GPU_INDEX",
+                    id->gpu_filter_raw.c_str(), all.size());
+        }
         return VK_SUCCESS;
     }
     VkPhysicalDevice matched = VK_NULL_HANDLE;
@@ -780,7 +935,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(CreateRenderPass); HK(CreateRenderPass2); HK(CreateRenderPass2KHR); HK(DestroyRenderPass);
     HK(CreateFramebuffer); HK(DestroyFramebuffer);
     HK(CreateGraphicsPipelines); HK(CreateComputePipelines); HK(DestroyPipeline);
-    HK(AllocateDescriptorSets); HK(UpdateDescriptorSets);
+    HK(DestroyDescriptorPool); HK(ResetDescriptorPool);
+    HK(AllocateDescriptorSets); HK(FreeDescriptorSets); HK(UpdateDescriptorSets);
     HK(CreateDescriptorUpdateTemplate); HK(CreateDescriptorUpdateTemplateKHR);
     HK(DestroyDescriptorUpdateTemplate); HK(DestroyDescriptorUpdateTemplateKHR);
     HK(UpdateDescriptorSetWithTemplate); HK(UpdateDescriptorSetWithTemplateKHR);

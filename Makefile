@@ -98,9 +98,9 @@ $(LIB_REPLAY): $(REPLAY_OBJS) | $(BUILD_DIR)
 $(TARGET): $(ICD_OBJS) $(LIB_SPIRV) $(LIB_TAP) $(LIB_CAPTURE) $(LIB_TRACE) | $(BUILD_DIR)
 	$(CXX) $(ICD_OBJS) $(LIB_CAPTURE) $(LIB_TAP) $(LIB_SPIRV) $(LIB_TRACE) -o $@ $(LDFLAGS)
 
-CALLLOG_LAYER_SRCS := src/smrast_calllog_layer.cpp src/capture/layer_state.cpp src/capture/layer_device.cpp src/capture/layer_wsi.cpp src/capture/layer_sync.cpp src/capture/layer_cmd.cpp
-$(CALLLOG_LAYER): $(CALLLOG_LAYER_SRCS) src/capture/layer_internal.h $(LIB_CAPTURE) $(LIB_TRACE) include/smrast_calllog.h include/smrast_seccmd.h include/smrast_trace_compiler.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -Isrc $(VK_EXTRA_INC) -shared $(CALLLOG_LAYER_SRCS) $(LIB_CAPTURE) $(LIB_TRACE) -o $@ -ldl -lpthread
+CALLLOG_LAYER_SRCS := src/smrast_calllog_layer.cpp src/capture/layer_state.cpp src/capture/layer_device.cpp src/capture/layer_wsi.cpp src/capture/layer_sync.cpp src/capture/layer_cmd.cpp src/capture/mid_session_tracker.cpp
+$(CALLLOG_LAYER): $(CALLLOG_LAYER_SRCS) src/capture/layer_internal.h include/smrast/capture/mid_session_snapshot.h $(BUILD_DIR)/smrast_snap_msaa_spv.h $(BUILD_DIR)/replay/snapshot.o $(BUILD_DIR)/replay/zstd_pool.o $(BUILD_DIR)/smrast_asset_index.o $(LIB_CAPTURE) $(LIB_TRACE) include/smrast_calllog.h include/smrast_seccmd.h include/smrast_trace_compiler.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -Isrc -Ibuild $(VK_EXTRA_INC) -shared -Wl,--no-undefined $(CALLLOG_LAYER_SRCS) $(BUILD_DIR)/replay/snapshot.o $(BUILD_DIR)/replay/zstd_pool.o $(BUILD_DIR)/smrast_asset_index.o $(LIB_CAPTURE) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 	printf '{\n  "file_format_version": "1.0.0",\n  "layer": {\n    "name": "VK_LAYER_SMRAST_calllog",\n    "type": "GLOBAL",\n    "library_path": "./libVkLayer_SMRAST_calllog.so",\n    "api_version": "1.3.290",\n    "implementation_version": "4",\n    "description": "SmCallLog v4.0 Hardware+Software Agnostic Lossless Capture Layer"\n  }\n}\n' > $@

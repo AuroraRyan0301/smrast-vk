@@ -27,7 +27,13 @@ VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue(VkDevice d, uint32_t qf, uint32_t q
             dd->queue_slot[*q] = slot;
             auto fit = dd->qfam_flags.find(qf);
             if (fit != dd->qfam_flags.end()) qfl = fit->second;
-            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) dd->default_gfx_q = *q;
+            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) {
+                dd->default_gfx_q = *q;
+                dd->graphics_qfam = qf;
+            }
+        }
+        if (sm_calllog_is_snapshot_mode() && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) {
+            smrast::capture::mid_session_tracker().update_gfx_queue(d, *q, qf);
         }
         sm_calllog_on_register_queue((uint64_t)(uintptr_t)*q, qf, qi, 0u, (uint32_t)qfl, slot);
     }
@@ -46,7 +52,13 @@ VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice d, const VkDeviceQueueInf
             dd->queue_slot[*q] = slot;
             auto fit = dd->qfam_flags.find(info->queueFamilyIndex);
             if (fit != dd->qfam_flags.end()) qfl = fit->second;
-            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) dd->default_gfx_q = *q;
+            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) {
+                dd->default_gfx_q = *q;
+                dd->graphics_qfam = info->queueFamilyIndex;
+            }
+        }
+        if (sm_calllog_is_snapshot_mode() && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) {
+            smrast::capture::mid_session_tracker().update_gfx_queue(d, *q, info->queueFamilyIndex);
         }
         sm_calllog_on_register_queue((uint64_t)(uintptr_t)*q, info->queueFamilyIndex, info->queueIndex,
                                      (uint32_t)info->flags, (uint32_t)qfl, slot);
@@ -148,6 +160,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateMemory(
                             sm_calllog_on_alloc_memory(*m, mai.allocationSize, mai.memoryTypeIndex,
                                 (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 1u : 0u, afi.flags, oca,
                                 orig_dai ? orig_dai->image : VK_NULL_HANDLE, orig_dai ? orig_dai->buffer : VK_NULL_HANDLE);
+                            if (sm_calllog_is_snapshot_mode()) {
+                                smrast::capture::mid_session_tracker().on_alloc_mem_meta(
+                                    *m, mai.allocationSize, mai.memoryTypeIndex,
+                                    (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0,
+                                    orig_dai ? orig_dai->image : VK_NULL_HANDLE,
+                                    orig_dai ? orig_dai->buffer : VK_NULL_HANDLE);
+                            }
                         }
                         return r;
                     }
@@ -179,6 +198,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateMemory(
         sm_calllog_on_alloc_memory(*m, mai.allocationSize, mai.memoryTypeIndex,
             (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 1u : 0u, rec_flags, oca,
             orig_dai ? orig_dai->image : VK_NULL_HANDLE, orig_dai ? orig_dai->buffer : VK_NULL_HANDLE);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_alloc_mem_meta(
+                *m, mai.allocationSize, mai.memoryTypeIndex,
+                (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0,
+                orig_dai ? orig_dai->image : VK_NULL_HANDLE,
+                orig_dai ? orig_dai->buffer : VK_NULL_HANDLE);
+        }
     }
     return r;
 }
@@ -247,9 +273,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateBuffer(
     if (!g_sm_calllog_enabled || !ci) return dd->CreateBuffer(d, ci, c, out);
     VkBufferCreateInfo bci = *ci;
     VkBufferUsageFlags u = ci->usage;
+    const VkBufferUsageFlags2CreateInfoKHR* orig_u2 = nullptr;
     for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
-        if (n->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR)
-            u |= (VkBufferUsageFlags)reinterpret_cast<const VkBufferUsageFlags2CreateInfoKHR*>(n)->usage;
+        if (n->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            orig_u2 = reinterpret_cast<const VkBufferUsageFlags2CreateInfoKHR*>(n);
+            u |= (VkBufferUsageFlags)orig_u2->usage;
+        }
     }
     bool injected_cr = false;
     if (dd->has_bda_cr && (u & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) &&
@@ -257,13 +286,36 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateBuffer(
         bci.flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         injected_cr = true;
     }
+    bool injected_tsrc = false;
+    VkBufferUsageFlags2CreateInfoKHR u2_copy{};
+    if (sm_calllog_is_snapshot_mode() && !(u & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        if (orig_u2) {
+            // Safe prepend: Vulkan takes first occurrence or we only modify when orig_u2 is head of pNext
+            if (ci->pNext == orig_u2) {
+                u2_copy = *orig_u2;
+                u2_copy.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                bci.pNext = &u2_copy;
+                injected_tsrc = true;
+            }
+        } else {
+            bci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            injected_tsrc = true;
+        }
+    }
     VkResult r = dd->CreateBuffer(d, &bci, c, out);
+    if (r != VK_SUCCESS && injected_tsrc) {
+        injected_tsrc = false;
+        bci.usage = ci->usage;
+        bci.pNext = ci->pNext;
+        r = dd->CreateBuffer(d, &bci, c, out);
+    }
     if (r != VK_SUCCESS && injected_cr) {
         injected_cr = false;
         bci.flags = ci->flags;
         r = dd->CreateBuffer(d, &bci, c, out);
     }
     if (r == VK_SUCCESS && out && *out) {
+        const VkBufferUsageFlags eff_u = injected_tsrc ? (u | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) : u;
         uint64_t oca = 0ULL;
         auto fn_boca = dd->GetBufferOpaqueCaptureAddress ? dd->GetBufferOpaqueCaptureAddress : dd->GetBufferOpaqueCaptureAddressKHR;
         if (fn_boca && (bci.flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) {
@@ -275,7 +327,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateBuffer(
             dd->buf_sizes[*out] = bci.size;
             dd->buf_usages[*out] = u;
         }
-        sm_calllog_on_create_buffer(*out, &bci, u, oca);
+        sm_calllog_on_create_buffer(*out, &bci, eff_u, oca);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_create_buf_meta(
+                *out, bci.size, (eff_u & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) != 0, oca);
+        }
     }
     return r;
 }
@@ -304,6 +360,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BindBufferMemory(VkDevice d, VkBuffer b, VkDev
             auto uit = dd->buf_usages.find(b); if (uit != dd->buf_usages.end()) u = uit->second;
         }
         sm_calllog_on_bind_buffer_mem(b, m, u, off, sz);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_bind_buf_meta(b, m, off);
+        }
     }
     return r;
 }
@@ -320,6 +379,9 @@ static VkResult do_BindBufferMemory2(PFN_vkBindBufferMemory2 fn, VkDevice d, uin
                 auto uit = dd->buf_usages.find(infos[i].buffer); if (uit != dd->buf_usages.end()) u = uit->second;
             }
             sm_calllog_on_bind_buffer_mem(infos[i].buffer, infos[i].memory, u, infos[i].memoryOffset, sz);
+            if (sm_calllog_is_snapshot_mode()) {
+                smrast::capture::mid_session_tracker().on_bind_buf_meta(infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
+            }
         }
     }
     return r;
@@ -329,7 +391,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BindBufferMemory2KHR(VkDevice d, uint32_t c, c
 
 static VkDeviceAddress do_GetBDA(PFN_vkGetBufferDeviceAddress fn, VkDevice d, const VkBufferDeviceAddressInfo* info) {
     VkDeviceAddress bda = fn(d, info);
-    if (g_sm_calllog_enabled && info && info->buffer && bda) sm_calllog_on_get_bda(info->buffer, bda);
+    if (g_sm_calllog_enabled && info && info->buffer && bda) {
+        sm_calllog_on_get_bda(info->buffer, bda);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_get_buf_bda_meta(info->buffer, bda);
+        }
+    }
     return bda;
 }
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL hk_GetBufferDeviceAddress(VkDevice d, const VkBufferDeviceAddressInfo* i) { return do_GetBDA(get_dev(d)->GetBufferDeviceAddress, d, i); }
@@ -369,6 +436,23 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t cnt, const
                             if (sh && tsi->pSignalSemaphoreValues[s] > 0 && dd->sem_is_timeline.count(sh)) {
                                 sigs.push_back({sh, tsi->pSignalSemaphoreValues[s], (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
                             }
+                        }
+                    }
+                    if (sm_calllog_is_snapshot_mode()) {
+                        std::vector<uint64_t> bw, bs;
+                        for (uint32_t w = 0; w < infos[i].waitSemaphoreCount && infos[i].pWaitSemaphores; ++w) {
+                            uint64_t sh = (uint64_t)(uintptr_t)infos[i].pWaitSemaphores[w];
+                            if (sh && dd->sem_is_timeline.count(sh) == 0) bw.push_back(sh);
+                        }
+                        for (uint32_t si = 0; si < infos[i].signalSemaphoreCount && infos[i].pSignalSemaphores; ++si) {
+                            uint64_t sh = (uint64_t)(uintptr_t)infos[i].pSignalSemaphores[si];
+                            if (sh && dd->sem_is_timeline.count(sh) == 0) bs.push_back(sh);
+                        }
+                        if (!bw.empty() || !bs.empty()) {
+                            smrast::capture::mid_session_tracker().on_submit_apply(
+                                bw.empty() ? nullptr : bw.data(), (uint32_t)bw.size(),
+                                nullptr, 0u,
+                                bs.empty() ? nullptr : bs.data(), (uint32_t)bs.size());
                         }
                     }
                     sm_calllog_emit_bind_sparse_mq(qslot, waits.data(), (uint32_t)waits.size(),
@@ -427,10 +511,61 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t cnt, const
     return r;
 }
 
+static bool image_format_supports(InstData* id, VkPhysicalDevice pd, const VkImageCreateInfo& ici) {
+    if (!id || !id->GetPhysicalDeviceImageFormatProperties) return true;
+    VkImageFormatProperties ifp{};
+    VkResult qr = id->GetPhysicalDeviceImageFormatProperties(
+        pd, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp);
+    if (qr != VK_SUCCESS) return false;
+    return (ifp.sampleCounts & ici.samples) != 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImage(VkDevice d, const VkImageCreateInfo* ci, const VkAllocationCallbacks* c, VkImage* out) {
     DevData* dd = get_dev(d);
-    VkResult r = dd->CreateImage(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) sm_calllog_on_create_image(*out, ci);
+    if (!ci) return dd->CreateImage(d, ci, c, out);
+    VkImageCreateInfo ici = *ci;
+    bool augmented = false;
+    if (g_sm_calllog_enabled && sm_calllog_is_snapshot_mode()) {
+        InstData* id = get_inst(dd->pd);
+        if (ici.samples == VK_SAMPLE_COUNT_1_BIT) {
+            if (!(ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+                VkImageCreateInfo cand = ici;
+                cand.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                if (image_format_supports(id, dd->pd, cand)) {
+                    ici = cand;
+                    augmented = true;
+                }
+            }
+        } else {
+            VkImageCreateInfo cand = ici;
+            cand.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (smrast::replay::snap_vk_format_srgb_to_unorm(ici.format) != ici.format) {
+                cand.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            }
+            if (image_format_supports(id, dd->pd, cand)) {
+                ici = cand;
+                augmented = true;
+            } else if (cand.flags != ici.flags) {
+                cand.flags = ici.flags;
+                if (image_format_supports(id, dd->pd, cand)) {
+                    ici = cand;
+                    augmented = true;
+                }
+            }
+        }
+    }
+    VkResult r = dd->CreateImage(d, &ici, c, out);
+    if (r != VK_SUCCESS && augmented) {
+        ici = *ci;
+        augmented = false;
+        r = dd->CreateImage(d, &ici, c, out);
+    }
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
+        sm_calllog_on_create_image(*out, &ici);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_create_img_meta(*out, ici);
+        }
+    }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyImage(VkDevice d, VkImage im, const VkAllocationCallbacks* c) {
@@ -443,13 +578,23 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyImage(VkDevice d, VkImage im, const VkAlloc
 VKAPI_ATTR VkResult VKAPI_CALL hk_BindImageMemory(VkDevice d, VkImage im, VkDeviceMemory m, VkDeviceSize off) {
     DevData* dd = get_dev(d);
     VkResult r = dd->BindImageMemory(d, im, m, off);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled) sm_calllog_on_bind_image_mem(im, m, off);
+    if (r == VK_SUCCESS && g_sm_calllog_enabled) {
+        sm_calllog_on_bind_image_mem(im, m, off);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_bind_img_meta(im, m, off);
+        }
+    }
     return r;
 }
 static VkResult do_BindImageMemory2(PFN_vkBindImageMemory2 fn, VkDevice d, uint32_t cnt, const VkBindImageMemoryInfo* infos) {
     VkResult r = fn(d, cnt, infos);
     if (r == VK_SUCCESS && g_sm_calllog_enabled && infos) {
-        for (uint32_t i = 0; i < cnt; ++i) sm_calllog_on_bind_image_mem(infos[i].image, infos[i].memory, infos[i].memoryOffset);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            sm_calllog_on_bind_image_mem(infos[i].image, infos[i].memory, infos[i].memoryOffset);
+            if (sm_calllog_is_snapshot_mode()) {
+                smrast::capture::mid_session_tracker().on_bind_img_meta(infos[i].image, infos[i].memory, infos[i].memoryOffset);
+            }
+        }
     }
     return r;
 }
@@ -459,7 +604,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BindImageMemory2KHR(VkDevice d, uint32_t c, co
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImageView(VkDevice d, const VkImageViewCreateInfo* ci, const VkAllocationCallbacks* c, VkImageView* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateImageView(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) sm_calllog_on_create_image_view(*out, ci);
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
+        sm_calllog_on_create_image_view(*out, ci);
+        if (sm_calllog_is_snapshot_mode() && ci) {
+            smrast::capture::mid_session_tracker().on_create_iview_meta(*out, ci->image, ci->subresourceRange);
+        }
+    }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* c) {
@@ -520,10 +670,37 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyPipelineLayout(VkDevice d, VkPipelineLayout
     if (g_sm_calllog_enabled && l) sm_calllog_on_destroy_obj(SMCL_DESTROY_PL, (uint64_t)(uintptr_t)l);
     get_dev(d)->DestroyPipelineLayout(d, l, c);
 }
+static VkImageAspectFlags format_aspect_mask(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+        case VK_FORMAT_S8_UINT:
+            return VK_IMAGE_ASPECT_STENCIL_BIT;
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo* ci, const VkAllocationCallbacks* c, VkRenderPass* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateRenderPass(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) sm_calllog_on_create_render_pass(*out, ci);
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
+        sm_calllog_on_create_render_pass(*out, ci);
+        if (sm_calllog_is_snapshot_mode() && ci) {
+            std::vector<smrast::capture::RpAttFinalLayout> finals(ci->attachmentCount);
+            for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+                finals[i].aspect_mask = format_aspect_mask(ci->pAttachments[i].format);
+                finals[i].final_layout = ci->pAttachments[i].finalLayout;
+            }
+            smrast::capture::mid_session_tracker().on_create_rp_meta(*out, std::move(finals));
+        }
+    }
     return r;
 }
 static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, const VkRenderPassCreateInfo2* ci, const VkAllocationCallbacks* c, VkRenderPass* out) {
@@ -559,6 +736,22 @@ static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, con
             (uint32_t)atts.size(), atts.empty() ? nullptr : atts.data(),
             (uint32_t)sps.size(), sps.empty() ? nullptr : sps.data(), 0, nullptr};
         sm_calllog_on_create_render_pass(*out, &rp1);
+        if (sm_calllog_is_snapshot_mode()) {
+            std::vector<smrast::capture::RpAttFinalLayout> finals(ci->attachmentCount);
+            for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+                const auto& a = ci->pAttachments[i];
+                finals[i].aspect_mask = format_aspect_mask(a.format);
+                finals[i].final_layout = a.finalLayout;
+                for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(a.pNext); n; n = n->pNext) {
+                    if (n->sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT) {
+                        const auto* sl = reinterpret_cast<const VkAttachmentDescriptionStencilLayout*>(n);
+                        finals[i].has_separate_stencil = true;
+                        finals[i].stencil_final_layout = sl->stencilFinalLayout;
+                    }
+                }
+            }
+            smrast::capture::mid_session_tracker().on_create_rp_meta(*out, std::move(finals));
+        }
     }
     return r;
 }
@@ -571,7 +764,16 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyRenderPass(VkDevice d, VkRenderPass rp, con
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* ci, const VkAllocationCallbacks* c, VkFramebuffer* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateFramebuffer(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) sm_calllog_on_create_framebuffer(*out, ci);
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
+        sm_calllog_on_create_framebuffer(*out, ci);
+        if (sm_calllog_is_snapshot_mode() && ci) {
+            std::vector<VkImageView> atts;
+            if (!(ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && ci->pAttachments && ci->attachmentCount > 0) {
+                atts.assign(ci->pAttachments, ci->pAttachments + ci->attachmentCount);
+            }
+            smrast::capture::mid_session_tracker().on_create_fb_meta(*out, std::move(atts));
+        }
+    }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyFramebuffer(VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks* c) {
@@ -614,9 +816,36 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateDescriptorSets(VkDevice d, const VkDes
         for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
             uint32_t vc = (vdc && i < vdc->descriptorSetCount && vdc->pDescriptorCounts) ? vdc->pDescriptorCounts[i] : 0u;
             sm_calllog_on_alloc_ds(outs[i], ai->pSetLayouts[i], vc);
+            if (sm_calllog_is_snapshot_mode()) {
+                smrast::capture::mid_session_tracker().on_alloc_ds_pool(ai->descriptorPool, outs[i]);
+            }
         }
     }
     return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL hk_FreeDescriptorSets(VkDevice d, VkDescriptorPool pool, uint32_t cnt, const VkDescriptorSet* sets) {
+    DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && sm_calllog_is_snapshot_mode() && sets && cnt > 0u) {
+        smrast::capture::mid_session_tracker().on_free_ds_pool(pool, cnt, sets);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (sets[i]) sm_calllog_on_free_ds((uint64_t)(uintptr_t)sets[i]);
+        }
+    }
+    return dd->FreeDescriptorSets(d, pool, cnt, sets);
+}
+VKAPI_ATTR VkResult VKAPI_CALL hk_ResetDescriptorPool(VkDevice d, VkDescriptorPool pool, VkDescriptorPoolResetFlags fl) {
+    DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && sm_calllog_is_snapshot_mode() && pool) {
+        smrast::capture::mid_session_tracker().on_reset_or_destroy_ds_pool(pool);
+    }
+    return dd->ResetDescriptorPool(d, pool, fl);
+}
+VKAPI_ATTR void VKAPI_CALL hk_DestroyDescriptorPool(VkDevice d, VkDescriptorPool pool, const VkAllocationCallbacks* c) {
+    DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && sm_calllog_is_snapshot_mode() && pool) {
+        smrast::capture::mid_session_tracker().on_reset_or_destroy_ds_pool(pool);
+    }
+    dd->DestroyDescriptorPool(d, pool, c);
 }
 VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSets(
     VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
@@ -860,7 +1089,12 @@ VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSetWithTemplateKHR(
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo* ci, const VkAllocationCallbacks* c, VkQueryPool* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateQueryPool(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) sm_calllog_on_create_query_pool(*out, ci);
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
+        sm_calllog_on_create_query_pool(*out, ci);
+        if (sm_calllog_is_snapshot_mode() && ci) {
+            smrast::capture::mid_session_tracker().on_create_qpool_meta(*out, ci->queryType, ci->queryCount, ci->pipelineStatistics);
+        }
+    }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyQueryPool(VkDevice d, VkQueryPool qp, const VkAllocationCallbacks* c) {
@@ -868,11 +1102,17 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyQueryPool(VkDevice d, VkQueryPool qp, const
     get_dev(d)->DestroyQueryPool(d, qp, c);
 }
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPool(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc) {
-    if (g_sm_calllog_enabled) sm_calllog_on_host_reset_query_pool(qp, fq, qc);
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_host_reset_query_pool(qp, fq, qc);
+        if (sm_calllog_is_snapshot_mode()) smrast::capture::mid_session_tracker().on_host_reset_qpool(qp, fq, qc);
+    }
     get_dev(d)->ResetQueryPool(d, qp, fq, qc);
 }
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPoolEXT(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc) {
-    if (g_sm_calllog_enabled) sm_calllog_on_host_reset_query_pool(qp, fq, qc);
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_host_reset_query_pool(qp, fq, qc);
+        if (sm_calllog_is_snapshot_mode()) smrast::capture::mid_session_tracker().on_host_reset_qpool(qp, fq, qc);
+    }
     get_dev(d)->ResetQueryPoolEXT(d, qp, fq, qc);
 }
 
@@ -900,6 +1140,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateAccelerationStructureKHR(
             as_bda = dd->GetAccelerationStructureDeviceAddressKHR(d, &ai);
         }
         sm_calllog_on_create_as(*out, &asci, as_bda);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_create_as_meta(*out, asci.size, as_bda ? as_bda : asci.deviceAddress);
+        }
     }
     return r;
 }
@@ -910,8 +1153,12 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyAccelerationStructureKHR(VkDevice d, VkAcce
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL hk_GetAccelerationStructureDeviceAddressKHR(VkDevice d, const VkAccelerationStructureDeviceAddressInfoKHR* info) {
     DevData* dd = get_dev(d);
     VkDeviceAddress bda = dd->GetAccelerationStructureDeviceAddressKHR(d, info);
-    if (g_sm_calllog_enabled && info && info->accelerationStructure && bda)
+    if (g_sm_calllog_enabled && info && info->accelerationStructure && bda) {
         sm_calllog_on_get_as_bda(info->accelerationStructure, bda);
+        if (sm_calllog_is_snapshot_mode()) {
+            smrast::capture::mid_session_tracker().on_get_as_bda_meta(info->accelerationStructure, bda);
+        }
+    }
     return bda;
 }
 #endif
