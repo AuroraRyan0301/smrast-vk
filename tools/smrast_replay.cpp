@@ -33,18 +33,20 @@ int main(int argc, char** argv) {
     uint64_t cli_mem_budget_mb = 0ull;
     signal(SIGSEGV, sm_replay_crash_handler);
     signal(SIGABRT, sm_replay_crash_handler);
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C-D] [--bench-range A-B] [--mfr-json <path>] [--workers N] [--mem-budget-mb M]]\n"
+    auto print_usage = [&]() {
+        fprintf(stderr, "Usage: %s [--trace] <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C-D] [--bench-range A-B] [--mfr-json <path>] [--workers N] [--mem-budget-mb M]]\n"
                         "  Unified Data Export (--tap-* works identically on HW Vulkan and Software SmRast ICD):\n"
                         "    [--tap-dir <dir>] [--tap-probe] [--tap-gbuf auto|<rp>] [--tap-preui auto|<rp>|fs:<HEX>]\n"
                         "    [--tap-id-pass] [--tap-hide-auto x0,y0,x1,y1[,min_z]] [--tap-hide-draws <csv>]\n"
                         "    [--tap-hide-fs <hex_csv>] [--tap-hide-vs <hex_csv>] [--tap-hide-vb0 <hex_csv>]\n"
                         "    [--tap-hide-ib <hex_csv>] [--tap-hide-ind <hex_csv>] [--tap-no-propagate-mesh] [--tap-preview|--tap-no-preview]\n",
                 argv[0]);
+    };
+    if (argc < 2) {
+        print_usage();
         return 1;
     }
-    std::string dir = argv[1];
-    std::string pool_dir = dir + "/pool";
+    std::string dir;
     std::string vk_icd, render_out, mfr_json, pcache_path;
     SmReplayTapConfig tap_cfg{};
     bool verify_mem = false;
@@ -68,8 +70,11 @@ int main(int argc, char** argv) {
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
     uint64_t dump_set_max = 0ull;
-    for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) { dir = argv[++i]; }
+        else if (strncmp(argv[i], "--trace=", 8) == 0) { dir = argv[i] + 8; }
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(); return 0; }
+        else if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
         else if (strcmp(argv[i], "--sync") == 0) sync_mode = true;
         else if (strcmp(argv[i], "--strict-replay") == 0) strict_replay_cli = true;
         else if (strcmp(argv[i], "--validate-sync-graph") == 0) validate_sync_graph_cli = true;
@@ -200,6 +205,17 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--no-snapshot") == 0) { no_snapshot = true; }
         else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) { cli_workers = static_cast<uint32_t>(std::max(1ul, strtoul(argv[++i], nullptr, 10))); }
         else if (strcmp(argv[i], "--mem-budget-mb") == 0 && i + 1 < argc) { cli_mem_budget_mb = strtoull(argv[++i], nullptr, 10); }
+        else if (dir.empty() && argv[i][0] != '-') { dir = argv[i]; }
+    }
+    if (dir.empty()) {
+        print_usage();
+        return 1;
+    }
+    while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
+    std::string pool_dir = smrast::replay::resolve_clip_pool_dir(dir);
+    if (pool_dir != dir + "/pool") {
+        printf("[smrast_replay] Using shared parent pool directory: %s\n", pool_dir.c_str());
+        fflush(stdout);
     }
 
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
@@ -436,11 +452,40 @@ int main(int argc, char** argv) {
             std::string ipath0 = dir + "/init.smcl.zst";
             struct stat ist0{};
             if (stat(ipath0.c_str(), &ist0) != 0) ipath0 = dir + "/init.smcl";
+            const bool warmup_has_init = (stat(ipath0.c_str(), &ist0) == 0) || !init_chunk_files.empty();
             if (stat(ipath0.c_str(), &ist0) == 0) {
                 tmp_buf.clear();
                 if (!zstd.read_file(ipath0, tmp_buf) || !exec_meta_pkt(tmp_buf.data(), tmp_buf.size(), 16u)) {
                     fprintf(stderr, "[smrast_replay --warmup] ERROR: failed scanning %s\n", ipath0.c_str());
                     return 2;
+                }
+            } else if (!warmup_has_init) {
+                const std::string warm_snap = dir + "/snapshot.smsn";
+                struct stat wst{};
+                if (stat(warm_snap.c_str(), &wst) == 0 && smrast::replay::is_replay_snapshot_file(warm_snap)) {
+                    smrast::replay::SnapshotReader sr;
+                    smrast::replay::SnapshotHeader shdr{};
+                    std::string serr;
+                    if (!sr.open(warm_snap, zstd, shdr, &serr)) {
+                        fprintf(stderr, "[smrast_replay --warmup] ERROR: failed opening %s: %s\n", warm_snap.c_str(), serr.c_str());
+                        return 2;
+                    }
+                    smrast::replay::SnapshotSectionView sec;
+                    bool seof = false;
+                    while (!seof) {
+                        if (!sr.next_section(sec, seof, &serr)) {
+                            fprintf(stderr, "[smrast_replay --warmup] ERROR: failed reading %s: %s\n", warm_snap.c_str(), serr.c_str());
+                            return 2;
+                        }
+                        if (sec.tag == smrast::replay::kSnapSecObjStream && !sec.data.empty()) {
+                            if (!exec_meta_pkt(sec.data.data(), sec.data.size(), 0u)) {
+                                fprintf(stderr, "[smrast_replay --warmup] ERROR: failed scanning OBJS in %s\n", warm_snap.c_str());
+                                return 2;
+                            }
+                            break;
+                        }
+                    }
+                    sr.close();
                 }
             }
             for (const auto& icfn : init_chunk_files) {
@@ -570,8 +615,54 @@ int main(int argc, char** argv) {
         uint64_t ckpt_skip_until_fid = UINT64_MAX;
         bool restored_from_snapshot = false;
 
-        // Auto-detect validated <dir>/init_snapshot.smsn when no explicit snapshot/checkpoint override is set
+        struct stat init_st0{}, init_st1{}, mid_snap_st{};
+        const bool has_init_files =
+            (stat((dir + "/init.smcl.zst").c_str(), &init_st0) == 0) ||
+            (stat((dir + "/init.smcl").c_str(), &init_st1) == 0) ||
+            !init_chunk_files.empty();
+        const std::string mid_snap_path = dir + "/snapshot.smsn";
+        const bool has_mid_snap = (stat(mid_snap_path.c_str(), &mid_snap_st) == 0);
+
+        // Auto-detect mid-session snapshot clip (<clip_dir>/snapshot.smsn) fail-closed!
         if (load_snap_path.empty() && load_ckpt_path.empty() && save_snap_path.empty() &&
+            save_ckpt_path.empty() && has_mid_snap) {
+            smrast::replay::SnapshotHeader mhdr{};
+            std::string merr;
+            const bool valid_magic = smrast::replay::is_replay_snapshot_file(mid_snap_path);
+            const bool hdr_parsed = valid_magic && smrast::replay::inspect_replay_snapshot_header(mid_snap_path, mhdr, &merr);
+            const bool is_mid_hdr = hdr_parsed && smrast::replay::is_mid_session_snapshot_header(mhdr);
+            if (!has_init_files || is_mid_hdr) {
+                if (no_snapshot) {
+                    if (!has_init_files) {
+                        fprintf(stderr, "[smrast_replay --snapshot] ERROR: --no-snapshot specified on mid-session clip %s with no init.smcl* fallback\n",
+                                mid_snap_path.c_str());
+                        return 3;
+                    }
+                } else {
+                    if (!valid_magic || !hdr_parsed) {
+                        fprintf(stderr, "[smrast_replay --snapshot] ERROR: invalid mid-session snapshot %s (%s)\n",
+                                mid_snap_path.c_str(), merr.empty() ? "bad SMSN01 magic" : merr.c_str());
+                        return 3;
+                    }
+                    uint64_t sfid = 0ull;
+                    bool is_mid_restored = false;
+                    if (!eng.restore_init_snapshot(mid_snap_path, pool_dir, zstd, sfid, &merr, &is_mid_restored)) {
+                        fprintf(stderr, "[smrast_replay --snapshot] ERROR: mid-session snapshot restore failed (%s): %s\n",
+                                mid_snap_path.c_str(), merr.c_str());
+                        return 3;
+                    }
+                    restored_from_snapshot = true;
+                    // Mid-session snapshots capture state BEFORE clip frames f000001..fNNNNNN, so never skip clip frames!
+                    if (!is_mid_restored && has_init_files && sfid > 0ull) ckpt_skip_until_fid = sfid;
+                    printf("[smrast_replay --snapshot] Auto-loaded mid-session snapshot %s (snap_fid=%llu, clip_frames=%zu, gop_packs=%zu)\n",
+                           mid_snap_path.c_str(), (unsigned long long)sfid, frame_files.size(), gop_files.size());
+                    fflush(stdout);
+                }
+            }
+        }
+
+        // Auto-detect validated <dir>/init_snapshot.smsn when no explicit snapshot/checkpoint override is set
+        if (!restored_from_snapshot && load_snap_path.empty() && load_ckpt_path.empty() && save_snap_path.empty() &&
             save_ckpt_path.empty() && !no_snapshot) {
             const std::string auto_snap = dir + "/init_snapshot.smsn";
             struct stat ast{};
@@ -580,20 +671,22 @@ int main(int argc, char** argv) {
                 std::string aerr;
                 const std::string cur_icd = eng.caps.is_sw_icd ? "sw" : "hw";
                 const bool hdr_ok = smrast::replay::inspect_replay_snapshot_header(auto_snap, ahdr, &aerr) &&
-                    (ahdr.trace_digest_sha256 == eng.trace_content_sha256) &&
+                    (smrast::replay::is_mid_session_snapshot_header(ahdr) || ahdr.trace_digest_sha256 == eng.trace_content_sha256) &&
                     (ahdr.icd_kind == cur_icd) &&
-                    (ahdr.device_uuid_hex == eng.device_uuid_hex) &&
-                    (ahdr.driver_version_str == eng.driver_version_str && ahdr.driver_version == eng.driver_version);
+                    (ahdr.device_uuid_hex.empty() || eng.device_uuid_hex.empty() || ahdr.device_uuid_hex == eng.device_uuid_hex) &&
+                    ((ahdr.driver_version_str.empty() || eng.driver_version_str.empty() || ahdr.driver_version_str == eng.driver_version_str) &&
+                     (ahdr.driver_version == 0u || eng.driver_version == 0u || ahdr.driver_version == eng.driver_version));
                 if (hdr_ok) {
                     if (smrast::replay::verify_replay_snapshot_file(auto_snap, ahdr, &aerr)) {
                         uint64_t sfid = 0ull;
-                        if (!eng.restore_init_snapshot(auto_snap, pool_dir, zstd, sfid, &aerr)) {
+                        bool is_mid_restored = false;
+                        if (!eng.restore_init_snapshot(auto_snap, pool_dir, zstd, sfid, &aerr, &is_mid_restored)) {
                             fprintf(stderr, "[smrast_replay --snapshot] ERROR: auto snapshot restore failed (%s): %s\n",
                                     auto_snap.c_str(), aerr.c_str());
                             return 3;
                         }
                         restored_from_snapshot = true;
-                        if (sfid > 0ull) ckpt_skip_until_fid = sfid;
+                        if (!is_mid_restored && sfid > 0ull) ckpt_skip_until_fid = sfid;
                         printf("[smrast_replay --snapshot] Auto-loaded validated init snapshot %s\n", auto_snap.c_str());
                     } else {
                         fprintf(stderr, "[smrast_replay --snapshot] WARN: ignoring corrupt auto snapshot %s (%s); falling back to full init replay\n",
@@ -610,13 +703,14 @@ int main(int argc, char** argv) {
         if (!load_snap_path.empty()) {
             std::string serr;
             uint64_t sfid = 0ull;
-            if (!eng.restore_init_snapshot(load_snap_path, pool_dir, zstd, sfid, &serr)) {
+            bool is_mid_restored = false;
+            if (!eng.restore_init_snapshot(load_snap_path, pool_dir, zstd, sfid, &serr, &is_mid_restored)) {
                 fprintf(stderr, "[smrast_replay] ERROR: --load-snapshot %s failed: %s\n",
                         load_snap_path.c_str(), serr.c_str());
                 return 3;
             }
             restored_from_snapshot = true;
-            if (sfid > 0ull) ckpt_skip_until_fid = sfid;
+            if (!is_mid_restored && sfid > 0ull) ckpt_skip_until_fid = sfid;
         }
 
         if (!restored_from_snapshot) {

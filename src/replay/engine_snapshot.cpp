@@ -1940,12 +1940,15 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
 }
 
 bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::string& pool_dir,
-                                           const ZstdDec& zstd, uint64_t& out_fid, std::string* err_out) {
+                                           const ZstdDec& zstd, uint64_t& out_fid, std::string* err_out,
+                                           bool* out_is_mid_session) {
     const auto t0 = std::chrono::steady_clock::now();
     // 1. Fast header check BEFORE reading gigabytes or mutating device state
     SnapshotHeader hdr{};
     if (!inspect_replay_snapshot_header(path, hdr, err_out)) return false;
-    if (!trace_content_sha256.empty() && !hdr.trace_digest_sha256.empty() &&
+    const bool is_mid_session = is_mid_session_snapshot_header(hdr);
+    if (out_is_mid_session) *out_is_mid_session = is_mid_session;
+    if (!is_mid_session && !trace_content_sha256.empty() && !hdr.trace_digest_sha256.empty() &&
         hdr.trace_digest_sha256 != trace_content_sha256) {
         if (err_out) {
             *err_out = "snapshot trace_digest mismatch (snap=" + hdr.trace_digest_sha256 +
@@ -1965,13 +1968,42 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
         }
         return false;
     }
-    if (!driver_version_str.empty() && !hdr.driver_version_str.empty() &&
-        (hdr.driver_version_str != driver_version_str || hdr.driver_version != driver_version)) {
+    if ((!driver_version_str.empty() && !hdr.driver_version_str.empty() &&
+         hdr.driver_version_str != driver_version_str) ||
+        (driver_version != 0u && hdr.driver_version != 0u && hdr.driver_version != driver_version)) {
         if (err_out) {
-            *err_out = "snapshot driver_version mismatch (snap=" + hdr.driver_version_str +
-                       " current=" + driver_version_str + ")";
+            *err_out = "snapshot driver_version mismatch (snap=" +
+                       (!hdr.driver_version_str.empty() ? hdr.driver_version_str : std::to_string(hdr.driver_version)) +
+                       " current=" +
+                       (!driver_version_str.empty() ? driver_version_str : std::to_string(driver_version)) + ")";
         }
         return false;
+    }
+
+    // Resolve effective pool directory (supporting <clip_dir>/pool and shared <clip_dir>/../pool fallback)
+    const std::string eff_pool_dir = resolve_snapshot_pool_dir(pool_dir, path);
+    std::string obj_pool_dir = eff_pool_dir;
+    {
+        auto dir_has_spv = [](const std::string& dpath) -> bool {
+            DIR* d = opendir(dpath.c_str());
+            if (!d) return false;
+            bool found = false;
+            while (auto* e = readdir(d)) {
+                const char* nm = e->d_name;
+                if (strstr(nm, ".spv") != nullptr) { found = true; break; }
+            }
+            closedir(d);
+            return found;
+        };
+        const size_t sl = path.find_last_of('/');
+        const std::string snap_dir = (sl == std::string::npos) ? std::string(".") : ((sl == 0u) ? std::string("/") : path.substr(0u, sl));
+        const std::string parent_pool = snap_dir + "/../pool";
+        struct stat pst{};
+        if (stat(parent_pool.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode) &&
+            !dir_has_spv(eff_pool_dir) && dir_has_spv(parent_pool)) {
+            char rb[PATH_MAX]{};
+            obj_pool_dir = (realpath(parent_pool.c_str(), rb) != nullptr) ? std::string(rb) : parent_pool;
+        }
     }
 
     // 2. Full streaming SHA-256 pre-verification (100% atomic fail-closed before touching GPU!)
@@ -2238,7 +2270,7 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                 struct TmG { double& dst; std::chrono::steady_clock::time_point t; ~TmG() { dst += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); } } tmg{objs_ms, ts0};
                 Cursor oc{sec.data.data(), sec.data.size(), 0u, true};
                 size_t dummy_r = 0u;
-                if (!exec_stream(oc, pool_dir, zstd, "", 0ull, dummy_r)) {
+                if (!exec_stream(oc, obj_pool_dir, zstd, "", 0ull, dummy_r)) {
                     if (err_out) *err_out = "failed executing snapshot object creation stream";
                     return false;
                 }
@@ -2404,17 +2436,42 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                         }
 #endif
                     }
-                    if (cur_bda != save_bda) {
+                    if (save_bda != 0ull && cur_bda == 0ull) {
                         if (err_out) {
                             char msg[256];
                             snprintf(msg, sizeof(msg),
-                                     "snapshot BDA address mismatch (%s id=0x%llx save_bda=0x%llx live_bda=0x%llx); "
-                                     "VA layout changed — regenerate snapshot",
+                                     "snapshot BDA object missing or zero address (%s id=0x%llx save_bda=0x%llx)",
                                      is_as ? "AS" : "buf", (unsigned long long)oid,
-                                     (unsigned long long)save_bda, (unsigned long long)cur_bda);
+                                     (unsigned long long)save_bda);
                             *err_out = msg;
                         }
                         return false;
+                    }
+                    if (cur_bda != save_bda) {
+                        if (is_mid_session && sz > 0ull) {
+                            register_bda(save_bda, sz, cur_bda);
+                            if (rec_bda != 0ull && rec_bda != save_bda) {
+                                register_bda(rec_bda, sz, cur_bda);
+                            }
+                            stat_bda_reloc++;
+                            if (stat_bda_reloc <= 8u) {
+                                printf("[smrast_replay --snapshot] Mid-session BDA relocated (%s id=0x%llx 0x%llx -> 0x%llx, sz=%llu)\n",
+                                       is_as ? "AS" : "buf", (unsigned long long)oid,
+                                       (unsigned long long)save_bda, (unsigned long long)cur_bda,
+                                       (unsigned long long)sz);
+                            }
+                        } else {
+                            if (err_out) {
+                                char msg[256];
+                                snprintf(msg, sizeof(msg),
+                                         "snapshot BDA address mismatch (%s id=0x%llx save_bda=0x%llx live_bda=0x%llx); "
+                                         "VA layout changed — regenerate snapshot",
+                                         is_as ? "AS" : "buf", (unsigned long long)oid,
+                                         (unsigned long long)save_bda, (unsigned long long)cur_bda);
+                                *err_out = msg;
+                            }
+                            return false;
+                        }
                     }
                 }
                 break;
@@ -2425,7 +2482,7 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                 if (!sec.data.empty()) {
                     Cursor dc{sec.data.data(), sec.data.size(), 0u, true};
                     size_t dummy_r = 0u;
-                    if (!exec_stream(dc, pool_dir, zstd, "", 0ull, dummy_r)) {
+                    if (!exec_stream(dc, eff_pool_dir, zstd, "", 0ull, dummy_r)) {
                         if (err_out) *err_out = "failed restoring descriptor set bindings from snapshot";
                         return false;
                     }
@@ -2490,7 +2547,11 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                     }
                     auto pit = mapped_ptrs.find(oid);
                     if (pit != mapped_ptrs.end() && pit->second != nullptr) {
-                        std::memcpy(pit->second + off, sec.data.data(), static_cast<size_t>(len));
+                        if (is_mid_session && bda_reloc.has_any()) {
+                            (void)bda_reloc.copy_and_relocate_bda_bytes(pit->second + off, sec.data.data(), static_cast<size_t>(len));
+                        } else {
+                            std::memcpy(pit->second + off, sec.data.data(), static_cast<size_t>(len));
+                        }
                         const uint32_t mti = mem_mtis.count(oid) ? mem_mtis[oid] : 0u;
                         if (mti < mem_props.memoryTypeCount &&
                             (mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0u &&
@@ -2509,7 +2570,11 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                             if (err_out) *err_out = "MEMC chunk exceeds staging buffer capacity";
                             return false;
                         }
-                        std::memcpy(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        if (is_mid_session && bda_reloc.has_any()) {
+                            (void)bda_reloc.copy_and_relocate_bda_bytes(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        } else {
+                            std::memcpy(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        }
                         stg.flush(0ull, len);
                         if (!run_aux_cb([&](VkCommandBuffer cb) {
                             VkBufferCopy reg{0ull, off, len};
@@ -2550,7 +2615,11 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                             if (err_out) *err_out = "MEMC buf slice exceeds staging buffer capacity";
                             return false;
                         }
-                        std::memcpy(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        if (is_mid_session && bda_reloc.has_any()) {
+                            (void)bda_reloc.copy_and_relocate_bda_bytes(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        } else {
+                            std::memcpy(stg.ptr, sec.data.data(), static_cast<size_t>(len));
+                        }
                         stg.flush(0ull, len);
                         if (!run_aux_cb([&](VkCommandBuffer cb) {
                             VkBufferCopy reg{0ull, off, len};
@@ -2903,10 +2972,10 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
 
     out_fid = hdr.frame_id;
     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    printf("[smrast_replay --snapshot] RESTORED %s in %.1fms (verify=%.0fms objs=%.0fms dscs=%.0fms mem=%.0fms img=%.0fms, "
+    printf("[smrast_replay --snapshot] RESTORED %s in %.1fms (mid_session=%d, verify=%.0fms objs=%.0fms dscs=%.0fms mem=%.0fms img=%.0fms, "
            "fid=%llu, skipped init_chunks=%u, mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu+%zu dss=%zu sems=%zu, "
            "mem_chunks=%llu img_subres=%llu as=%llu, sha256=%.16s)\n",
-           path.c_str(), wall_ms, verify_ms, objs_ms, dscs_ms, mem_ms, img_ms,
+           path.c_str(), wall_ms, (int)is_mid_session, verify_ms, objs_ms, dscs_ms, mem_ms, img_ms,
            (unsigned long long)out_fid, hdr.init_chunk_count,
            mems.size(), bufs.size(), imgs.size(), views.size(), mods.size(),
            pipes.size(), lazy_pipes.size(), dss.size(), sems.size(),

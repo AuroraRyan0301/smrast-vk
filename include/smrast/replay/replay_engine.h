@@ -2302,7 +2302,21 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool export_init_snapshot(const std::string& path, uint64_t fid, uint32_t init_chunk_count,
                               std::string* err_out = nullptr);
     bool restore_init_snapshot(const std::string& path, const std::string& pool_dir, const ZstdDec& zstd,
-                               uint64_t& out_fid, std::string* err_out = nullptr);
+                               uint64_t& out_fid, std::string* err_out = nullptr,
+                               bool* out_is_mid_session = nullptr);
 };
+
+inline constexpr const char* kMidSessionTraceDigest = "MID_SESSION_LIVE";
+
+// Returns true iff `hdr` represents a live mid-session capture snapshot ("MID_SESSION_LIVE").
+bool is_mid_session_snapshot_header(const SnapshotHeader& hdr) noexcept;
+
+// Resolves the pool directory for a trace/clip directory: prefers `<trace_dir>/pool` when it
+// exists and is non-empty, otherwise falls back to `<trace_dir>/../pool` if present (shared pool).
+std::string resolve_clip_pool_dir(const std::string& trace_dir);
+
+// Resolves the pool directory for restoring a snapshot file: prefers `primary_pool_dir` when
+// non-empty, otherwise checks `<snap_dir>/pool`, `<snap_dir>/../pool`, and `<primary>/../../pool`.
+std::string resolve_snapshot_pool_dir(const std::string& primary_pool_dir, const std::string& snap_path);
 
 } // namespace smrast::replay

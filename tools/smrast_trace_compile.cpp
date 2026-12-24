@@ -1,8 +1,100 @@
 #include "smrast_trace_compiler.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr uint64_t kSmsn01Magic = 0x0031304E534D53ull; // "SMSN01\0\0"
+
+std::string strip_slashes(std::string s) {
+    while (s.size() > 1u && s.back() == '/') s.pop_back();
+    return s;
+}
+
+bool has_legacy_init_files(const std::string& dir) {
+    struct stat st{};
+    if (stat((dir + "/init.smcl.zst").c_str(), &st) == 0) return true;
+    if (stat((dir + "/init.smcl").c_str(), &st) == 0) return true;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (auto* e = readdir(d)) {
+        const std::string nm(e->d_name);
+        if ((nm.rfind("init_p", 0) == 0 || nm.rfind("init_chunk_", 0) == 0) &&
+            nm.find(".smcl") != std::string::npos) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+bool check_smsn01_magic(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint64_t magic = 0ull;
+    const bool ok = (fread(&magic, sizeof(magic), 1u, f) == 1u) && (magic == kSmsn01Magic);
+    fclose(f);
+    return ok;
+}
+
+bool copy_file_atomic(const std::string& src, const std::string& dst, uint64_t& out_bytes) {
+    out_bytes = 0ull;
+    FILE* in = fopen(src.c_str(), "rb");
+    if (!in) return false;
+    const std::string tmp = dst + ".tmp." + std::to_string(static_cast<unsigned long long>(getpid()));
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) { fclose(in); return false; }
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    bool ok = true;
+    while (true) {
+        const size_t n = fread(buf.data(), 1u, buf.size(), in);
+        if (n > 0u) {
+            if (fwrite(buf.data(), 1u, n, out) != n) { ok = false; break; }
+            out_bytes += n;
+        }
+        if (n < buf.size()) {
+            if (ferror(in)) ok = false;
+            break;
+        }
+    }
+    if (fflush(out) != 0) ok = false;
+    if (fclose(out) != 0) ok = false;
+    fclose(in);
+    if (!ok || rename(tmp.c_str(), dst.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool carry_over_snapshot(const std::string& src_snap, const std::string& dst_snap,
+                         SmPoolClosureMode mode, std::string& out_method, uint64_t& out_bytes) {
+    struct stat st{};
+    if (stat(src_snap.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    out_bytes = static_cast<uint64_t>(st.st_size);
+    unlink(dst_snap.c_str());
+    if (mode != SmPoolClosureMode::Copy) {
+        if (link(src_snap.c_str(), dst_snap.c_str()) == 0) {
+            out_method = "hardlink";
+            return true;
+        }
+    }
+    out_method = "copy";
+    return copy_file_atomic(src_snap, dst_snap, out_bytes);
+}
+
+} // namespace
 
 static void print_usage(const char* argv0) {
     fprintf(stderr,
@@ -77,19 +169,67 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[smrast_trace_compile] %s -> %s (gap=%uB, keep_pool=%uKB, mem=%d, ds=%d, sq=%d, prune=%d, pingpong=%d, trim=%llu, zstd=%d)\n",
+    const std::string src_clean = strip_slashes(opts.src_dir);
+    const std::string dst_clean = strip_slashes(opts.dst_dir);
+    const std::string src_snap = src_clean + "/snapshot.smsn";
+    struct stat snap_st{};
+    const bool has_mid_snapshot = (stat(src_snap.c_str(), &snap_st) == 0);
+    const bool has_init_files = has_legacy_init_files(src_clean);
+    const bool is_snapshot_clip = has_mid_snapshot && !has_init_files;
+
+    if (has_mid_snapshot) {
+        if (!check_smsn01_magic(src_snap)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: invalid SMSN01 snapshot header in %s\n", src_snap.c_str());
+            return 2;
+        }
+        if (is_snapshot_clip && opts.trim_start_frame > 1u) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: --trim-start is unsupported on mid-session snapshot.smsn clips (no init.smcl* stream)\n");
+            return 2;
+        }
+        if (is_snapshot_clip && opts.rename_ds_pingpong) {
+            printf("[smrast_trace_compile] Detected mid-session snapshot.smsn clip (no init.smcl*); disabling DS ping-pong rename (pre-existing DS live in snapshot)\n");
+            opts.rename_ds_pingpong = false;
+        }
+    }
+
+    printf("[smrast_trace_compile] %s -> %s (gap=%uB, keep_pool=%uKB, mem=%d, ds=%d, sq=%d, prune=%d, pingpong=%d, trim=%llu, zstd=%d, snap_clip=%d)\n",
            opts.src_dir.c_str(), opts.dst_dir.c_str(),
            opts.coalesce_gap, opts.keep_large_pool_kb,
            (int)opts.optimize_mem, (int)opts.optimize_copy_ds,
            (int)opts.flatten_single_queue, (int)opts.prune_dead_objects,
            (int)opts.rename_ds_pingpong, static_cast<unsigned long long>(opts.trim_start_frame),
-           opts.zstd_level);
+           opts.zstd_level, (int)is_snapshot_clip);
     fflush(stdout);
 
     SmTraceCompileStats st{};
     if (!sm_compile_trace_dir(opts, st)) {
         fprintf(stderr, "[smrast_trace_compile] FAILED\n");
         return 2;
+    }
+
+    std::string carried_snap_method;
+    uint64_t carried_snap_bytes = 0ull;
+    if (has_mid_snapshot) {
+        const std::string dst_snap = dst_clean + "/snapshot.smsn";
+        if (!carry_over_snapshot(src_snap, dst_snap, opts.pool_closure, carried_snap_method, carried_snap_bytes)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed carrying over %s -> %s: %s\n",
+                    src_snap.c_str(), dst_snap.c_str(), strerror(errno));
+            return 2;
+        }
+        // If clip relied on a shared parent ../pool (no local pool/ in src_dir or dst_dir), symlink dst_dir/pool!
+        struct stat dst_pool_st{}, parent_pool_st{};
+        const std::string dst_pool = dst_clean + "/pool";
+        const std::string src_parent_pool = src_clean + "/../pool";
+        if (lstat(dst_pool.c_str(), &dst_pool_st) != 0 &&
+            stat(src_parent_pool.c_str(), &parent_pool_st) == 0 && S_ISDIR(parent_pool_st.st_mode)) {
+            char rb[PATH_MAX]{};
+            const std::string target_pool = (realpath(src_parent_pool.c_str(), rb) != nullptr)
+                ? std::string(rb) : src_parent_pool;
+            if (symlink(target_pool.c_str(), dst_pool.c_str()) != 0) {
+                fprintf(stderr, "[smrast_trace_compile] WARN: failed symlinking shared parent pool %s -> %s: %s\n",
+                        dst_pool.c_str(), target_pool.c_str(), strerror(errno));
+            }
+        }
     }
 
     const double mb = 1024.0 * 1024.0;
@@ -145,5 +285,10 @@ int main(int argc, char** argv) {
     printf("  Pipeline hints    : depth1=%llu, depth2+=%llu\n",
            static_cast<unsigned long long>(st.frames_depth1),
            static_cast<unsigned long long>(st.frames_depth2));
+    if (!carried_snap_method.empty()) {
+        printf("  Snapshot carried  : %s/snapshot.smsn (%s, %.2f MB)\n",
+               dst_clean.c_str(), carried_snap_method.c_str(),
+               static_cast<double>(carried_snap_bytes) / mb);
+    }
     return 0;
 }
