@@ -196,6 +196,8 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 if (rbi.renderPass && rbi.framebuffer) {
                     CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
                     ctx.in_any_rp = true;
+                    ctx.cur_rp_id = cmd.h[0];
+                    ctx.cur_fb_id = cmd.h[1];
                 }
                 break;
             }
@@ -207,6 +209,23 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                     break;
                 }
                 CmdEndRenderPass(cb);
+                if (ctx.cur_rp_id != 0ull && ctx.cur_fb_id != 0ull) {
+                    auto rfit = rp_final_layouts.find(ctx.cur_rp_id);
+                    auto fvit = fb_att_views.find(ctx.cur_fb_id);
+                    if (rfit != rp_final_layouts.end() && fvit != fb_att_views.end()) {
+                        const size_t natt = std::min(rfit->second.size(), fvit->second.size());
+                        for (size_t ai = 0u; ai < natt; ++ai) {
+                            const VkImageLayout fl = rfit->second[ai];
+                            if (fl == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+                            auto ivit = img_view_recs.find(fvit->second[ai]);
+                            if (ivit == img_view_recs.end()) continue;
+                            VkImage aim = lookup(imgs, ivit->second.iid);
+                            if (aim) set_img_layout_range(aim, ivit->second.vci.subresourceRange, fl);
+                        }
+                    }
+                    ctx.cur_rp_id = 0ull;
+                    ctx.cur_fb_id = 0ull;
+                }
                 if (__builtin_expect(tap_norm, 0)) {
                     tap_on_rp_end(cb);
                 }

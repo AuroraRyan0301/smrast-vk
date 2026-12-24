@@ -52,6 +52,7 @@ struct VkDeviceCtx {
     uint32_t max_comp_wg_x = 65535u;
     bool has_bda_cr = false;
     bool has_sync2 = false;
+    bool has_sample_rate_shading = false;
     bool has_uab = false;
     bool has_null_desc = false;
     bool has_mutable_ds = false;
@@ -105,6 +106,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(CreateCommandPool); SM_DECL_VK(DestroyCommandPool); SM_DECL_VK(ResetCommandPool); SM_DECL_VK(AllocateCommandBuffers);
     SM_DECL_VK(ResetCommandBuffer); SM_DECL_VK(BeginCommandBuffer); SM_DECL_VK(EndCommandBuffer);
     SM_DECL_VK(AllocateMemory); SM_DECL_VK(FreeMemory); SM_DECL_VK(MapMemory); SM_DECL_VK(UnmapMemory);
+    SM_DECL_VK(FlushMappedMemoryRanges); SM_DECL_VK(InvalidateMappedMemoryRanges);
     SM_DECL_VK(CreateBuffer); SM_DECL_VK(DestroyBuffer); SM_DECL_VK(BindBufferMemory); SM_DECL_VK(GetBufferMemoryRequirements);
     SM_DECL_VK(GetBufferDeviceAddress);
     SM_DECL_VK(CreateImage); SM_DECL_VK(DestroyImage); SM_DECL_VK(BindImageMemory); SM_DECL_VK(GetImageMemoryRequirements);
@@ -171,6 +173,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(GetAccelerationStructureDeviceAddressKHR); SM_DECL_VK(GetAccelerationStructureBuildSizesKHR);
     SM_DECL_VK(CmdBuildAccelerationStructuresKHR); SM_DECL_VK(CmdBuildAccelerationStructuresIndirectKHR);
     SM_DECL_VK(CmdCopyAccelerationStructureKHR); SM_DECL_VK(CmdWriteAccelerationStructuresPropertiesKHR);
+    SM_DECL_VK(CmdCopyAccelerationStructureToMemoryKHR); SM_DECL_VK(CmdCopyMemoryToAccelerationStructureKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     SM_DECL_VK(CreateRayTracingPipelinesKHR); SM_DECL_VK(GetRayTracingShaderGroupHandlesKHR);

@@ -576,6 +576,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (qp && CmdResetQueryPool) {
                     CmdResetQueryPool(cb, qp, cmd.u[0], cmd.u[1]);
                     qpool_dirty.mark_clean(cmd.h[0], cmd.u[0], cmd.u[1]);
+                    clear_snap_qpool_slots(cmd.h[0], cmd.u[0], cmd.u[1]);
+                    if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[0], cmd.u[1]);
                     stat_qpool_ops++;
                 }
                 break;
@@ -589,6 +591,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     }
                     CmdBeginQuery(cb, qp, cmd.u[0], (VkQueryControlFlags)cmd.u[1]);
                     qpool_dirty.mark_dirty(cmd.h[0], cmd.u[0]);
+                    clear_snap_qpool_slots(cmd.h[0], cmd.u[0], 1u);
+                    if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[0], 1u);
                     stat_qpool_ops++;
                 }
                 break;
@@ -607,6 +611,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     }
                     CmdBeginQueryIndexedEXT(cb, qp, cmd.u[0], (VkQueryControlFlags)cmd.u[1], cmd.u[2]);
                     qpool_dirty.mark_dirty(cmd.h[0], cmd.u[0]);
+                    clear_snap_qpool_slots(cmd.h[0], cmd.u[0], 1u);
+                    if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[0], 1u);
                     stat_qpool_ops++;
                 }
                 break;
@@ -620,7 +626,70 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 VkQueryPool qp = lookup(qpools, cmd.h[0]);
                 VkBuffer dst = lookup(bufs, cmd.h[1]);
                 if (qp && dst && CmdCopyQueryPoolResults) {
-                    CmdCopyQueryPoolResults(cb, qp, cmd.u[0], cmd.u[1], dst, cmd.off[0], cmd.off[1], (VkQueryResultFlags)cmd.u[2]);
+                    auto sqit = __builtin_expect(!snap_qpool_avail.empty(), 0)
+                                    ? snap_qpool_avail.find(cmd.h[0])
+                                    : snap_qpool_avail.end();
+                    if (__builtin_expect(sqit == snap_qpool_avail.end(), 1)) {
+                        CmdCopyQueryPoolResults(cb, qp, cmd.u[0], cmd.u[1], dst, cmd.off[0], cmd.off[1], (VkQueryResultFlags)cmd.u[2]);
+                    } else {
+                        const uint32_t fq = cmd.u[0], qc = cmd.u[1];
+                        const VkDeviceSize base_off = cmd.off[0], stride = cmd.off[1];
+                        const VkQueryResultFlags qfl = (VkQueryResultFlags)cmd.u[2];
+                        const auto& sp = sqit->second;
+                        bool wrote_any_snap = false;
+                        std::vector<uint8_t> tmp;
+                        uint32_t i = 0u;
+                        while (i < qc) {
+                            const uint32_t q = fq + i;
+                            auto sit = sp.slot_to_idx.find(q);
+                            if (sit != sp.slot_to_idx.end()) {
+                                tmp.clear();
+                                snap_format_query_result(
+                                    sp.values.data() + static_cast<size_t>(sit->second) * sp.vals_per_slot,
+                                    sp.vals_per_slot, qfl, tmp);
+                                if (!tmp.empty() && CmdUpdateBuffer) {
+                                    const size_t elem_sz = tmp.size();
+                                    uint32_t run = 1u;
+                                    if (stride == elem_sz) {
+                                        while (i + run < qc && tmp.size() + elem_sz <= 65536u) {
+                                            auto nsit = sp.slot_to_idx.find(fq + i + run);
+                                            if (nsit == sp.slot_to_idx.end()) break;
+                                            snap_format_query_result(
+                                                sp.values.data() + static_cast<size_t>(nsit->second) * sp.vals_per_slot,
+                                                sp.vals_per_slot, qfl, tmp);
+                                            run++;
+                                        }
+                                    }
+                                    CmdUpdateBuffer(cb, dst, base_off + static_cast<VkDeviceSize>(i) * stride,
+                                                    static_cast<VkDeviceSize>(tmp.size()), tmp.data());
+                                    wrote_any_snap = true;
+                                    i += run;
+                                } else {
+                                    i++;
+                                }
+                            } else {
+                                uint32_t run = 1u;
+                                while (i + run < qc && sp.slot_to_idx.find(fq + i + run) == sp.slot_to_idx.end()) run++;
+                                CmdCopyQueryPoolResults(cb, qp, fq + i, run, dst,
+                                                        base_off + static_cast<VkDeviceSize>(i) * stride, stride, qfl);
+                                i += run;
+                            }
+                        }
+                        if (wrote_any_snap) {
+                            if (has_sync2 && CmdPipelineBarrier2) {
+                                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+                                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1u, &mb, 0, nullptr, 0, nullptr};
+                                CmdPipelineBarrier2(cb, &di);
+                            } else if (CmdPipelineBarrier) {
+                                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+                                CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   0, 1u, &mb, 0, nullptr, 0, nullptr);
+                            }
+                        }
+                    }
                     stat_qpool_ops++;
                 }
                 break;
@@ -634,6 +703,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     }
                     CmdWriteTimestamp(cb, (VkPipelineStageFlagBits)cmd.u[0], qp, cmd.u[1]);
                     qpool_dirty.mark_dirty(cmd.h[0], cmd.u[1]);
+                    clear_snap_qpool_slots(cmd.h[0], cmd.u[1], 1u);
+                    if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[1], 1u);
                     stat_qpool_ops++;
                 }
                 break;
@@ -648,6 +719,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     if (CmdWriteTimestamp2 && has_sync2) { CmdWriteTimestamp2(cb, (VkPipelineStageFlags2)cmd.off[0], qp, cmd.u[0]); stat_qpool_ops++; }
                     else if (CmdWriteTimestamp) { CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, qp, cmd.u[0]); stat_qpool_ops++; }
                     qpool_dirty.mark_dirty(cmd.h[0], cmd.u[0]);
+                    clear_snap_qpool_slots(cmd.h[0], cmd.u[0], 1u);
+                    if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[0], 1u);
                 }
                 break;
             }
@@ -682,6 +755,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                         uint64_t r_src = bc.u64(), r_dst = bc.u64(), r_scr = bc.u64();
                         bi.srcAccelerationStructure = r_src ? lookup(asses, r_src) : VK_NULL_HANDLE;
                         bi.dstAccelerationStructure = r_dst ? lookup(asses, r_dst) : VK_NULL_HANDLE;
+                        if (__builtin_expect(snapshot_recording && r_dst != 0ull && bi.dstAccelerationStructure != VK_NULL_HANDLE, 0)) snap_as_built_ids.insert(r_dst);
                         bi.scratchData.deviceAddress = reloc_bda(r_scr);
                         uint32_t gc = bc.u32();
                         b_geoms[i].resize(gc);
@@ -805,6 +879,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     if (s && d) {
                         VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR, nullptr, s, d, (VkCopyAccelerationStructureModeKHR)cmd.u[0]};
                         CmdCopyAccelerationStructureKHR(cb, &ci);
+                        if (__builtin_expect(snapshot_recording && cmd.h[1] != 0ull, 0)) snap_as_built_ids.insert(cmd.h[1]);
                     }
                 }
                 break;
@@ -833,6 +908,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                         CmdWriteAccelerationStructuresPropertiesKHR(cb, qcnt, live_as.data(),
                                                                     (VkQueryType)cmd.u[1], qp, cmd.u[2]);
                         for (uint32_t qi = 0; qi < qcnt; ++qi) qpool_dirty.mark_dirty(cmd.h[0], cmd.u[2] + qi);
+                        clear_snap_qpool_slots(cmd.h[0], cmd.u[2], qcnt);
+                        if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(cmd.h[0], cmd.u[2], qcnt);
                     }
                 }
                 break;

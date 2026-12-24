@@ -6,6 +6,7 @@ namespace smrast::replay {
 bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd) {
     switch (op) {
     case SMCL_OP_SHADER_MODULE: {
+        const size_t snap_op_start = c.off;
         uint64_t mid = c.u64(); uint32_t cb_sz = c.u32(); uint64_t h0 = c.u64(), h1 = c.u64();
         (void)cb_sz;
         std::string pf = find_pool_file(pool_dir, h0, h1, "spv");
@@ -38,14 +39,16 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             }
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size(), (const uint32_t*)spv.data()};
             VkShaderModule sm = VK_NULL_HANDLE;
-            if (CreateShaderModule(dev, &smci, nullptr, &sm) == VK_SUCCESS && sm) mods[mid] = sm;
+            if (CreateShaderModule(dev, &smci, nullptr, &sm) == VK_SUCCESS && sm) { mods[mid] = sm; if (__builtin_expect(snapshot_recording && c.ok, 0)) snap_tracker.record_create(SnapObjKind::ShaderModule, mid, op, c.p + snap_op_start, c.off - snap_op_start); }
             else stat_mod_fail++;
         }
         break;
     }
     case SMCL_OP_CREATE_DSL:
     case SMCL_OP_CREATE_DSL_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64(); uint32_t flags = c.u32(), cnt = c.u32();
+        std::vector<SnapObjRef> snap_dsl_deps;
         std::vector<VkDescriptorSetLayoutBinding> bs(cnt);
         std::vector<std::vector<VkSampler>> immut_samps(cnt);
         DslMeta meta{};
@@ -66,7 +69,11 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (has_is) {
                     immut_samps[i].resize(bs[i].descriptorCount);
                     for (uint32_t k = 0; k < bs[i].descriptorCount; ++k) {
-                        VkSampler ls = lookup(samps, c.u64());
+                        uint64_t isid = c.u64();
+                        if (__builtin_expect(snapshot_recording && isid != 0ull, 0)) {
+                            snap_dsl_deps.push_back({SnapObjKind::Sampler, isid});
+                        }
+                        VkSampler ls = lookup(samps, isid);
                         immut_samps[i][k] = ls ? ls : dummy_samp;
                     }
                     bs[i].pImmutableSamplers = immut_samps[i].data();
@@ -134,6 +141,9 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             dsls[id] = dsl;
             dsl_metas[id] = std::move(meta);
             ds_recycler.on_create_dsl(id);
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::Dsl, id, op, c.p + snap_op_start, c.off - snap_op_start, snap_dsl_deps);
+            }
         } else {
             stat_dsl_fail++;
             if (stat_dsl_fail <= 10)
@@ -143,19 +153,27 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_CREATE_PIPE_LAYOUT: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64(); uint32_t sc = c.u32();
         std::vector<VkDescriptorSetLayout> ss(sc);
-        for (uint32_t i = 0; i < sc; ++i) ss[i] = lookup(dsls, c.u64());
+        std::vector<SnapObjRef> snap_pl_deps;
+        if (__builtin_expect(snapshot_recording, 0)) snap_pl_deps.reserve(sc);
+        for (uint32_t i = 0; i < sc; ++i) {
+            uint64_t did = c.u64();
+            if (__builtin_expect(snapshot_recording && did != 0ull, 0)) snap_pl_deps.push_back({SnapObjKind::Dsl, did});
+            ss[i] = lookup(dsls, did);
+        }
         uint32_t pc = c.u32();
         std::vector<VkPushConstantRange> pcs(pc);
         for (uint32_t i = 0; i < pc; ++i) c.pod(pcs[i]);
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, sc, sc ? ss.data() : nullptr, pc, pc ? pcs.data() : nullptr};
         VkPipelineLayout pl = VK_NULL_HANDLE;
-        if (CreatePipelineLayout(dev, &plci, nullptr, &pl) == VK_SUCCESS && pl) pls[id] = pl;
+        if (CreatePipelineLayout(dev, &plci, nullptr, &pl) == VK_SUCCESS && pl) { pls[id] = pl; if (__builtin_expect(snapshot_recording && c.ok, 0)) snap_tracker.record_create(SnapObjKind::PipeLayout, id, op, c.p + snap_op_start, c.off - snap_op_start, snap_pl_deps); }
         else stat_pl_fail++;
         break;
     }
     case SMCL_OP_CREATE_RENDER_PASS: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64(); uint32_t ac = c.u32();
         std::vector<VkAttachmentDescription> atts(ac);
         for (uint32_t i = 0; i < ac; ++i) {
@@ -181,6 +199,14 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         VkRenderPass rp = VK_NULL_HANDLE;
         if (CreateRenderPass(dev, &rpci, nullptr, &rp) == VK_SUCCESS && rp) {
             rps[id] = rp;
+            {
+                auto& fls = rp_final_layouts[id];
+                fls.resize(ac);
+                for (uint32_t i = 0; i < ac; ++i) fls[i] = sanitize_replay_img_layout(atts[i].finalLayout);
+            }
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::RenderPass, id, op, c.p + snap_op_start, c.off - snap_op_start);
+            }
             if (tap_cfg.enabled) {
                 RpMeta rm{};
                 rm.att_fmts.resize(ac);
@@ -203,6 +229,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_CREATE_FRAMEBUFFER: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64(), rpid = c.u64();
         uint32_t w = c.u32(), h = c.u32(), lay = c.u32(), ac = c.u32();
         std::vector<VkImageView> av(ac);
@@ -212,6 +239,14 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         VkFramebuffer fb = VK_NULL_HANDLE;
         if (fbci.renderPass && CreateFramebuffer(dev, &fbci, nullptr, &fb) == VK_SUCCESS && fb) {
             fbs[id] = fb;
+            fb_att_views[id] = av_ids;
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                std::vector<SnapObjRef> deps;
+                deps.reserve(1u + av_ids.size());
+                if (rpid) deps.push_back({SnapObjKind::RenderPass, rpid});
+                for (uint64_t vid : av_ids) if (vid) deps.push_back({SnapObjKind::ImageView, vid});
+                snap_tracker.record_create(SnapObjKind::Framebuffer, id, op, c.p + snap_op_start, c.off - snap_op_start, deps);
+            }
             if (tap_cfg.enabled) fb_metas[id] = {w, h, std::move(av_ids)};
         }
         break;
@@ -228,9 +263,15 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         rec.rp = lookup(rps, rpid);
         rec.stage_mods.resize(stc, VK_NULL_HANDLE);
         rec.stage_spv_keys.resize(stc, 0ull);
+        std::vector<SnapObjRef> snap_gfx_deps;
+        if (__builtin_expect(snapshot_recording, 0)) {
+            if (plid) snap_gfx_deps.push_back({SnapObjKind::PipeLayout, plid});
+            if (rpid) snap_gfx_deps.push_back({SnapObjKind::RenderPass, rpid});
+        }
         for (uint32_t i = 0; i < stc; ++i) {
             (void)c.u32();
             uint64_t smid = c.u64();
+            if (__builtin_expect(snapshot_recording && smid != 0ull, 0)) snap_gfx_deps.push_back({SnapObjKind::ShaderModule, smid});
             rec.stage_mods[i] = lookup(mods, smid);
             auto kit = mod_spv_key.find(smid);
             if (kit != mod_spv_key.end()) rec.stage_spv_keys[i] = kit->second;
@@ -279,6 +320,9 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (DestroyPipeline && pit->second) DestroyPipeline(dev, pit->second, nullptr);
                 pipes.erase(pit);
             }
+            if (__builtin_expect(snapshot_recording, 0)) {
+                snap_tracker.record_create(SnapObjKind::Pipeline, id, op, c.p + start_off, c.off - start_off, snap_gfx_deps);
+            }
             lazy_pipes[id] = std::move(rec);
             stat_pipes_deferred++;
         }
@@ -314,6 +358,12 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (DestroyPipeline && pit->second) DestroyPipeline(dev, pit->second, nullptr);
                 pipes.erase(pit);
             }
+            if (__builtin_expect(snapshot_recording, 0)) {
+                std::vector<SnapObjRef> deps;
+                if (plid) deps.push_back({SnapObjKind::PipeLayout, plid});
+                if (mid) deps.push_back({SnapObjKind::ShaderModule, mid});
+                snap_tracker.record_create(SnapObjKind::Pipeline, id, op, c.p + start_off, c.off - start_off, deps);
+            }
             if (comp_skey != 0ull) comp_pipe_spv_key[id] = comp_skey;
             lazy_pipes[id] = std::move(rec);
             stat_pipes_deferred++;
@@ -321,6 +371,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_CREATE_QUERY_POOL: {
+        const size_t snap_op_start = c.off;
         uint64_t qid = c.u64();
         VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         ci.flags = (VkQueryPoolCreateFlags)c.u32();
@@ -331,6 +382,12 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             VkQueryPool qp = VK_NULL_HANDLE;
             if (CreateQueryPool(dev, &ci, nullptr, &qp) == VK_SUCCESS && qp) {
                 qpools[qid] = qp;
+                qpool_metas[qid] = QueryPoolMeta{ci.queryType, ci.queryCount, ci.pipelineStatistics};
+                clear_snap_qpool_slots(qid, 0u, UINT32_MAX);
+                snap_qpool_deferred_reset.erase(qid);
+                if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                    snap_tracker.record_create(SnapObjKind::QueryPool, qid, op, c.p + snap_op_start, c.off - snap_op_start);
+                }
                 qpool_dirty.on_create(qid, ci.queryCount);
                 if (ci.queryCount > 0u) {
                     if (has_host_qreset && ResetQueryPool) ResetQueryPool(dev, qp, 0u, ci.queryCount);
@@ -344,6 +401,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         uint64_t qid = c.u64(); uint32_t fq = c.u32(), qc = c.u32();
         VkQueryPool qp = lookup(qpools, qid);
         if (qp) {
+            clear_snap_qpool_slots(qid, fq, qc);
             if (!sync_mode && CmdResetQueryPool && has_gpu_work_inflight()) {
                 // Defer to in-CB coalesced CmdResetQueryPool at the entry of the CB that next
                 // reuses these queries (satisfies VVL record-time + submit-time checks even when
@@ -351,16 +409,22 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 // Mark the range dirty so even a query written by an earlier unsubmitted CB or
                 // skipped trimmed frame is guaranteed to be reset in-CB before next use.
                 for (uint32_t qi = 0; qi < qc; ++qi) qpool_dirty.mark_dirty(qid, fq + qi);
+                if (__builtin_expect(snapshot_recording, 0)) {
+                    auto& ds = snap_qpool_deferred_reset[qid];
+                    for (uint32_t qi = 0; qi < qc; ++qi) ds.insert(fq + qi);
+                }
                 stat_qpool_ops++;
             } else if (ResetQueryPool && has_host_qreset) {
                 ResetQueryPool(dev, qp, fq, qc);
                 qpool_dirty.mark_clean(qid, fq, qc);
+                if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(qid, fq, qc);
                 stat_qpool_ops++;
             }
         }
         break;
     }
     case SMCL_OP_CREATE_AS: {
+        const size_t snap_op_start = c.off;
         uint64_t as_id = c.u64();
         uint32_t fl = c.u32();
         uint64_t bid = c.u64(), off = c.u64(), sz = c.u64();
@@ -388,11 +452,19 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (r == VK_SUCCESS && las) {
                     asses[as_id] = las;
                     as_sizes[as_id] = sz;
-                    if (da != 0ULL && GetAccelerationStructureDeviceAddressKHR) {
+                    snap_as_built_ids.erase(as_id);
+                    VkDeviceAddress live_da_rec = 0ull;
+                    if (GetAccelerationStructureDeviceAddressKHR) {
                         VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, las};
-                        VkDeviceAddress live_da = GetAccelerationStructureDeviceAddressKHR(dev, &ai);
-                        if (live_da == da) stat_bda_exact++;
-                        else if (live_da) { stat_bda_reloc++; register_bda(da, sz, live_da); }
+                        live_da_rec = GetAccelerationStructureDeviceAddressKHR(dev, &ai);
+                    }
+                    if (da != 0ULL && live_da_rec) {
+                        if (live_da_rec == da) stat_bda_exact++;
+                        else { stat_bda_reloc++; register_bda(da, sz, live_da_rec); }
+                    }
+                    if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                        snap_tracker.record_create(SnapObjKind::AccelStruct, as_id, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Buffer, bid}});
+                        if (live_da_rec != 0ull) snap_as_bda_recs[as_id] = {1u, as_id, da, live_da_rec, sz};
                     }
                 }
             }
@@ -403,6 +475,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_GET_AS_BDA: {
+        const size_t snap_op_start = c.off;
         uint64_t as_id = c.u64(), rec_bda = c.u64(), sz = c.u64();
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
         VkAccelerationStructureKHR las = lookup(asses, as_id);
@@ -413,6 +486,10 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             if (sit != as_sizes.end() && sit->second > sz) sz = sit->second;
             if (live_bda == rec_bda) stat_bda_exact++;
             else if (live_bda) { stat_bda_reloc++; register_bda(rec_bda, sz, live_bda); }
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_attach(SnapObjKind::AccelStruct, as_id, op, c.p + snap_op_start, c.off - snap_op_start);
+                snap_as_bda_recs[as_id] = {1u, as_id, rec_bda, live_bda, sz};
+            }
         }
 #else
         (void)as_id; (void)rec_bda; (void)sz;
@@ -421,7 +498,9 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
     }
     case SMCL_OP_CREATE_RT_PIPE:
     case SMCL_OP_CREATE_RT_PIPE_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t pid = c.u64();
+        std::vector<SnapObjRef> snap_rt_deps;
         uint32_t fl = c.u32();
         uint64_t plid = c.u64();
         uint32_t max_depth = c.u32();
@@ -443,6 +522,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 uint64_t h0 = c.u64(), h1 = c.u64();
                 sm = get_or_create_inline_mod(h0, h1, pool_dir, zstd);
             } else {
+                if (__builtin_expect(snapshot_recording && mid != 0ull, 0)) snap_rt_deps.push_back({SnapObjKind::ShaderModule, mid});
                 sm = lookup(mods, mid);
             }
             VkPipelineShaderStageCreateFlags st_flags = (ext_mask & 2u) ? (VkPipelineShaderStageCreateFlags)c.u32() : 0u;
@@ -536,6 +616,11 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             if (pl && CreateRayTracingPipelinesKHR(dev, VK_NULL_HANDLE, pcache, 1, &rci, nullptr, &lp) == VK_SUCCESS && lp) {
                 pipes[pid] = lp;
                 stat_pipes_compiled++;
+                if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                    if (plid) snap_rt_deps.push_back({SnapObjKind::PipeLayout, plid});
+                    for (uint64_t lid : lib_ids) if (lid) snap_rt_deps.push_back({SnapObjKind::Pipeline, lid});
+                    snap_tracker.record_create(SnapObjKind::Pipeline, pid, op, c.p + snap_op_start, c.off - snap_op_start, snap_rt_deps);
+                }
             } else {
                 stat_pipe_fail++;
             }
@@ -547,6 +632,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_RT_GROUP_HANDLES: {
+        const size_t snap_op_start = c.off;
         uint64_t pid = c.u64();
         uint32_t fg = c.u32(), gc = c.u32(), hsz = c.u32();
         const uint8_t* rec_bytes = c.bytes((size_t)gc * (size_t)hsz);
@@ -566,6 +652,9 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                                 std::vector<uint8_t>(lh, lh + hsz));
                         }
                     }
+                    if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                        snap_tracker.record_attach(SnapObjKind::Pipeline, pid, op, c.p + snap_op_start, c.off - snap_op_start);
+                    }
                 }
             }
         }
@@ -575,6 +664,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         break;
     }
     case SMCL_OP_CREATE_MICROMAP: {
+        const size_t snap_op_start = c.off;
         uint64_t mm_id = c.u64();
         uint32_t fl = c.u32();
         uint64_t bid = c.u64(), off = c.u64(), sz = c.u64();
@@ -589,7 +679,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 ci.buffer = b; ci.offset = off; ci.size = sz;
                 ci.type = (VkMicromapTypeEXT)ty; ci.deviceAddress = da;
                 VkMicromapEXT lmm = VK_NULL_HANDLE;
-                if (CreateMicromapEXT(dev, &ci, nullptr, &lmm) == VK_SUCCESS && lmm) micromaps[mm_id] = lmm;
+                if (CreateMicromapEXT(dev, &ci, nullptr, &lmm) == VK_SUCCESS && lmm) { micromaps[mm_id] = lmm; if (__builtin_expect(snapshot_recording && c.ok, 0)) snap_tracker.record_create(SnapObjKind::Micromap, mm_id, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Buffer, bid}}); }
             }
         }
 #else

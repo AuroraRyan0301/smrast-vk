@@ -536,6 +536,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         has_bda_cr        = (f12.bufferDeviceAddressCaptureReplay == VK_TRUE);
         has_host_qreset   = (f12.hostQueryReset == VK_TRUE);
         has_sync2         = (f13.synchronization2 == VK_TRUE);
+        has_sample_rate_shading = (f2.features.sampleRateShading == VK_TRUE);
         has_uab           = (f12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE ||
                              f12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE ||
                              f12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE);
@@ -654,6 +655,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     LOAD_D(CreateCommandPool); LOAD_D(DestroyCommandPool); LOAD_D(ResetCommandPool); LOAD_D(AllocateCommandBuffers);
     LOAD_D(ResetCommandBuffer); LOAD_D(BeginCommandBuffer); LOAD_D(EndCommandBuffer);
     LOAD_D(AllocateMemory); LOAD_D(FreeMemory); LOAD_D(MapMemory); LOAD_D(UnmapMemory);
+    LOAD_D(FlushMappedMemoryRanges); LOAD_D(InvalidateMappedMemoryRanges);
     LOAD_D(CreateBuffer); LOAD_D(DestroyBuffer);
     LOAD_D(BindBufferMemory); LOAD_D(GetBufferMemoryRequirements); LOAD_D(GetBufferDeviceAddress);
     if (!GetBufferDeviceAddress) GetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)gdpa(dev, "vkGetBufferDeviceAddressKHR");
@@ -737,6 +739,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     LOAD_D(GetAccelerationStructureDeviceAddressKHR); LOAD_D(GetAccelerationStructureBuildSizesKHR);
     LOAD_D(CmdBuildAccelerationStructuresKHR); LOAD_D(CmdBuildAccelerationStructuresIndirectKHR);
     LOAD_D(CmdCopyAccelerationStructureKHR); LOAD_D(CmdWriteAccelerationStructuresPropertiesKHR);
+    LOAD_D(CmdCopyAccelerationStructureToMemoryKHR); LOAD_D(CmdCopyMemoryToAccelerationStructureKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     LOAD_D(CreateRayTracingPipelinesKHR); LOAD_D(GetRayTracingShaderGroupHandlesKHR);
