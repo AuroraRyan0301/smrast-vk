@@ -227,7 +227,7 @@ static void sm_spirv_extract_local_size(const uint32_t* words, size_t nwords,
             out_ls[0] = std::max(1u, words[i + 3]);
             out_ls[1] = std::max(1u, words[i + 4]);
             out_ls[2] = std::max(1u, words[i + 5]);
-        } else if (op == 16u && wc >= 6u && words[i + 2] == 38u) { // OpExecutionMode LocalSizeId
+        } else if ((op == 16u || op == 331u) && wc >= 6u && words[i + 2] == 38u) { // OpExecutionMode / OpExecutionModeId LocalSizeId
             ls_ids[0] = words[i + 3]; ls_ids[1] = words[i + 4]; ls_ids[2] = words[i + 5];
             has_ls_ids = true;
         } else if (op == 71u && wc >= 4u && words[i + 2] == 1u) { // OpDecorate SpecId
@@ -292,6 +292,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
                 if (sm_lower_wave_a4_spirv(patched, dev->a4_lower_mask)) { p_mod = true; spv_sanitized = true; }
                 if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                 if (sm_lower_msaa_image_to_1x(patched)) { p_mod = true; }
+                if (sm_outline_3d_image_query_levels(patched)) { p_mod = true; }
                 if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
                 if (p_mod) {
                     VkShaderModuleCreateInfo pci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
@@ -321,6 +322,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
                         if (sm_lower_wave_a4_spirv(patched, dev->a4_lower_mask)) { p_mod = true; spv_sanitized = true; }
                         if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                         if (sm_lower_msaa_image_to_1x(patched)) { p_mod = true; }
+                        if (sm_outline_3d_image_query_levels(patched)) { p_mod = true; }
                         if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
                         if (p_mod) {
                             VkShaderModuleCreateInfo pci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, sci->flags,

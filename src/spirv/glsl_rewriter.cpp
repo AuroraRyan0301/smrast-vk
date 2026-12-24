@@ -1526,11 +1526,30 @@ bool wrap_nonuniform_descriptor_indices(std::string& src, std::string_view push_
         }
         ++i;
     }
-    if (desc_arrays.empty()) return false;
-
-    std::string out;
-    size_t last = 0u;
-    bool changed = false;
+    // Propagate SSA taint from the lowered batched push-constant struct `push_inst`:
+    //   - `any_push`: locals whose RHS depends on `push_inst` (for nonuniformEXT descriptor indexing).
+    //   - `pure_push`: single-assignment locals whose RHS is a pure function of `push_inst` & constants
+    //     (dynamically uniform per draw, non-uniform across draws in a multi-draw batch -> safe & required
+    //     to eliminate `subgroupBroadcastFirst(...)` on them!).
+    auto is_pure_push_helper = [](std::string_view id) -> bool {
+        static constexpr std::string_view kOps[] = {
+            "uint", "int", "float", "bool",
+            "uvec2", "uvec3", "uvec4", "ivec2", "ivec3", "ivec4", "vec2", "vec3", "vec4",
+            "min", "max", "clamp", "abs", "bitfieldExtract", "bitfieldInsert",
+            "floatBitsToUint", "uintBitsToFloat", "intBitsToFloat", "floatBitsToInt",
+            "subgroupBroadcastFirst"
+        };
+        return in_list(id, kOps, sizeof(kOps) / sizeof(kOps[0]));
+    };
+    struct SsaDef {
+        std::string_view name;
+        std::string_view rhs;
+    };
+    std::vector<SsaDef> ssa_defs;
+    std::unordered_map<std::string_view, uint32_t> write_cnt;
+    static constexpr std::string_view kIntScalarTypes[] = {
+        "uint", "int", "uvec2", "uvec3", "uvec4", "ivec2", "ivec3", "ivec4"
+    };
     for (size_t i = 0u; i < n; ) {
         size_t sk = skip_comment_or_string(sv, i);
         if (sk != i) { i = sk; continue; }
@@ -1538,6 +1557,167 @@ bool wrap_nonuniform_descriptor_indices(std::string& src, std::string_view push_
             size_t e = i + 1u;
             while (e < n && is_ident_char(sv[e])) ++e;
             std::string_view tok = sv.substr(i, e - i);
+            if (in_list(tok, kIntScalarTypes, sizeof(kIntScalarTypes) / sizeof(kIntScalarTypes[0]))) {
+                size_t p = e;
+                std::string_view vname;
+                if (read_ident(sv, p, vname)) {
+                    size_t eq = skip_ws(sv, p);
+                    if (eq < n && sv[eq] == '=' && (eq + 1u >= n || sv[eq + 1u] != '=')) {
+                        size_t semi = eq + 1u;
+                        int par = 0, brk = 0;
+                        while (semi < n) {
+                            size_t s2 = skip_comment_or_string(sv, semi);
+                            if (s2 != semi) { semi = s2; continue; }
+                            char c = sv[semi];
+                            if (c == '(') ++par;
+                            else if (c == ')') { if (par > 0) --par; }
+                            else if (c == '[') ++brk;
+                            else if (c == ']') { if (brk > 0) --brk; }
+                            else if (c == ';' && par == 0 && brk == 0) break;
+                            ++semi;
+                        }
+                        if (semi < n && sv[semi] == ';') {
+                            ssa_defs.push_back({vname, trim(sv.substr(eq + 1u, semi - eq - 1u))});
+                            write_cnt[vname]++;
+                            i = semi + 1u;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                // Count any subsequent mutation of a local (v = ..., v += ..., v++, ++v, etc.)
+                size_t p = skip_ws(sv, e);
+                bool is_mod = false;
+                if (p < n) {
+                    char c = sv[p];
+                    char c2 = (p + 1u < n) ? sv[p + 1u] : '\0';
+                    if ((c == '=' && c2 != '=') ||
+                        ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^') && c2 == '=') ||
+                        ((c == '+' && c2 == '+') || (c == '-' && c2 == '-')) ||
+                        ((c == '<' && c2 == '<' && p + 2u < n && sv[p + 2u] == '=') ||
+                         (c == '>' && c2 == '>' && p + 2u < n && sv[p + 2u] == '='))) {
+                        is_mod = true;
+                    }
+                }
+                if (is_mod) write_cnt[tok]++;
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+
+    std::unordered_set<std::string_view> any_push;
+    std::unordered_set<std::string_view> pure_push;
+    any_push.insert(push_inst);
+    pure_push.insert(push_inst);
+
+    auto expr_uses_set = [](std::string_view expr, const std::unordered_set<std::string_view>& s) -> bool {
+        const size_t en = expr.size();
+        for (size_t i = 0u; i < en; ) {
+            size_t sk = skip_comment_or_string(expr, i);
+            if (sk != i) { i = sk; continue; }
+            if (expr[i] >= '0' && expr[i] <= '9') {
+                size_t e = i + 1u;
+                while (e < en && (is_ident_char(expr[e]) || expr[e] == '.')) ++e;
+                i = e;
+                continue;
+            }
+            if (is_ident_start(expr[i])) {
+                size_t e = i + 1u;
+                while (e < en && is_ident_char(expr[e])) ++e;
+                bool is_member = (i > 0u && expr[i - 1u] == '.');
+                if (!is_member && s.count(expr.substr(i, e - i)) != 0u) return true;
+                i = e;
+                continue;
+            }
+            ++i;
+        }
+        return false;
+    };
+    auto expr_is_pure_push = [&](std::string_view expr) -> bool {
+        const size_t en = expr.size();
+        bool saw_push = false;
+        for (size_t i = 0u; i < en; ) {
+            size_t sk = skip_comment_or_string(expr, i);
+            if (sk != i) { i = sk; continue; }
+            if (expr[i] >= '0' && expr[i] <= '9') {
+                size_t e = i + 1u;
+                while (e < en && (is_ident_char(expr[e]) || expr[e] == '.')) ++e;
+                i = e;
+                continue;
+            }
+            if (is_ident_start(expr[i])) {
+                size_t e = i + 1u;
+                while (e < en && is_ident_char(expr[e])) ++e;
+                bool is_member = (i > 0u && expr[i - 1u] == '.');
+                if (!is_member) {
+                    std::string_view id = expr.substr(i, e - i);
+                    if (pure_push.count(id) != 0u) {
+                        saw_push = true;
+                    } else if (!is_pure_push_helper(id)) {
+                        return false;
+                    }
+                }
+                i = e;
+                continue;
+            }
+            // Reject array indexing or non-arithmetic side effects inside pure push expression
+            if (expr[i] == '[') return false;
+            ++i;
+        }
+        return saw_push;
+    };
+
+    for (int pass = 0; pass < 8; ++pass) {
+        bool progressed = false;
+        for (const auto& def : ssa_defs) {
+            if (write_cnt[def.name] != 1u) continue;
+            if (any_push.count(def.name) == 0u && expr_uses_set(def.rhs, any_push)) {
+                any_push.insert(def.name);
+                progressed = true;
+            }
+            if (pure_push.count(def.name) == 0u && expr_is_pure_push(def.rhs)) {
+                pure_push.insert(def.name);
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+
+    std::string out;
+    size_t last = 0u;
+    bool changed = false;
+    bool added_nu = false;
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(sv, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(sv[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(sv[e])) ++e;
+            std::string_view tok = sv.substr(i, e - i);
+            if (tok == "subgroupBroadcastFirst") {
+                size_t lp = skip_ws(sv, e);
+                if (lp < n && sv[lp] == '(') {
+                    size_t rp = find_matching(sv, lp, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        std::string_view expr = trim(sv.substr(lp + 1u, rp - lp - 1u));
+                        if (!expr.empty() && expr_is_pure_push(expr)) {
+                            if (!changed) {
+                                out.reserve(src.size() + 64u);
+                                changed = true;
+                            }
+                            out.append(src.data() + last, i - last);
+                            out.push_back('(');
+                            out.append(expr.data(), expr.size());
+                            out.push_back(')');
+                            last = rp + 1u;
+                            i = rp + 1u;
+                            continue;
+                        }
+                    }
+                }
+            }
             if (desc_arrays.count(tok) != 0u) {
                 size_t lb = skip_ws(sv, e);
                 if (lb < n && sv[lb] == '[') {
@@ -1548,11 +1728,12 @@ bool wrap_nonuniform_descriptor_indices(std::string& src, std::string_view push_
                         std::string_view first_id;
                         bool already = (read_ident(expr, ep, first_id) && first_id == "nonuniformEXT" &&
                                         consume_char(expr, ep, '('));
-                        if (!already && !expr.empty() && contains_ident(expr, push_inst)) {
+                        if (!already && !expr.empty() && expr_uses_set(expr, any_push)) {
                             if (!changed) {
                                 out.reserve(src.size() + 64u);
                                 changed = true;
                             }
+                            added_nu = true;
                             out.append(src.data() + last, lb + 1u - last);
                             out += "nonuniformEXT(";
                             out.append(expr.data(), expr.size());
@@ -1572,7 +1753,7 @@ bool wrap_nonuniform_descriptor_indices(std::string& src, std::string_view push_
     if (!changed) return false;
     out.append(src.data() + last, n - last);
     src = std::move(out);
-    return true;
+    return added_nu;
 }
 
 bool has_sampler_formal_param(std::string_view src) noexcept {

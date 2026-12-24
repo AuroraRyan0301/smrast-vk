@@ -457,6 +457,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                         sm_sink_op_sampled_image(rt);
                         sm_promote_ubo_array_to_ssbo(rt);
                         sm_lower_msaa_image_to_1x(rt);
+                        sm_outline_3d_image_query_levels(rt);
                         smrast::common::mkdir_p(smrast::common::parent_dir_of(spv_path_s));
                         const std::string tmp_path_s = spv_path_s + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)g_tmp_seq.fetch_add(1));
                         const char* tmp_path = tmp_path_s.c_str();
@@ -566,6 +567,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     sm_promote_ubo_array_to_ssbo(out_spv);
     sm_lower_msaa_image_to_1x(out_spv);
     sm_fold_nan_minmax(out_spv);
+    sm_outline_3d_image_query_levels(out_spv);
 
     // For the ~1% of shaders that fell back to -O0 due to pre-sink cross-block OpSampledImage,
     // run spirv-opt -O AFTER sinking so all helper functions (sm_user_fs_main) are inlined and
@@ -600,6 +602,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                             sm_promote_ubo_array_to_ssbo(opt_spv);
                             sm_lower_msaa_image_to_1x(opt_spv);
                             sm_fold_nan_minmax(opt_spv);
+                            sm_outline_3d_image_query_levels(opt_spv);
                             out_spv.swap(opt_spv);
                         }
                     }
@@ -1367,7 +1370,13 @@ bool rewrite_readonly_ssbos_to_bda_ref(std::string& body,
                                        uint32_t& io_ubo_cnt,
                                        std::vector<SmBindlessSlot>& io_slots,
                                        std::string& io_init_code) {
-    if (has_op_array_length) return false;
+    // Vulkan §15.10: PhysicalStorageBuffer accesses are explicitly exempt from
+    // robustBufferAccess / robustBufferAccess2 (which SmRast enables unconditionally
+    // for DXVK/vkd3d-proton OOB SSBO safety). Promoting runtime-sized readonly SSBOs
+    // to unchecked BDA pointers drops hardware bounds clamping and triggers GPU MMU
+    // page faults on shaders with OOB SSBO loads. Keep readonly SSBOs as StorageBuffer.
+    (void)body; (void)has_op_array_length; (void)io_ubo_cnt; (void)io_slots; (void)io_init_code;
+    return false;
     auto trim = [](std::string s) {
         size_t a = s.find_first_not_of(" \t\r\n");
         size_t b = s.find_last_not_of(" \t\r\n");
