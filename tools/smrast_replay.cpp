@@ -58,6 +58,11 @@ int main(int argc, char** argv) {
     uint32_t gpu_index = 0;
     std::string save_ckpt_path;
     std::string load_ckpt_path;
+    std::string save_snap_path;
+    std::string load_snap_path;
+    bool bake_init_snap = false;
+    bool snapshot_only = false;
+    bool no_snapshot = false;
     uint64_t ckpt_frame_id = UINT64_MAX;
     bool allow_partial_ckpt = false;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
@@ -188,6 +193,11 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--checkpoint-frame") == 0 && i + 1 < argc) { ckpt_frame_id = strtoull(argv[++i], nullptr, 10); }
         else if (strcmp(argv[i], "--load-checkpoint") == 0 && i + 1 < argc) { load_ckpt_path = argv[++i]; }
         else if (strcmp(argv[i], "--allow-partial-checkpoint") == 0) { allow_partial_ckpt = true; }
+        else if (strcmp(argv[i], "--save-snapshot") == 0 && i + 1 < argc) { save_snap_path = argv[++i]; }
+        else if (strcmp(argv[i], "--load-snapshot") == 0 && i + 1 < argc) { load_snap_path = argv[++i]; }
+        else if (strcmp(argv[i], "--bake-init-snapshot") == 0) { bake_init_snap = true; snapshot_only = true; }
+        else if (strcmp(argv[i], "--snapshot-only") == 0) { snapshot_only = true; }
+        else if (strcmp(argv[i], "--no-snapshot") == 0) { no_snapshot = true; }
         else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) { cli_workers = static_cast<uint32_t>(std::max(1ul, strtoul(argv[++i], nullptr, 10))); }
         else if (strcmp(argv[i], "--mem-budget-mb") == 0 && i + 1 < argc) { cli_mem_budget_mb = strtoull(argv[++i], nullptr, 10); }
     }
@@ -264,7 +274,10 @@ int main(int argc, char** argv) {
     if (truncated_by_max_frames) frame_files.resize((size_t)max_frames);
 
     // Offline 100% Vulkan Render Mode (--render <out_dir> --icd <icd_or_loader.so>)
-    if (warmup_cache_only && render_out.empty()) {
+    if (bake_init_snap && save_snap_path.empty()) {
+        save_snap_path = dir + "/init_snapshot.smsn";
+    }
+    if ((warmup_cache_only || (snapshot_only && !save_snap_path.empty())) && render_out.empty()) {
         render_out = "/tmp/smrast_warmup_" + std::to_string((int)getpid());
         warmup_auto_render_dir = true;
     }
@@ -516,57 +529,8 @@ int main(int argc, char** argv) {
                     eng.init_chunk_bind_pipes.end());
             }
         };
-        std::string init_path = dir + "/init.smcl.zst";
-        struct stat st{};
-        if (stat(init_path.c_str(), &st) != 0) init_path = dir + "/init.smcl";
-        size_t rendered = 0;
-        if (stat(init_path.c_str(), &st) == 0) {
-            std::vector<uint8_t> init_pkt;
-            if (!zstd.read_file(init_path, init_pkt) || init_pkt.size() < 16) {
-                fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", init_path.c_str());
-                return 2;
-            }
-            Cursor ic{init_pkt.data(), init_pkt.size(), 0, true};
-            uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
-            if (im != 0x003230494C434D53ull || iv != 2u) {
-                fprintf(stderr, "[smrast_replay] ERROR: bad init.smcl header\n");
-                return 2;
-            }
-            prescan_init_pipes(init_pkt);
-            if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
-                fprintf(stderr, "[smrast_replay] ERROR: failed replaying init.smcl\n");
-                return 2;
-            }
-        }
-        size_t init_ci = 0;
-        for (const auto& icfn : init_chunk_files) {
-            std::vector<uint8_t> ipkt;
-            std::string ipath = dir + "/" + icfn;
-            if (!zstd.read_file(ipath, ipkt) || ipkt.size() < 16) {
-                fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", ipath.c_str());
-                return 2;
-            }
-            Cursor ic{ipkt.data(), ipkt.size(), 0, true};
-            uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
-            if (im != 0x003230494C434D53ull || iv != 2u) {
-                fprintf(stderr, "[smrast_replay] ERROR: bad header in %s\n", ipath.c_str());
-                return 2;
-            }
-            prescan_init_pipes(ipkt);
-            if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
-                fprintf(stderr, "[smrast_replay] ERROR: failed replaying %s\n", ipath.c_str());
-                return 2;
-            }
-            init_ci++;
-            if (init_ci == 1 || (init_ci % 10u) == 0u || init_ci == init_chunk_files.size()) {
-                printf("[smrast_replay --init] chunk %zu/%zu (%s): mq=%llu pending_reord=%zu unres=%zu\n",
-                       init_ci, init_chunk_files.size(), icfn.c_str(),
-                       (unsigned long long)eng.stat_mq_submits, eng.mq_reorderer.pending_count(), eng.dag_tracker.unresolved_count());
-                fflush(stdout);
-            }
-        }
-        // R3-17: Compute real content SHA-256 over init packets (+ first frame header if init absent)
-        // so checkpoints are cryptographically bound to the exact trace content (not just a directory path!).
+        // R3-17: Compute real content SHA-256 over init packets (+ first frame header) BEFORE init replay
+        // so both full init snapshots (SMSN01) and GOP checkpoints (SMCK01) verify trace identity fail-closed!
         {
             std::string fp_acc;
             auto hash_file_into = [&](const std::string& p) {
@@ -590,16 +554,148 @@ int main(int argc, char** argv) {
             eng.trace_content_sha256 = smrast::common::sha256_hex(
                 smrast::common::sha256_bytes(reinterpret_cast<const uint8_t*>(fp_acc.data()), fp_acc.size()));
         }
+
+        // If --load-checkpoint points to a full SMSN01 snapshot, route it seamlessly to snapshot restore!
+        if (load_snap_path.empty() && !load_ckpt_path.empty() && smrast::replay::is_replay_snapshot_file(load_ckpt_path)) {
+            load_snap_path = load_ckpt_path;
+            load_ckpt_path.clear();
+        }
+        // If --save-checkpoint is used at the init boundary (no --checkpoint-frame or frame 0), save full SMSN01 snapshot!
+        if (save_snap_path.empty() && !save_ckpt_path.empty() && (ckpt_frame_id == UINT64_MAX || ckpt_frame_id == 0ull)) {
+            save_snap_path = save_ckpt_path;
+            save_ckpt_path.clear();
+        }
+
+        size_t rendered = 0;
+        uint64_t ckpt_skip_until_fid = UINT64_MAX;
+        bool restored_from_snapshot = false;
+
+        // Auto-detect validated <dir>/init_snapshot.smsn when no explicit snapshot/checkpoint override is set
+        if (load_snap_path.empty() && load_ckpt_path.empty() && save_snap_path.empty() &&
+            save_ckpt_path.empty() && !no_snapshot) {
+            const std::string auto_snap = dir + "/init_snapshot.smsn";
+            struct stat ast{};
+            if (stat(auto_snap.c_str(), &ast) == 0 && smrast::replay::is_replay_snapshot_file(auto_snap)) {
+                smrast::replay::SnapshotHeader ahdr{};
+                std::string aerr;
+                const std::string cur_icd = eng.caps.is_sw_icd ? "sw" : "hw";
+                const bool hdr_ok = smrast::replay::inspect_replay_snapshot_header(auto_snap, ahdr, &aerr) &&
+                    (ahdr.trace_digest_sha256 == eng.trace_content_sha256) &&
+                    (ahdr.icd_kind == cur_icd) &&
+                    (ahdr.device_uuid_hex == eng.device_uuid_hex) &&
+                    (ahdr.driver_version_str == eng.driver_version_str && ahdr.driver_version == eng.driver_version);
+                if (hdr_ok) {
+                    if (smrast::replay::verify_replay_snapshot_file(auto_snap, ahdr, &aerr)) {
+                        uint64_t sfid = 0ull;
+                        if (!eng.restore_init_snapshot(auto_snap, pool_dir, zstd, sfid, &aerr)) {
+                            fprintf(stderr, "[smrast_replay --snapshot] ERROR: auto snapshot restore failed (%s): %s\n",
+                                    auto_snap.c_str(), aerr.c_str());
+                            return 3;
+                        }
+                        restored_from_snapshot = true;
+                        if (sfid > 0ull) ckpt_skip_until_fid = sfid;
+                        printf("[smrast_replay --snapshot] Auto-loaded validated init snapshot %s\n", auto_snap.c_str());
+                    } else {
+                        fprintf(stderr, "[smrast_replay --snapshot] WARN: ignoring corrupt auto snapshot %s (%s); falling back to full init replay\n",
+                                auto_snap.c_str(), aerr.c_str());
+                        if (eng.strict_replay) return 3;
+                    }
+                } else {
+                    fprintf(stderr, "[smrast_replay --snapshot] WARN: ignoring incompatible auto snapshot %s (%s); falling back to full init replay\n",
+                            auto_snap.c_str(), aerr.empty() ? "trace/device/driver mismatch" : aerr.c_str());
+                }
+            }
+        }
+
+        if (!load_snap_path.empty()) {
+            std::string serr;
+            uint64_t sfid = 0ull;
+            if (!eng.restore_init_snapshot(load_snap_path, pool_dir, zstd, sfid, &serr)) {
+                fprintf(stderr, "[smrast_replay] ERROR: --load-snapshot %s failed: %s\n",
+                        load_snap_path.c_str(), serr.c_str());
+                return 3;
+            }
+            restored_from_snapshot = true;
+            if (sfid > 0ull) ckpt_skip_until_fid = sfid;
+        }
+
+        if (!restored_from_snapshot) {
+            if (!save_snap_path.empty()) {
+                eng.snapshot_recording = true;
+            }
+            std::string init_path = dir + "/init.smcl.zst";
+            struct stat st{};
+            if (stat(init_path.c_str(), &st) != 0) init_path = dir + "/init.smcl";
+            if (stat(init_path.c_str(), &st) == 0) {
+                std::vector<uint8_t> init_pkt;
+                if (!zstd.read_file(init_path, init_pkt) || init_pkt.size() < 16) {
+                    fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", init_path.c_str());
+                    return 2;
+                }
+                Cursor ic{init_pkt.data(), init_pkt.size(), 0, true};
+                uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+                if (im != 0x003230494C434D53ull || iv != 2u) {
+                    fprintf(stderr, "[smrast_replay] ERROR: bad init.smcl header\n");
+                    return 2;
+                }
+                prescan_init_pipes(init_pkt);
+                if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
+                    fprintf(stderr, "[smrast_replay] ERROR: failed replaying init.smcl\n");
+                    return 2;
+                }
+            }
+            size_t init_ci = 0;
+            for (const auto& icfn : init_chunk_files) {
+                std::vector<uint8_t> ipkt;
+                std::string ipath = dir + "/" + icfn;
+                if (!zstd.read_file(ipath, ipkt) || ipkt.size() < 16) {
+                    fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", ipath.c_str());
+                    return 2;
+                }
+                Cursor ic{ipkt.data(), ipkt.size(), 0, true};
+                uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+                if (im != 0x003230494C434D53ull || iv != 2u) {
+                    fprintf(stderr, "[smrast_replay] ERROR: bad header in %s\n", ipath.c_str());
+                    return 2;
+                }
+                prescan_init_pipes(ipkt);
+                if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
+                    fprintf(stderr, "[smrast_replay] ERROR: failed replaying %s\n", ipath.c_str());
+                    return 2;
+                }
+                init_ci++;
+                if (init_ci == 1 || (init_ci % 10u) == 0u || init_ci == init_chunk_files.size()) {
+                    printf("[smrast_replay --init] chunk %zu/%zu (%s): mq=%llu pending_reord=%zu unres=%zu\n",
+                           init_ci, init_chunk_files.size(), icfn.c_str(),
+                           (unsigned long long)eng.stat_mq_submits, eng.mq_reorderer.pending_count(), eng.dag_tracker.unresolved_count());
+                    fflush(stdout);
+                }
+            }
+        }
         eng.init_chunk_bind_pipes.clear();
         eng.mark_init_phase_complete();
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
         if (eng.resource_plan.tight_budget) (void)malloc_trim(0);
 #endif
-        printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
-               init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
+        printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu, from_snapshot=%d): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
+               init_chunk_files.size(), (int)restored_from_snapshot, eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
         fflush(stdout);
 
-        uint64_t ckpt_skip_until_fid = UINT64_MAX;
+        if (!save_snap_path.empty() && (ckpt_frame_id == UINT64_MAX || ckpt_frame_id == 0ull)) {
+            std::string serr;
+            if (!eng.export_init_snapshot(save_snap_path, 0ull, static_cast<uint32_t>(init_chunk_files.size()), &serr)) {
+                fprintf(stderr, "[smrast_replay] ERROR: --save-snapshot %s failed: %s\n",
+                        save_snap_path.c_str(), serr.c_str());
+                return 3;
+            }
+            eng.snapshot_recording = false;
+            eng.snap_tracker.clear();
+            if (snapshot_only) {
+                eng.save_pcache();
+                return 0;
+            }
+        }
+
         if (!load_ckpt_path.empty()) {
             std::string lerr;
             uint64_t cfid = 0u;
@@ -796,6 +892,17 @@ int main(int argc, char** argv) {
             if (eng.device_lost) {
                 fprintf(stderr, "[smrast_replay] ABORTING: VK_ERROR_DEVICE_LOST at fid=%llu\n", (unsigned long long)fid);
                 break;
+            }
+            if (!save_snap_path.empty() && ckpt_frame_id != UINT64_MAX && ckpt_frame_id > 0ull && fid == ckpt_frame_id) {
+                std::string serr;
+                if (!eng.export_init_snapshot(save_snap_path, fid, static_cast<uint32_t>(init_chunk_files.size()), &serr)) {
+                    fprintf(stderr, "[smrast_replay] ERROR: --save-snapshot %s at fid=%llu failed: %s\n",
+                            save_snap_path.c_str(), (unsigned long long)fid, serr.c_str());
+                    return 3;
+                }
+                eng.snapshot_recording = false;
+                eng.snap_tracker.clear();
+                if (snapshot_only) { break; }
             }
             if (!save_ckpt_path.empty() && fid == ckpt_frame_id) {
                 std::string cerr;

@@ -31,6 +31,7 @@
 #include "smrast/replay/replay_vvl_helpers.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
+#include "smrast/replay/snapshot.h"
 #include "smrast/replay/ds_rename.h"
 #include "smrast/replay/upload_merge.h"
 #include <cstdio>
@@ -1485,6 +1486,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         bool can_xfer_dst = false;
         uint32_t w = 0;
         uint32_t h = 0;
+        uint32_t d = 1;
         uint32_t samples = 1;
         bool is_swapchain = false;
         bool can_xfer_src = false;
@@ -1492,6 +1494,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t orig_flags = 0;
         uint32_t write_ops = 0; // bit0=CpyBufToImg, 1=CpyImg, 2=Blit, 3=Resolve, 4=RT, 5=StorageImg, 6=ClearCol, 7=Sparse, 8=HostMem
         uint32_t last_fail_reason = 0; // 1=fmt_unsupported, 2=no_cpu_buf, 3=oob, 4=hash0
+        VkImageType image_type = VK_IMAGE_TYPE_2D;
+        VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+        bool can_sample = false;
     };
     std::unordered_map<uint64_t, ImgMeta> img_metas;
     inline void cow_sync_img_meta(uint64_t iid, const ImgMeta& m) {
@@ -1518,6 +1523,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         int32_t dep_idx = -1;
     };
     std::unordered_map<uint64_t, RpMeta> rp_metas;
+    std::unordered_map<uint64_t, std::vector<VkImageLayout>> rp_final_layouts;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> fb_att_views;
+    std::unordered_map<uint64_t, bool> sem_is_timeline;
+    std::unordered_map<uint64_t, bool> buf_can_xfer_src;
+    std::unordered_map<VkImage, std::pair<uint32_t, uint32_t>> live_img_dims;
     struct FbMeta {
         uint32_t w = 0;
         uint32_t h = 0;
@@ -1549,8 +1559,57 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkPipeline> pipes;
     std::unordered_map<uint64_t, VkSampleCountFlagBits> pipe_dyn_samples;
     std::unordered_map<uint64_t, VkDescriptorSet> dss;
+    struct QueryPoolMeta {
+        VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
+        uint32_t count = 0u;
+        VkQueryPipelineStatisticFlags pstats = 0u;
+    };
+    struct SnapQueryPoolSaved {
+        uint32_t vals_per_slot = 0u;
+        std::unordered_map<uint32_t, uint32_t> slot_to_idx;
+        std::vector<uint64_t> values;
+    };
     std::unordered_map<uint64_t, VkQueryPool> qpools;
+    std::unordered_map<uint64_t, QueryPoolMeta> qpool_metas;
     smrast::replay::QueryPoolDirtyTracker qpool_dirty;
+    std::unordered_map<uint64_t, std::unordered_set<uint32_t>> snap_qpool_deferred_reset;
+    std::unordered_map<uint64_t, SnapQueryPoolSaved> snap_qpool_avail;
+    inline void clear_snap_qpool_slots(uint64_t qid, uint32_t first, uint32_t count) {
+        if (__builtin_expect(snap_qpool_avail.empty(), 1)) return;
+        auto it = snap_qpool_avail.find(qid);
+        if (it == snap_qpool_avail.end()) return;
+        if (first == 0u && count == UINT32_MAX) {
+            snap_qpool_avail.erase(it);
+            return;
+        }
+        const uint64_t end = static_cast<uint64_t>(first) + static_cast<uint64_t>(count);
+        auto& m = it->second.slot_to_idx;
+        if (count <= 64u) {
+            for (uint32_t k = 0u; k < count; ++k) m.erase(first + k);
+        } else {
+            for (auto sit = m.begin(); sit != m.end(); ) {
+                if (sit->first >= first && static_cast<uint64_t>(sit->first) < end) sit = m.erase(sit);
+                else ++sit;
+            }
+        }
+        if (m.empty()) snap_qpool_avail.erase(it);
+    }
+    inline void clear_snap_qpool_deferred(uint64_t qid, uint32_t first, uint32_t count) {
+        if (__builtin_expect(snap_qpool_deferred_reset.empty(), 1)) return;
+        auto it = snap_qpool_deferred_reset.find(qid);
+        if (it == snap_qpool_deferred_reset.end()) return;
+        const uint64_t end = static_cast<uint64_t>(first) + static_cast<uint64_t>(count);
+        auto& s = it->second;
+        if (count <= 64u) {
+            for (uint32_t k = 0u; k < count; ++k) s.erase(first + k);
+        } else {
+            for (auto sit = s.begin(); sit != s.end(); ) {
+                if (*sit >= first && static_cast<uint64_t>(*sit) < end) sit = s.erase(sit);
+                else ++sit;
+            }
+        }
+        if (s.empty()) snap_qpool_deferred_reset.erase(it);
+    }
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> asses;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
@@ -1604,12 +1663,22 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     smrast::replay::ImageLayoutTracker layout_tracker;
     void set_img_layout_range(VkImage im, const VkImageSubresourceRange& r, VkImageLayout nl) {
         check_present_img_rb_wait(im);
-        layout_tracker.set_range(im, r, nl);
+        auto dit = live_img_dims.find(im);
+        if (dit != live_img_dims.end()) {
+            VkImageSubresourceRange adj = r;
+            if (dit->second.second == 1u) {
+                adj.baseArrayLayer = 0u;
+                adj.layerCount = 1u;
+            }
+            layout_tracker.set_range(im, adj, nl, dit->second.first, dit->second.second);
+        } else {
+            layout_tracker.set_range(im, r, nl);
+        }
     }
     VkImageLayout get_img_layout_subres(VkImage im, uint32_t mip, uint32_t layer, VkImageLayout fallback) const {
         return layout_tracker.get_subres(im, mip, layer, fallback);
     }
-    void erase_img_layouts(VkImage im) { layout_tracker.erase(im); }
+    void erase_img_layouts(VkImage im) { layout_tracker.erase(im); live_img_dims.erase(im); }
 
     void register_bda(uint64_t rec_bda, uint64_t sz, uint64_t live_bda) {
         bda_reloc.register_bda(rec_bda, sz, live_bda);
@@ -2220,6 +2289,19 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool export_gop_checkpoint(const std::string& path, uint64_t fid, std::string* err_out = nullptr);
     bool restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out = nullptr,
                                 bool allow_partial_checkpoint = false);
+
+    // Full GPU & Vulkan-object Init-Prefix Snapshot ("SMSN01")
+    bool snapshot_recording = false;
+    bool restoring_snapshot = false;
+    SnapshotObjectTracker snap_tracker;
+    std::unordered_map<uint64_t, SnapBdaVerifyEntry> snap_buf_bda_recs;
+    std::unordered_map<uint64_t, SnapBdaVerifyEntry> snap_as_bda_recs;
+    std::unordered_set<uint64_t> snap_as_built_ids;
+    std::string snap_unsupported_reason;
+    bool export_init_snapshot(const std::string& path, uint64_t fid, uint32_t init_chunk_count,
+                              std::string* err_out = nullptr);
+    bool restore_init_snapshot(const std::string& path, const std::string& pool_dir, const ZstdDec& zstd,
+                               uint64_t& out_fid, std::string* err_out = nullptr);
 };
 
 } // namespace smrast::replay

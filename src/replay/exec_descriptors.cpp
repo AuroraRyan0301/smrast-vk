@@ -7,6 +7,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
     switch (op) {
     case SMCL_OP_ALLOC_DS:
     case SMCL_OP_ALLOC_DS_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t dsid = c.u64(), dslid = c.u64();
         uint32_t var_cnt = (op == SMCL_OP_ALLOC_DS_V2) ? c.u32() : 0u;
         if (!sync_mode) {
@@ -69,6 +70,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 ds_recycler.track_live(dsid, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ds)), dslid);
             }
             if (!sync_mode && ds_rename_enabled()) ds_renamer.on_alloc(dsid, dslid, var_cnt);
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::DescriptorSet, dsid, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Dsl, dslid}});
+                snap_tracker.clear_ds(dsid);
+            }
         }
         break;
     }
@@ -180,6 +185,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     uint64_t r_b = c.u64();
                     VkBuffer lb = r_b ? lookup(bufs, r_b) : VK_NULL_HANDLE;
                     uint64_t bo = c.u64(), br = c.u64();
+                    if (__builtin_expect(snapshot_recording && last_w_ds != VK_NULL_HANDLE, 0)) {
+                        snap_tracker.record_ds_write(dsid, b, ae + k, {1u, dt, r_b, bo, br});
+                    }
                     if (db_vec) {
                         (*db_vec)[(size_t)ae + k] = {r_b, bo, br};
                         if (sync_taint_b) taint_sync_buf_slot(ae + k, (*db_vec)[(size_t)ae + k]);
@@ -208,6 +216,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     VkSampler ls = r_s ? lookup(samps, r_s) : VK_NULL_HANDLE;
                     VkImageView lv = r_v ? lookup(views, r_v) : VK_NULL_HANDLE;
                     VkImageLayout lay = (VkImageLayout)c.u32();
+                    if (__builtin_expect(snapshot_recording && last_w_ds != VK_NULL_HANDLE, 0)) {
+                        snap_tracker.record_ds_write(dsid, b, ae + k, {2u, dt, r_s, r_v, (uint64_t)(uint32_t)lay});
+                    }
                     if (asset_tag_active && r_v &&
                         (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
                          (lay == VK_IMAGE_LAYOUT_GENERAL && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER))) {
@@ -249,6 +260,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 scratch_tvs.resize(ref_off + dc);
                 for (uint32_t k = 0; k < dc; ++k) {
                     uint64_t r_bv = c.u64();
+                    if (__builtin_expect(snapshot_recording && last_w_ds != VK_NULL_HANDLE, 0)) {
+                        snap_tracker.record_ds_write(dsid, b, ae + k, {3u, dt, r_bv, 0ull, 0ull});
+                    }
                     VkBufferView lbv = r_bv ? lookup(bviews, r_bv) : VK_NULL_HANDLE;
                     if (r_bv && !lbv) stat_missing_handle++;
                     scratch_tvs[ref_off + k] = lbv ? lbv : ((r_bv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_bview);
@@ -267,6 +281,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 bool any_valid = false;
                 for (uint32_t k = 0; k < dc; ++k) {
                     uint64_t r_as = c.u64();
+                    if (__builtin_expect(snapshot_recording && last_w_ds != VK_NULL_HANDLE, 0)) {
+                        snap_tracker.record_ds_write(dsid, b, ae + k, {4u, dt, r_as, 0ull, 0ull});
+                    }
                     VkAccelerationStructureKHR las = r_as ? lookup(asses, r_as) : VK_NULL_HANDLE;
                     scratch_as[as_off + k] = las;
                     if (las) any_valid = true;
@@ -279,6 +296,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
 #else
                 c.bytes(dc * 8u);
 #endif
+            } else if (__builtin_expect(snapshot_recording, 0)) {
+                if (snap_unsupported_reason.empty()) {
+                    snap_unsupported_reason = "unsupported UPDATE_DS descriptor kind=" + std::to_string((unsigned)kind);
+                }
             }
             if (w.dstSet && dc > 0 && has_payload) {
                 scratch_ws.push_back(w);
@@ -555,6 +576,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     }
                 }
                 if (!compat_ds_cache.empty()) compat_ds_cache.erase(dst_id);
+                if (__builtin_expect(snapshot_recording, 0)) {
+                    snap_tracker.record_ds_copy(src_id, cp.srcBinding, cp.srcArrayElement,
+                                                dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount);
+                }
                 scratch_cps.push_back(cp);
                 scratch_cp_dst_dsids.push_back(dst_id);
             }

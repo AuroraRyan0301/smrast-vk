@@ -29,7 +29,7 @@ SYNC_SRCS    := src/sync/sync_graph.cpp src/sync/runtime_scheduler.cpp src/sync/
 SPIRV_SRCS   := src/spirv/parser.cpp src/spirv/parser_wave.cpp src/spirv/parser_analysis.cpp src/spirv/asset_mrt_pass.cpp src/spirv/taint_bda_pass.cpp src/spirv/glsl_rewriter.cpp src/smrast_config.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp
 TAP_SRCS     := src/tap/visibility_provider.cpp src/tap/async_writer.cpp src/tap/output_pipeline.cpp src/tap/exr_writer.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/asset/smas02_reader.cpp src/asset/resolver_context.cpp
 CAPTURE_SRCS := src/capture/dirty_backends.cpp src/capture/frame_encoder.cpp src/capture/calllog_state.cpp src/capture/calllog_resources.cpp src/capture/calllog_submit.cpp
-REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/checkpoint.cpp src/replay/engine_init.cpp src/replay/engine_sync.cpp src/replay/engine_resources.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/tap_capture.cpp src/replay/tap_passes.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/seccmd_rec_render.cpp src/replay/seccmd_rec_sync_rt.cpp src/replay/exec_resources.cpp src/replay/exec_pipelines.cpp src/replay/exec_descriptors.cpp src/replay/exec_submit.cpp src/replay/stream_executor.cpp src/c_api.cpp
+REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/checkpoint.cpp src/replay/snapshot.cpp src/replay/engine_snapshot.cpp src/replay/engine_init.cpp src/replay/engine_sync.cpp src/replay/engine_resources.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/tap_capture.cpp src/replay/tap_passes.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/seccmd_rec_render.cpp src/replay/seccmd_rec_sync_rt.cpp src/replay/exec_resources.cpp src/replay/exec_pipelines.cpp src/replay/exec_descriptors.cpp src/replay/exec_submit.cpp src/replay/stream_executor.cpp src/c_api.cpp
 
 TRACE_OBJS   := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(TRACE_SRCS))
 SYNC_OBJS    := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SYNC_SRCS))
@@ -157,6 +157,36 @@ $(BUILD_DIR)/smrast_scatter_copy_spv.h: shaders/smrast_scatter_copy.comp | $(BUI
 
 $(BUILD_DIR)/replay/engine_sync.o: $(BUILD_DIR)/smrast_scatter_copy_spv.h
 
+SNAP_MSAA_SHADERS := \
+	shaders/snapshot/snap_fs_tri.vert \
+	shaders/snapshot/snap_msaa_to_1x_color_f.frag \
+	shaders/snapshot/snap_msaa_to_1x_color_u.frag \
+	shaders/snapshot/snap_msaa_to_1x_color_i.frag \
+	shaders/snapshot/snap_msaa_to_1x_depth.frag \
+	shaders/snapshot/snap_1x_to_msaa_color_f.frag \
+	shaders/snapshot/snap_1x_to_msaa_color_u.frag \
+	shaders/snapshot/snap_1x_to_msaa_color_i.frag \
+	shaders/snapshot/snap_1x_to_msaa_depth.frag \
+	shaders/snapshot/snap_1x_to_msaa_stencil.frag
+
+$(BUILD_DIR)/smrast_snap_msaa_spv.h: $(SNAP_MSAA_SHADERS) | $(BUILD_DIR)
+	@rm -f $@.tmp
+	@printf '#pragma once\n#include <cstdint>\n' > $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnapFsTriVert shaders/snapshot/snap_fs_tri.vert -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnapMsaaTo1xColorF shaders/snapshot/snap_msaa_to_1x_color_f.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnapMsaaTo1xColorU shaders/snapshot/snap_msaa_to_1x_color_u.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnapMsaaTo1xColorI shaders/snapshot/snap_msaa_to_1x_color_i.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnapMsaaTo1xDepth shaders/snapshot/snap_msaa_to_1x_depth.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnap1xToMsaaColorF shaders/snapshot/snap_1x_to_msaa_color_f.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnap1xToMsaaColorU shaders/snapshot/snap_1x_to_msaa_color_u.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnap1xToMsaaColorI shaders/snapshot/snap_1x_to_msaa_color_i.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnap1xToMsaaDepth shaders/snapshot/snap_1x_to_msaa_depth.frag -o $@.part && cat $@.part >> $@.tmp
+	@$(GLSLANG) --target-env vulkan1.2 -V --vn kSnap1xToMsaaStencil shaders/snapshot/snap_1x_to_msaa_stencil.frag -o $@.part && cat $@.part >> $@.tmp
+	@rm -f $@.part
+	@mv -f $@.tmp $@
+
+$(BUILD_DIR)/replay/engine_snapshot.o: $(BUILD_DIR)/smrast_snap_msaa_spv.h
+
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 	@if [ -n "$(SPIRV_OPT)" ]; then $(SPIRV_OPT) -O $@ -o $@; fi
@@ -240,8 +270,8 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp src/icd/ring_allocator.cpp src/icd/barrier_tracker.cpp $(SPIRV_SRCS) src/smrast_batch_plan.cpp $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS) $(CAPTURE_SRCS) src/replay/checkpoint.cpp src/replay/zstd_pool.cpp src/c_api.cpp
-UNIT_HDRS := include/smrast/icd/ring_allocator.h include/smrast/icd/barrier_tracker.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/sync/retirement_queue.h include/smrast/trace/trace_scanner.h include/smrast/trace/wire_decoder.h include/smrast/trace/frame_ir.h include/smrast/common/checked_math.h include/smrast/common/cache_key.h $(ABI_SHA_HDR) include/smrast/common/host_quota.h include/smrast/common/ts_interval.h include/smrast/tap/visibility_provider.h include/smrast/tap/async_writer.h include/smrast/tap/exr_writer.h include/smrast/tap/output_pipeline.h include/smrast/asset/smas02_reader.h include/smrast/replay/resource_version.h include/smrast/replay/bda_relocator.h include/smrast/replay/image_layout_tracker.h include/smrast/replay/ds_rename.h include/smrast/replay/dump_frames.h include/smrast/replay/upload_merge.h include/smrast/replay/replay_vvl_helpers.h include/smrast/spirv/glsl_rewriter.h include/smrast/c_api.h include/smrast/capture/calllog_internal.h tests/doctest.h
+UNIT_SRCS := tests/test_unit.cpp src/icd/ring_allocator.cpp src/icd/barrier_tracker.cpp $(SPIRV_SRCS) src/smrast_batch_plan.cpp $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS) $(CAPTURE_SRCS) src/replay/checkpoint.cpp src/replay/snapshot.cpp src/replay/zstd_pool.cpp src/c_api.cpp
+UNIT_HDRS := include/smrast/icd/ring_allocator.h include/smrast/icd/barrier_tracker.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/sync/retirement_queue.h include/smrast/trace/trace_scanner.h include/smrast/trace/wire_decoder.h include/smrast/trace/frame_ir.h include/smrast/common/checked_math.h include/smrast/common/cache_key.h $(ABI_SHA_HDR) include/smrast/common/host_quota.h include/smrast/common/ts_interval.h include/smrast/tap/visibility_provider.h include/smrast/tap/async_writer.h include/smrast/tap/exr_writer.h include/smrast/tap/output_pipeline.h include/smrast/asset/smas02_reader.h include/smrast/replay/resource_version.h include/smrast/replay/bda_relocator.h include/smrast/replay/image_layout_tracker.h include/smrast/replay/snapshot.h include/smrast/replay/ds_rename.h include/smrast/replay/dump_frames.h include/smrast/replay/upload_merge.h include/smrast/replay/replay_vvl_helpers.h include/smrast/spirv/glsl_rewriter.h include/smrast/c_api.h include/smrast/capture/calllog_internal.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread

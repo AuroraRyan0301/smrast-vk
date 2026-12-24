@@ -190,6 +190,15 @@ void PendingMqReorderQueue::on_create_semaphore(uint64_t sem_id, bool is_timelin
     else submitted_bin_[sem_id] = 0u;
 }
 
+uint32_t PendingMqReorderQueue::binary_token_count(uint64_t sem_id) const noexcept {
+    auto it = submitted_bin_.find(sem_id);
+    return (it != submitted_bin_.end()) ? it->second : 0u;
+}
+
+void PendingMqReorderQueue::set_binary_tokens(uint64_t sem_id, uint32_t tokens) {
+    submitted_bin_[sem_id] = tokens;
+}
+
 bool PendingMqReorderQueue::waits_satisfied_now(const std::vector<SmClSemOpV2>& waits) const {
     for (const auto& w : waits) {
         if (w.is_timeline) {

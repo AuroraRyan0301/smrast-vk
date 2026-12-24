@@ -345,6 +345,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             if (qp && r.count > 0u) {
                 CmdResetQueryPool(cb, qp, r.first, r.count);
                 qpool_dirty.mark_clean(r.qid, r.first, r.count);
+                clear_snap_qpool_slots(r.qid, r.first, r.count);
+                if (__builtin_expect(snapshot_recording, 0)) clear_snap_qpool_deferred(r.qid, r.first, r.count);
             }
         }
     }

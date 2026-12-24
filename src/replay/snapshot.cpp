@@ -1,0 +1,1343 @@
+#include "smrast/replay/snapshot.h"
+#include "smrast_calllog.h"
+#include "smrast_asset_index.h"
+
+#include <algorithm>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace smrast::replay {
+
+namespace {
+
+inline void push_u8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
+inline void push_u16(std::vector<uint8_t>& b, uint16_t v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + 2u);
+}
+inline void push_u32(std::vector<uint8_t>& b, uint32_t v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + 4u);
+}
+inline void push_u64(std::vector<uint8_t>& b, uint64_t v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + 8u);
+}
+inline void push_str(std::vector<uint8_t>& b, const std::string& s) {
+    push_u32(b, static_cast<uint32_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+}
+
+struct BufRd {
+    const uint8_t* p = nullptr;
+    size_t n = 0u;
+    size_t off = 0u;
+    bool u8(uint8_t& v) { if (off + 1u > n) return false; v = p[off++]; return true; }
+    bool u16(uint16_t& v) { if (off + 2u > n) return false; std::memcpy(&v, p + off, 2u); off += 2u; return true; }
+    bool u32(uint32_t& v) { if (off + 4u > n) return false; std::memcpy(&v, p + off, 4u); off += 4u; return true; }
+    bool u64(uint64_t& v) { if (off + 8u > n) return false; std::memcpy(&v, p + off, 8u); off += 8u; return true; }
+    bool str(std::string& s, size_t max_len = 65536u) {
+        uint32_t len = 0u;
+        if (!u32(len) || len > max_len || off + len > n) return false;
+        s.assign(reinterpret_cast<const char*>(p + off), len);
+        off += len;
+        return true;
+    }
+};
+
+void encode_header_body(const SnapshotHeader& hdr, std::vector<uint8_t>& b) {
+    b.clear();
+    b.reserve(512u);
+    push_u32(b, hdr.flags);
+    push_u64(b, hdr.frame_id);
+    push_u32(b, hdr.init_chunk_count);
+    push_u8(b, hdr.seen_mq);
+    push_u8(b, hdr.seen_compiled_hint);
+    push_u16(b, hdr.cur_frame_safe_depth);
+    push_str(b, hdr.trace_digest_sha256);
+    push_str(b, hdr.device_uuid_hex);
+    push_str(b, hdr.driver_version_str);
+    push_u32(b, hdr.driver_version);
+    push_str(b, hdr.icd_kind);
+    push_str(b, hdr.gpu_name);
+    push_u32(b, hdr.counts.mems);
+    push_u32(b, hdr.counts.bufs);
+    push_u32(b, hdr.counts.imgs);
+    push_u32(b, hdr.counts.views);
+    push_u32(b, hdr.counts.bviews);
+    push_u32(b, hdr.counts.samps);
+    push_u32(b, hdr.counts.mods);
+    push_u32(b, hdr.counts.dsls);
+    push_u32(b, hdr.counts.pls);
+    push_u32(b, hdr.counts.rps);
+    push_u32(b, hdr.counts.fbs);
+    push_u32(b, hdr.counts.pipes);
+    push_u32(b, hdr.counts.dss);
+    push_u32(b, hdr.counts.qpools);
+    push_u32(b, hdr.counts.sems);
+    push_u32(b, hdr.counts.asses);
+    push_u32(b, hdr.counts.micromaps);
+}
+
+bool decode_header_body(const uint8_t* data, size_t len, SnapshotHeader& out) {
+    BufRd r{data, len, 0u};
+    if (!r.u32(out.flags) ||
+        !r.u64(out.frame_id) ||
+        !r.u32(out.init_chunk_count) ||
+        !r.u8(out.seen_mq) ||
+        !r.u8(out.seen_compiled_hint) ||
+        !r.u16(out.cur_frame_safe_depth) ||
+        !r.str(out.trace_digest_sha256) ||
+        !r.str(out.device_uuid_hex) ||
+        !r.str(out.driver_version_str) ||
+        !r.u32(out.driver_version) ||
+        !r.str(out.icd_kind) ||
+        !r.str(out.gpu_name) ||
+        !r.u32(out.counts.mems) ||
+        !r.u32(out.counts.bufs) ||
+        !r.u32(out.counts.imgs) ||
+        !r.u32(out.counts.views) ||
+        !r.u32(out.counts.bviews) ||
+        !r.u32(out.counts.samps) ||
+        !r.u32(out.counts.mods) ||
+        !r.u32(out.counts.dsls) ||
+        !r.u32(out.counts.pls) ||
+        !r.u32(out.counts.rps) ||
+        !r.u32(out.counts.fbs) ||
+        !r.u32(out.counts.pipes) ||
+        !r.u32(out.counts.dss) ||
+        !r.u32(out.counts.qpools) ||
+        !r.u32(out.counts.sems) ||
+        !r.u32(out.counts.asses) ||
+        !r.u32(out.counts.micromaps)) {
+        return false;
+    }
+    return r.off == len;
+}
+
+} // namespace
+
+bool snap_vk_query_values_per_slot(VkQueryType qtype, VkQueryPipelineStatisticFlags pstats, uint32_t& out_vals) noexcept {
+    switch (qtype) {
+        case VK_QUERY_TYPE_OCCLUSION:
+        case VK_QUERY_TYPE_TIMESTAMP:
+            out_vals = 1u;
+            return true;
+        case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+            out_vals = static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(pstats)));
+            return true;
+#ifdef VK_EXT_transform_feedback
+        case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+            out_vals = 2u;
+            return true;
+#endif
+#ifdef VK_EXT_primitives_generated_query
+        case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+            out_vals = 1u;
+            return true;
+#endif
+#ifdef VK_EXT_mesh_shader
+        case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+            out_vals = 1u;
+            return true;
+#endif
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+        case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+        case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+        case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+            out_vals = 1u;
+            return true;
+#endif
+        default:
+            out_vals = 0u;
+            return false;
+    }
+}
+
+void snap_format_query_result(const uint64_t* vals, uint32_t vals_per_slot,
+                              VkQueryResultFlags flags, std::vector<uint8_t>& out_bytes) {
+    const bool is64 = (flags & VK_QUERY_RESULT_64_BIT) != 0u;
+    const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0u;
+    const size_t elem_sz = is64 ? 8u : 4u;
+    const size_t total_elems = static_cast<size_t>(vals_per_slot) + (with_avail ? 1u : 0u);
+    const size_t base = out_bytes.size();
+    out_bytes.resize(base + total_elems * elem_sz);
+    uint8_t* dst = out_bytes.data() + base;
+    for (uint32_t i = 0u; i < vals_per_slot; ++i) {
+        if (is64) {
+            const uint64_t v = vals[i];
+            std::memcpy(dst, &v, 8u);
+            dst += 8u;
+        } else {
+            const uint32_t v = static_cast<uint32_t>(vals[i]);
+            std::memcpy(dst, &v, 4u);
+            dst += 4u;
+        }
+    }
+    if (with_avail) {
+        if (is64) {
+            const uint64_t av = 1ull;
+            std::memcpy(dst, &av, 8u);
+        } else {
+            const uint32_t av = 1u;
+            std::memcpy(dst, &av, 4u);
+        }
+    }
+}
+
+bool snap_is_all_zero(const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0u) return true;
+    size_t i = 0u;
+    while (i + 32u <= len) {
+        uint64_t a, b, c, d;
+        std::memcpy(&a, data + i, 8u);
+        std::memcpy(&b, data + i + 8u, 8u);
+        std::memcpy(&c, data + i + 16u, 8u);
+        std::memcpy(&d, data + i + 24u, 8u);
+        if ((a | b | c | d) != 0ull) return false;
+        i += 32u;
+    }
+    while (i + 8u <= len) {
+        uint64_t a;
+        std::memcpy(&a, data + i, 8u);
+        if (a != 0ull) return false;
+        i += 8u;
+    }
+    while (i < len) {
+        if (data[i++] != 0u) return false;
+    }
+    return true;
+}
+
+bool snap_vk_format_aspect_info(VkFormat fmt, SnapFormatAspectInfo& out) noexcept {
+    out = SnapFormatAspectInfo{};
+    const uint32_t f = static_cast<uint32_t>(fmt);
+    // Depth / Stencil formats (Vulkan 1.3 spec copy aspect byte sizes)
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+            out.aspect_count = 1u;
+            out.aspects[0] = VK_IMAGE_ASPECT_DEPTH_BIT;
+            out.block_w[0] = 1u; out.block_h[0] = 1u; out.block_bytes[0] = 2u;
+            out.is_depth_stencil = true;
+            return true;
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+            out.aspect_count = 1u;
+            out.aspects[0] = VK_IMAGE_ASPECT_DEPTH_BIT;
+            out.block_w[0] = 1u; out.block_h[0] = 1u; out.block_bytes[0] = 4u;
+            out.is_depth_stencil = true;
+            return true;
+        case VK_FORMAT_S8_UINT:
+            out.aspect_count = 1u;
+            out.aspects[0] = VK_IMAGE_ASPECT_STENCIL_BIT;
+            out.block_w[0] = 1u; out.block_h[0] = 1u; out.block_bytes[0] = 1u;
+            out.is_depth_stencil = true;
+            return true;
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+            out.aspect_count = 2u;
+            out.aspects[0] = VK_IMAGE_ASPECT_DEPTH_BIT;
+            out.block_w[0] = 1u; out.block_h[0] = 1u; out.block_bytes[0] = 2u;
+            out.aspects[1] = VK_IMAGE_ASPECT_STENCIL_BIT;
+            out.block_w[1] = 1u; out.block_h[1] = 1u; out.block_bytes[1] = 1u;
+            out.is_depth_stencil = true;
+            return true;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            out.aspect_count = 2u;
+            out.aspects[0] = VK_IMAGE_ASPECT_DEPTH_BIT;
+            out.block_w[0] = 1u; out.block_h[0] = 1u; out.block_bytes[0] = 4u;
+            out.aspects[1] = VK_IMAGE_ASPECT_STENCIL_BIT;
+            out.block_w[1] = 1u; out.block_h[1] = 1u; out.block_bytes[1] = 1u;
+            out.is_depth_stencil = true;
+            return true;
+        default:
+            break;
+    }
+
+    // Standard color / BCn formats via shared table
+    uint32_t bw = 0u, bh = 0u, bb = 0u;
+    if (sm_asset_vk_format_block_info(f, bw, bh, bb)) {
+        out.aspect_count = 1u;
+        out.aspects[0] = VK_IMAGE_ASPECT_COLOR_BIT;
+        out.block_w[0] = bw; out.block_h[0] = bh; out.block_bytes[0] = bb;
+        out.is_compressed = (bw > 1u || bh > 1u);
+        return true;
+    }
+
+    // Additional uncompressed / packed / ETC2 / ASTC Vulkan 1.3 color formats
+    auto set_color = [&](uint32_t w, uint32_t h, uint32_t bytes, bool comp) -> bool {
+        out.aspect_count = 1u;
+        out.aspects[0] = VK_IMAGE_ASPECT_COLOR_BIT;
+        out.block_w[0] = w; out.block_h[0] = h; out.block_bytes[0] = bytes;
+        out.is_compressed = comp;
+        return true;
+    };
+    switch (f) {
+        case 1u: return set_color(1u, 1u, 1u, false); // R4G4_UNORM_PACK8
+        case 23u: case 24u: case 25u: case 26u: case 27u: case 28u: case 29u: // R8G8B8_*
+        case 30u: case 31u: case 32u: case 33u: case 34u: case 35u: case 36u: // B8G8R8_*
+            return set_color(1u, 1u, 3u, false);
+        case 84u: case 85u: case 86u: case 87u: case 88u: case 89u: case 90u: // R16G16B16_*
+            return set_color(1u, 1u, 6u, false);
+        case 104u: case 105u: case 106u: // R32G32B32_*
+            return set_color(1u, 1u, 12u, false);
+        case 113u: case 114u: case 115u: // R64G64_*
+            return set_color(1u, 1u, 16u, false);
+        case 116u: case 117u: case 118u: // R64G64B64_*
+            return set_color(1u, 1u, 24u, false);
+        case 119u: case 120u: case 121u: // R64G64B64A64_*
+            return set_color(1u, 1u, 32u, false);
+        case 1000470001u: // VK_FORMAT_A8_UNORM_KHR (maintenance5)
+            return set_color(1u, 1u, 1u, false);
+        case 1000340000u: case 1000340001u: // A4R4G4B4 / A4B4G4R4_UNORM_PACK16_EXT
+        case 1000470000u:                   // VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR (maintenance5)
+        case 1000156007u: case 1000156017u: // R10X6_UNORM_PACK16 / R12X4_UNORM_PACK16
+            return set_color(1u, 1u, 2u, false);
+        case 1000156033u: case 1000156034u: // R10X6G10X6 / R12X4G12X4
+            return set_color(1u, 1u, 4u, false);
+        case 1000156035u: case 1000156036u: // R10X6G10X6B10X6A10X6 / R12X4G12X4B12X4A12X4
+            return set_color(1u, 1u, 8u, false);
+        case 1000066000u: return set_color(4u, 4u, 16u, true);  // ASTC_4x4_SFLOAT_BLOCK
+        case 1000066001u: return set_color(5u, 4u, 16u, true);
+        case 1000066002u: return set_color(5u, 5u, 16u, true);
+        case 1000066003u: return set_color(6u, 5u, 16u, true);
+        case 1000066004u: return set_color(6u, 6u, 16u, true);
+        case 1000066005u: return set_color(8u, 5u, 16u, true);
+        case 1000066006u: return set_color(8u, 6u, 16u, true);
+        case 1000066007u: return set_color(8u, 8u, 16u, true);
+        case 1000066008u: return set_color(10u, 5u, 16u, true);
+        case 1000066009u: return set_color(10u, 6u, 16u, true);
+        case 1000066010u: return set_color(10u, 8u, 16u, true);
+        case 1000066011u: return set_color(10u, 10u, 16u, true);
+        case 1000066012u: return set_color(12u, 10u, 16u, true);
+        case 1000066013u: return set_color(12u, 12u, 16u, true);
+        // ETC2 / EAC (4x4)
+        case 147u: case 148u: case 149u: case 150u: case 153u: case 154u:
+            return set_color(4u, 4u, 8u, true);
+        case 151u: case 152u: case 155u: case 156u:
+            return set_color(4u, 4u, 16u, true);
+        // ASTC (16 bytes per block)
+        case 157u: case 158u: return set_color(4u, 4u, 16u, true);
+        case 159u: case 160u: return set_color(5u, 4u, 16u, true);
+        case 161u: case 162u: return set_color(5u, 5u, 16u, true);
+        case 163u: case 164u: return set_color(6u, 5u, 16u, true);
+        case 165u: case 166u: return set_color(6u, 6u, 16u, true);
+        case 167u: case 168u: return set_color(8u, 5u, 16u, true);
+        case 169u: case 170u: return set_color(8u, 6u, 16u, true);
+        case 171u: case 172u: return set_color(8u, 8u, 16u, true);
+        case 173u: case 174u: return set_color(10u, 5u, 16u, true);
+        case 175u: case 176u: return set_color(10u, 6u, 16u, true);
+        case 177u: case 178u: return set_color(10u, 8u, 16u, true);
+        case 179u: case 180u: return set_color(10u, 10u, 16u, true);
+        case 181u: case 182u: return set_color(12u, 10u, 16u, true);
+        case 183u: case 184u: return set_color(12u, 12u, 16u, true);
+        default:
+            return false;
+    }
+}
+
+VkFormat snap_vk_format_srgb_to_unorm(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+        case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
+        case VK_FORMAT_R8G8B8_SRGB: return VK_FORMAT_R8G8B8_UNORM;
+        case VK_FORMAT_B8G8R8_SRGB: return VK_FORMAT_B8G8R8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        default: return fmt;
+    }
+}
+
+SnapMsaaClass snap_vk_format_msaa_class(VkFormat fmt) noexcept {
+    SnapFormatAspectInfo fi{};
+    if (!snap_vk_format_aspect_info(fmt, fi) || fi.is_compressed) return SnapMsaaClass::Unsupported;
+    if (fi.is_depth_stencil) {
+        if (fi.aspect_count == 2u) return SnapMsaaClass::DepthStencil;
+        if (fi.aspects[0] == VK_IMAGE_ASPECT_DEPTH_BIT) return SnapMsaaClass::DepthOnly;
+        if (fi.aspects[0] == VK_IMAGE_ASPECT_STENCIL_BIT) return SnapMsaaClass::StencilOnly;
+        return SnapMsaaClass::Unsupported;
+    }
+    switch (fmt) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_B8G8R8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+            return SnapMsaaClass::ColorUint;
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_B8G8R8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_B8G8R8A8_SINT: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_SINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+            return SnapMsaaClass::ColorSint;
+        default:
+            return SnapMsaaClass::ColorFloat;
+    }
+}
+
+bool snap_calc_subres_bytes(uint32_t w, uint32_t h, uint32_t d,
+                            uint32_t bw, uint32_t bh, uint32_t bbytes,
+                            uint64_t& out_bytes) noexcept {
+    if (w == 0u || h == 0u || d == 0u || bw == 0u || bh == 0u || bbytes == 0u) return false;
+    const uint64_t bx = (static_cast<uint64_t>(w) + bw - 1ull) / bw;
+    const uint64_t by = (static_cast<uint64_t>(h) + bh - 1ull) / bh;
+    uint64_t t1 = 0ull, t2 = 0ull, t3 = 0ull;
+    if (!smrast::common::checked_mul_u64(bx, by, t1)) return false;
+    if (!smrast::common::checked_mul_u64(t1, static_cast<uint64_t>(d), t2)) return false;
+    if (!smrast::common::checked_mul_u64(t2, static_cast<uint64_t>(bbytes), t3)) return false;
+    out_bytes = t3;
+    return true;
+}
+
+// ============================================================================
+// SnapshotObjectTracker
+// ============================================================================
+
+void SnapshotObjectTracker::clear() {
+    next_seq_ = 1ull;
+    nodes_.clear();
+    for (auto& m : live_) m.clear();
+    sparse_buf_binds_.clear();
+    sparse_img_opaque_binds_.clear();
+    sparse_img_tile_binds_.clear();
+    ds_slots_.clear();
+}
+
+uint64_t SnapshotObjectTracker::lookup_live_node(SnapObjKind kind, uint64_t obj_id) const noexcept {
+    if (obj_id == 0ull) return 0ull;
+    const auto& m = live_[static_cast<size_t>(kind)];
+    auto it = m.find(obj_id);
+    return (it != m.end()) ? it->second : 0ull;
+}
+
+void SnapshotObjectTracker::add_ref(uint64_t nid) {
+    if (nid == 0ull) return;
+    auto it = nodes_.find(nid);
+    if (it != nodes_.end()) it->second.ref_count++;
+}
+
+void SnapshotObjectTracker::release_ref(uint64_t nid) {
+    if (nid == 0ull) return;
+    std::vector<uint64_t> stack;
+    stack.push_back(nid);
+    while (!stack.empty()) {
+        const uint64_t cur = stack.back();
+        stack.pop_back();
+        auto it = nodes_.find(cur);
+        if (it == nodes_.end()) continue;
+        if (it->second.ref_count > 1u) {
+            it->second.ref_count--;
+            continue;
+        }
+        std::vector<uint64_t> deps = std::move(it->second.dep_node_ids);
+        nodes_.erase(it);
+        for (uint64_t d : deps) {
+            if (d != 0ull) stack.push_back(d);
+        }
+    }
+}
+
+void SnapshotObjectTracker::release_sparse_for_buf(uint64_t buf_id) {
+    auto it = sparse_buf_binds_.find(buf_id);
+    if (it == sparse_buf_binds_.end()) return;
+    for (const auto& b : it->second) release_ref(b.mem_node_id);
+    sparse_buf_binds_.erase(it);
+}
+
+void SnapshotObjectTracker::release_sparse_for_img(uint64_t img_id) {
+    auto oit = sparse_img_opaque_binds_.find(img_id);
+    if (oit != sparse_img_opaque_binds_.end()) {
+        for (const auto& b : oit->second) release_ref(b.mem_node_id);
+        sparse_img_opaque_binds_.erase(oit);
+    }
+    auto tit = sparse_img_tile_binds_.find(img_id);
+    if (tit != sparse_img_tile_binds_.end()) {
+        for (const auto& b : tit->second) release_ref(b.mem_node_id);
+        sparse_img_tile_binds_.erase(tit);
+    }
+}
+
+void SnapshotObjectTracker::record_create(SnapObjKind kind, uint64_t obj_id, uint8_t op,
+                                          const uint8_t* payload, size_t len,
+                                          const std::vector<SnapObjRef>& deps) {
+    const uint64_t nid = next_seq_++;
+    // Resolve dependency live node IDs BEFORE overwriting live_[kind][obj_id]
+    // (handles self-kind dependencies such as RT pipeline library references cleanly).
+    std::vector<uint64_t> dep_nids;
+    dep_nids.reserve(deps.size());
+    for (const auto& d : deps) {
+        if (d.id == 0ull) continue;
+        const uint64_t dnid = lookup_live_node(d.kind, d.id);
+        if (dnid != 0ull) dep_nids.push_back(dnid);
+    }
+
+    auto& lm = live_[static_cast<size_t>(kind)];
+    auto oit = lm.find(obj_id);
+    if (oit != lm.end()) {
+        const uint64_t old_nid = oit->second;
+        auto nit = nodes_.find(old_nid);
+        if (nit != nodes_.end()) {
+            nit->second.is_live = false;
+            nit->second.destroy_seq = nid;
+        }
+        lm.erase(oit);
+        release_ref(old_nid);
+        if (kind == SnapObjKind::Buffer) release_sparse_for_buf(obj_id);
+        else if (kind == SnapObjKind::Image) release_sparse_for_img(obj_id);
+        else if (kind == SnapObjKind::DescriptorSet) ds_slots_.erase(obj_id);
+    }
+
+    Node node{};
+    node.node_id = nid;
+    node.kind = kind;
+    node.obj_id = obj_id;
+    node.op = op;
+    if (payload && len > 0u) node.payload.assign(payload, payload + len);
+    node.dep_node_ids = std::move(dep_nids);
+    node.is_live = true;
+    node.ref_count = 1u;
+    for (uint64_t dnid : node.dep_node_ids) add_ref(dnid);
+    nodes_.emplace(nid, std::move(node));
+    lm[obj_id] = nid;
+}
+
+void SnapshotObjectTracker::record_attach(SnapObjKind kind, uint64_t obj_id, uint8_t op,
+                                          const uint8_t* payload, size_t len,
+                                          const std::vector<SnapObjRef>& extra_deps) {
+    const uint64_t nid = lookup_live_node(kind, obj_id);
+    if (nid == 0ull) return;
+    auto nit = nodes_.find(nid);
+    if (nit == nodes_.end()) return;
+    const uint64_t seq = next_seq_++;
+    for (const auto& d : extra_deps) {
+        if (d.id == 0ull) continue;
+        const uint64_t dnid = lookup_live_node(d.kind, d.id);
+        if (dnid != 0ull) {
+            add_ref(dnid);
+            nit->second.dep_node_ids.push_back(dnid);
+        }
+    }
+    AttachedOp att{};
+    att.seq = seq;
+    att.op = op;
+    if (payload && len > 0u) att.payload.assign(payload, payload + len);
+    nit->second.attaches.push_back(std::move(att));
+}
+
+void SnapshotObjectTracker::record_destroy(SnapObjKind kind, uint64_t obj_id, uint8_t destroy_op,
+                                           const uint8_t* destroy_payload, size_t destroy_len) {
+    if (kind == SnapObjKind::Buffer) release_sparse_for_buf(obj_id);
+    else if (kind == SnapObjKind::Image) release_sparse_for_img(obj_id);
+    else if (kind == SnapObjKind::DescriptorSet) ds_slots_.erase(obj_id);
+
+    auto& lm = live_[static_cast<size_t>(kind)];
+    auto oit = lm.find(obj_id);
+    if (oit == lm.end()) return;
+    const uint64_t old_nid = oit->second;
+    lm.erase(oit);
+
+    auto nit = nodes_.find(old_nid);
+    if (nit != nodes_.end()) {
+        nit->second.is_live = false;
+        nit->second.has_explicit_destroy = true;
+        nit->second.destroy_seq = next_seq_++;
+        nit->second.destroy_op = destroy_op;
+        if (destroy_payload && destroy_len > 0u) {
+            nit->second.destroy_payload.assign(destroy_payload, destroy_payload + destroy_len);
+        }
+    }
+    release_ref(old_nid);
+}
+
+void SnapshotObjectTracker::record_sparse_buf_bind(uint64_t buf_id, const SnapSparseMemBind& bind) {
+    if (lookup_live_node(SnapObjKind::Buffer, buf_id) == 0ull) return;
+    SnapSparseMemBind b = bind;
+    b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
+    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+    auto& vec = sparse_buf_binds_[buf_id];
+    // Compact exact range overwrite (common when streaming tiles/pages are remapped)
+    for (auto& existing : vec) {
+        if (existing.res_offset == b.res_offset && existing.size == b.size && existing.flags == b.flags) {
+            release_ref(existing.mem_node_id);
+            existing = b;
+            return;
+        }
+    }
+    vec.push_back(b);
+}
+
+void SnapshotObjectTracker::record_sparse_img_opaque_bind(uint64_t img_id, const SnapSparseMemBind& bind) {
+    if (lookup_live_node(SnapObjKind::Image, img_id) == 0ull) return;
+    SnapSparseMemBind b = bind;
+    b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
+    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+    auto& vec = sparse_img_opaque_binds_[img_id];
+    for (auto& existing : vec) {
+        if (existing.res_offset == b.res_offset && existing.size == b.size && existing.flags == b.flags) {
+            release_ref(existing.mem_node_id);
+            existing = b;
+            return;
+        }
+    }
+    vec.push_back(b);
+}
+
+void SnapshotObjectTracker::record_sparse_img_tile_bind(uint64_t img_id, const SnapSparseImgBind& bind) {
+    if (lookup_live_node(SnapObjKind::Image, img_id) == 0ull) return;
+    SnapSparseImgBind b = bind;
+    b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
+    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+    auto& vec = sparse_img_tile_binds_[img_id];
+    for (auto& existing : vec) {
+        if (existing.subresource.aspectMask == b.subresource.aspectMask &&
+            existing.subresource.mipLevel == b.subresource.mipLevel &&
+            existing.subresource.arrayLayer == b.subresource.arrayLayer &&
+            existing.offset.x == b.offset.x && existing.offset.y == b.offset.y && existing.offset.z == b.offset.z &&
+            existing.extent.width == b.extent.width && existing.extent.height == b.extent.height && existing.extent.depth == b.extent.depth &&
+            existing.flags == b.flags) {
+            release_ref(existing.mem_node_id);
+            existing = b;
+            return;
+        }
+    }
+    vec.push_back(b);
+}
+
+void SnapshotObjectTracker::clear_ds(uint64_t ds_id) {
+    ds_slots_.erase(ds_id);
+}
+
+void SnapshotObjectTracker::record_ds_write(uint64_t ds_id, uint32_t binding, uint32_t elem,
+                                            const SnapDsSlot& slot) {
+    auto& bs = ds_slots_[ds_id][binding];
+    if (elem < DsBindingSlots::kDenseLimit) {
+        if (bs.dense.size() <= elem) {
+            const size_t need = static_cast<size_t>(elem) + 1u;
+            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, bs.dense.size() ? bs.dense.size() * 2u : 64u));
+            bs.dense.resize(grow);
+        }
+        bs.dense[elem] = slot;
+    } else {
+        bs.sparse[elem] = slot;
+    }
+}
+
+void SnapshotObjectTracker::record_ds_write_batch(uint64_t ds_id, uint32_t binding, uint32_t start_elem,
+                                                  const SnapDsSlot* slots, uint32_t count) {
+    if (!slots || count == 0u) return;
+    auto& bs = ds_slots_[ds_id][binding];
+    if (start_elem < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - start_elem) {
+        const size_t need = static_cast<size_t>(start_elem) + count;
+        if (bs.dense.size() < need) {
+            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, bs.dense.size() ? bs.dense.size() * 2u : 64u));
+            bs.dense.resize(grow);
+        }
+        std::memcpy(bs.dense.data() + start_elem, slots, static_cast<size_t>(count) * sizeof(SnapDsSlot));
+    } else {
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint32_t e = start_elem + k;
+            if (e < DsBindingSlots::kDenseLimit) {
+                if (bs.dense.size() <= e) bs.dense.resize(static_cast<size_t>(e) + 1u);
+                bs.dense[e] = slots[k];
+            } else {
+                bs.sparse[e] = slots[k];
+            }
+        }
+    }
+}
+
+void SnapshotObjectTracker::record_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
+                                           uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) {
+    if (count == 0u) return;
+    std::vector<SnapDsSlot> tmp(count); // kind == 0 means empty!
+    auto sit = ds_slots_.find(src_ds);
+    if (sit != ds_slots_.end()) {
+        auto bit = sit->second.find(sb);
+        if (bit != sit->second.end()) {
+            const auto& sbs = bit->second;
+            if (sae < sbs.dense.size() && count <= sbs.dense.size() - sae) {
+                std::memcpy(tmp.data(), sbs.dense.data() + sae, static_cast<size_t>(count) * sizeof(SnapDsSlot));
+            } else {
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const uint32_t se = sae + k;
+                    if (se < sbs.dense.size()) {
+                        tmp[k] = sbs.dense[se];
+                    } else if (!sbs.sparse.empty()) {
+                        auto eit = sbs.sparse.find(se);
+                        if (eit != sbs.sparse.end()) tmp[k] = eit->second;
+                    }
+                }
+            }
+        }
+    }
+    auto& dbs = ds_slots_[dst_ds][db];
+    if (dae < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - dae) {
+        const size_t need = static_cast<size_t>(dae) + count;
+        if (dbs.dense.size() < need) {
+            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, dbs.dense.size() ? dbs.dense.size() * 2u : 64u));
+            dbs.dense.resize(grow);
+        }
+        std::memcpy(dbs.dense.data() + dae, tmp.data(), static_cast<size_t>(count) * sizeof(SnapDsSlot));
+    } else {
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint32_t de = dae + k;
+            if (de < DsBindingSlots::kDenseLimit) {
+                if (dbs.dense.size() <= de) dbs.dense.resize(static_cast<size_t>(de) + 1u);
+                dbs.dense[de] = tmp[k];
+            } else {
+                if (tmp[k].kind != 0u) dbs.sparse[de] = tmp[k];
+                else dbs.sparse.erase(de);
+            }
+        }
+    }
+}
+
+void SnapshotObjectTracker::build_compacted_object_stream(std::vector<uint8_t>& out_stream,
+                                                          uint64_t* out_node_count) const {
+    out_stream.clear();
+    struct Ev {
+        uint64_t seq = 0ull;
+        uint8_t op = 0u;
+        const std::vector<uint8_t>* payload = nullptr;
+    };
+    std::vector<Ev> evs;
+    evs.reserve(nodes_.size() * 2u);
+    size_t est_bytes = 0u;
+    for (const auto& kv : nodes_) {
+        const Node& n = kv.second;
+        evs.push_back({n.node_id, n.op, &n.payload});
+        est_bytes += 1u + n.payload.size();
+        for (const auto& att : n.attaches) {
+            evs.push_back({att.seq, att.op, &att.payload});
+            est_bytes += 1u + att.payload.size();
+        }
+        if (!n.is_live && n.has_explicit_destroy && n.destroy_op != 0u) {
+            evs.push_back({n.destroy_seq, n.destroy_op, &n.destroy_payload});
+            est_bytes += 1u + n.destroy_payload.size();
+        }
+    }
+    std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.seq < b.seq; });
+    out_stream.reserve(est_bytes);
+    for (const auto& e : evs) {
+        out_stream.push_back(e.op);
+        if (e.payload && !e.payload->empty()) {
+            out_stream.insert(out_stream.end(), e.payload->begin(), e.payload->end());
+        }
+    }
+    if (out_node_count) *out_node_count = static_cast<uint64_t>(nodes_.size());
+}
+
+void SnapshotObjectTracker::build_compacted_ds_stream(
+    std::vector<uint8_t>& out_stream,
+    const std::unordered_set<uint64_t>& live_bufs,
+    const std::unordered_set<uint64_t>& live_views,
+    const std::unordered_set<uint64_t>& live_samps,
+    const std::unordered_set<uint64_t>& live_bviews,
+    const std::unordered_set<uint64_t>& live_asses,
+    uint64_t* out_live_slots,
+    uint64_t* out_pruned_dead_slots) const {
+    out_stream.clear();
+    uint64_t live_cnt = 0ull, pruned_cnt = 0ull;
+
+    auto is_slot_live = [&](const SnapDsSlot& s) -> bool {
+        if (s.kind == 1u) {
+            return (s.id0 == 0ull || live_bufs.count(s.id0) != 0u);
+        }
+        if (s.kind == 2u) {
+            const VkDescriptorType dt = static_cast<VkDescriptorType>(s.desc_type);
+            if (dt == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                return (s.id0 == 0ull || live_samps.count(s.id0) != 0u);
+            }
+            if (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                // id0 (sampler) may be 0 when DSL specifies an immutable sampler
+                const bool samp_ok = (s.id0 == 0ull || live_samps.count(s.id0) != 0u);
+                const bool view_ok = (s.id1 == 0ull || live_views.count(s.id1) != 0u);
+                return samp_ok && view_ok;
+            }
+            return (s.id1 == 0ull || live_views.count(s.id1) != 0u);
+        }
+        if (s.kind == 3u) {
+            return (s.id0 == 0ull || live_bviews.count(s.id0) != 0u);
+        }
+        if (s.kind == 4u) {
+            return (s.id0 == 0ull || live_asses.count(s.id0) != 0u);
+        }
+        return false;
+    };
+
+    struct WriteRun {
+        uint64_t ds_id = 0ull;
+        uint32_t binding = 0u;
+        uint32_t start_elem = 0u;
+        uint32_t desc_type = 0u;
+        uint8_t kind = 0u;
+        std::vector<SnapDsSlot> slots;
+    };
+    std::vector<WriteRun> runs;
+
+    std::vector<uint64_t> ds_ids;
+    ds_ids.reserve(ds_slots_.size());
+    for (const auto& kv : ds_slots_) {
+        if (lookup_live_node(SnapObjKind::DescriptorSet, kv.first) != 0ull) ds_ids.push_back(kv.first);
+    }
+    std::sort(ds_ids.begin(), ds_ids.end());
+
+    for (uint64_t dsid : ds_ids) {
+        const auto& bmap = ds_slots_.at(dsid);
+        std::vector<uint32_t> bindings;
+        bindings.reserve(bmap.size());
+        for (const auto& bkv : bmap) bindings.push_back(bkv.first);
+        std::sort(bindings.begin(), bindings.end());
+
+        for (uint32_t b : bindings) {
+            const auto& bs = bmap.at(b);
+            auto emit_slot = [&](uint32_t e, const SnapDsSlot& sl) {
+                if (sl.kind == 0u) return;
+                if (!is_slot_live(sl)) {
+                    pruned_cnt++;
+                    return;
+                }
+                live_cnt++;
+                if (!runs.empty()) {
+                    auto& prev = runs.back();
+                    if (prev.ds_id == dsid && prev.binding == b &&
+                        prev.desc_type == sl.desc_type && prev.kind == sl.kind &&
+                        prev.start_elem + static_cast<uint32_t>(prev.slots.size()) == e &&
+                        prev.slots.size() < 4096u) {
+                        prev.slots.push_back(sl);
+                        return;
+                    }
+                }
+                WriteRun wr{};
+                wr.ds_id = dsid;
+                wr.binding = b;
+                wr.start_elem = e;
+                wr.desc_type = sl.desc_type;
+                wr.kind = sl.kind;
+                wr.slots.push_back(sl);
+                runs.push_back(std::move(wr));
+            };
+            for (size_t e = 0u; e < bs.dense.size(); ++e) {
+                if (bs.dense[e].kind != 0u) emit_slot(static_cast<uint32_t>(e), bs.dense[e]);
+            }
+            if (!bs.sparse.empty()) {
+                std::vector<uint32_t> elems;
+                elems.reserve(bs.sparse.size());
+                for (const auto& ekv : bs.sparse) elems.push_back(ekv.first);
+                std::sort(elems.begin(), elems.end());
+                for (uint32_t e : elems) emit_slot(e, bs.sparse.at(e));
+            }
+        }
+    }
+
+    // Emit chunked SMCL_OP_UPDATE_DS batches (<= 4096 writes per opcode)
+    constexpr size_t kMaxWritesPerOp = 4096u;
+    for (size_t i = 0u; i < runs.size(); ) {
+        const size_t batch = std::min<size_t>(kMaxWritesPerOp, runs.size() - i);
+        push_u8(out_stream, SMCL_OP_UPDATE_DS);
+        push_u32(out_stream, static_cast<uint32_t>(batch));
+        for (size_t j = 0u; j < batch; ++j) {
+            const auto& r = runs[i + j];
+            push_u64(out_stream, r.ds_id);
+            push_u32(out_stream, r.binding);
+            push_u32(out_stream, r.start_elem);
+            push_u32(out_stream, static_cast<uint32_t>(r.slots.size()));
+            push_u32(out_stream, r.desc_type);
+            push_u8(out_stream, r.kind);
+            if (r.kind == 1u) {
+                for (const auto& sl : r.slots) {
+                    push_u64(out_stream, sl.id0);
+                    push_u64(out_stream, sl.id1);
+                    push_u64(out_stream, sl.id2);
+                }
+            } else if (r.kind == 2u) {
+                for (const auto& sl : r.slots) {
+                    push_u64(out_stream, sl.id0);
+                    push_u64(out_stream, sl.id1);
+                    push_u32(out_stream, static_cast<uint32_t>(sl.id2));
+                }
+            } else if (r.kind == 3u || r.kind == 4u) {
+                for (const auto& sl : r.slots) {
+                    push_u64(out_stream, sl.id0);
+                }
+            }
+        }
+        i += batch;
+    }
+
+    if (out_live_slots) *out_live_slots = live_cnt;
+    if (out_pruned_dead_slots) *out_pruned_dead_slots = pruned_cnt;
+}
+
+// ============================================================================
+// SnapshotWriter
+// ============================================================================
+
+SnapshotWriter::~SnapshotWriter() {
+    if (fp_ && !finished_) abort();
+}
+
+void SnapshotWriter::abort() {
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+    if (!tmp_path_.empty()) {
+        unlink(tmp_path_.c_str());
+        tmp_path_.clear();
+    }
+}
+
+bool SnapshotWriter::write_raw(const uint8_t* p, size_t n, std::string* err_out) {
+    if (n == 0u) return true;
+    if (!fp_ || !p) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    if (std::fwrite(p, 1u, n, fp_) != n) {
+        if (err_out) *err_out = "failed writing snapshot bytes";
+        return false;
+    }
+    sha_.update(p, n);
+    total_written_bytes_ += static_cast<uint64_t>(n);
+    return true;
+}
+
+bool SnapshotWriter::open(const std::string& path, const SnapshotHeader& hdr,
+                          int zstd_level, int zstd_workers, std::string* err_out) {
+    abort();
+    if (path.empty()) {
+        if (err_out) *err_out = "empty snapshot path";
+        return false;
+    }
+    final_path_ = path;
+    tmp_path_ = path + ".tmp." + std::to_string(static_cast<unsigned long long>(getpid()));
+    fp_ = std::fopen(tmp_path_.c_str(), "wb");
+    if (!fp_) {
+        if (err_out) *err_out = "failed opening snapshot tmp file: " + tmp_path_;
+        tmp_path_.clear();
+        return false;
+    }
+    io_buf_.resize(4u * 1024u * 1024u);
+    std::setvbuf(fp_, reinterpret_cast<char*>(io_buf_.data()), _IOFBF, io_buf_.size());
+
+    sha_.reset();
+    has_zstd_ = zstd_enc_.init(zstd_level, zstd_workers);
+    total_raw_bytes_ = 0ull;
+    total_comp_bytes_ = 0ull;
+    total_written_bytes_ = 0ull;
+    finished_ = false;
+
+    std::vector<uint8_t> hbody;
+    encode_header_body(hdr, hbody);
+    std::vector<uint8_t> preamble;
+    preamble.reserve(16u + hbody.size());
+    push_u64(preamble, kSnapshotMagic);
+    push_u32(preamble, kSnapshotVersion);
+    push_u32(preamble, static_cast<uint32_t>(hbody.size()));
+    preamble.insert(preamble.end(), hbody.begin(), hbody.end());
+    if (!write_raw(preamble.data(), preamble.size(), err_out)) {
+        abort();
+        return false;
+    }
+    return true;
+}
+
+bool SnapshotWriter::write_section(uint32_t tag,
+                                   const uint8_t* prefix, size_t prefix_len,
+                                   const uint8_t* data, size_t data_len,
+                                   bool allow_zero_opt,
+                                   std::string* err_out) {
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    uint8_t codec = kSnapCodecRaw;
+    const uint8_t* payload_ptr = data;
+    uint64_t comp_len = static_cast<uint64_t>(data_len);
+
+    if (data_len == 0u) {
+        codec = kSnapCodecRaw;
+        comp_len = 0ull;
+    } else if (allow_zero_opt && snap_is_all_zero(data, data_len)) {
+        codec = kSnapCodecAllZero;
+        payload_ptr = nullptr;
+        comp_len = 0ull;
+    } else if (has_zstd_ && data_len >= 128u) {
+        if (zstd_enc_.compress_buffer(data, data_len, comp_scratch_) && comp_scratch_.size() < data_len) {
+            codec = kSnapCodecZstd;
+            payload_ptr = comp_scratch_.data();
+            comp_len = static_cast<uint64_t>(comp_scratch_.size());
+        }
+    }
+
+    // Section header (25 bytes): tag(4) + codec(1) + prefix_len(4) + data_raw_len(8) + data_comp_len(8)
+    uint8_t sh[25];
+    std::memcpy(sh + 0u, &tag, 4u);
+    sh[4u] = codec;
+    const uint32_t pl32 = static_cast<uint32_t>(prefix_len);
+    std::memcpy(sh + 5u, &pl32, 4u);
+    const uint64_t drl = static_cast<uint64_t>(data_len);
+    std::memcpy(sh + 9u, &drl, 8u);
+    std::memcpy(sh + 17u, &comp_len, 8u);
+
+    if (!write_raw(sh, sizeof(sh), err_out)) return false;
+    if (prefix_len > 0u && !write_raw(prefix, prefix_len, err_out)) return false;
+    if (comp_len > 0u && !write_raw(payload_ptr, static_cast<size_t>(comp_len), err_out)) return false;
+
+    total_raw_bytes_ += static_cast<uint64_t>(prefix_len) + drl;
+    total_comp_bytes_ += static_cast<uint64_t>(prefix_len) + comp_len;
+    return true;
+}
+
+bool SnapshotWriter::finish(std::string& out_sha256_hex, std::string* err_out) {
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    uint8_t end_pref[16];
+    std::memcpy(end_pref + 0u, &total_raw_bytes_, 8u);
+    std::memcpy(end_pref + 8u, &total_comp_bytes_, 8u);
+    if (!write_section(kSnapSecEnd, end_pref, sizeof(end_pref), nullptr, 0u, false, err_out)) {
+        abort();
+        return false;
+    }
+    const auto digest = sha_.final();
+    out_sha256_hex = smrast::common::sha256_hex(digest);
+    // Write trailing 32-byte SHA-256 seal (unhashed)
+    if (std::fwrite(digest.data(), 1u, 32u, fp_) != 32u) {
+        if (err_out) *err_out = "failed writing snapshot SHA-256 seal";
+        abort();
+        return false;
+    }
+    total_written_bytes_ += 32ull;
+    const bool cok = (std::fclose(fp_) == 0);
+    fp_ = nullptr;
+    if (!cok) {
+        unlink(tmp_path_.c_str());
+        tmp_path_.clear();
+        if (err_out) *err_out = "failed closing snapshot file";
+        return false;
+    }
+    if (rename(tmp_path_.c_str(), final_path_.c_str()) != 0) {
+        unlink(tmp_path_.c_str());
+        tmp_path_.clear();
+        if (err_out) *err_out = "failed atomic rename of snapshot file";
+        return false;
+    }
+    tmp_path_.clear();
+    finished_ = true;
+    return true;
+}
+
+// ============================================================================
+// SnapshotReader & Verifiers
+// ============================================================================
+
+SnapshotReader::~SnapshotReader() {
+    close();
+}
+
+void SnapshotReader::close() {
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+}
+
+bool SnapshotReader::read_raw_unhashed(uint8_t* dst, size_t n, std::string* err_out) {
+    if (n == 0u) return true;
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot reader not open";
+        return false;
+    }
+    if (std::fread(dst, 1u, n, fp_) != n) {
+        if (err_out) *err_out = "truncated snapshot file";
+        return false;
+    }
+    bytes_read_ += static_cast<uint64_t>(n);
+    return true;
+}
+
+bool SnapshotReader::read_raw_hashed(uint8_t* dst, size_t n, std::string* err_out) {
+    if (!read_raw_unhashed(dst, n, err_out)) return false;
+    sha_.update(dst, n);
+    return true;
+}
+
+bool SnapshotReader::open(const std::string& path, const ZstdDec& zstd, SnapshotHeader& out_hdr,
+                          std::string* err_out) {
+    close();
+    out_hdr = SnapshotHeader{};
+    zstd_ = &zstd;
+    eof_verified_ = false;
+    bytes_read_ = 0ull;
+
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || st.st_size < 48) {
+        if (err_out) *err_out = "snapshot file missing or too small: " + path;
+        return false;
+    }
+    file_size_ = static_cast<uint64_t>(st.st_size);
+    fp_ = std::fopen(path.c_str(), "rb");
+    if (!fp_) {
+        if (err_out) *err_out = "failed opening snapshot: " + path;
+        return false;
+    }
+    io_buf_.resize(4u * 1024u * 1024u);
+    std::setvbuf(fp_, reinterpret_cast<char*>(io_buf_.data()), _IOFBF, io_buf_.size());
+    sha_.reset();
+
+    uint8_t pre[16];
+    if (!read_raw_hashed(pre, sizeof(pre), err_out)) { close(); return false; }
+    uint64_t magic = 0ull;
+    uint32_t ver = 0u, hlen = 0u;
+    std::memcpy(&magic, pre + 0u, 8u);
+    std::memcpy(&ver, pre + 8u, 4u);
+    std::memcpy(&hlen, pre + 12u, 4u);
+    if (magic != kSnapshotMagic || ver != kSnapshotVersion) {
+        if (err_out) *err_out = "invalid snapshot magic or version";
+        close();
+        return false;
+    }
+    if (hlen > 16u * 1024u * 1024u || 16ull + hlen + 32ull > file_size_) {
+        if (err_out) *err_out = "invalid or truncated snapshot header length";
+        close();
+        return false;
+    }
+    std::vector<uint8_t> hbody(hlen);
+    if (!read_raw_hashed(hbody.data(), hlen, err_out)) { close(); return false; }
+    out_hdr.version = ver;
+    if (!decode_header_body(hbody.data(), hbody.size(), out_hdr)) {
+        if (err_out) *err_out = "corrupt snapshot header metadata";
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool SnapshotReader::next_section(SnapshotSectionView& out_sec, bool& out_eof, std::string* err_out) {
+    out_eof = false;
+    out_sec = SnapshotSectionView{};
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot reader not open";
+        return false;
+    }
+    if (eof_verified_) {
+        out_eof = true;
+        return true;
+    }
+
+    uint8_t sh[25];
+    if (!read_raw_hashed(sh, sizeof(sh), err_out)) return false;
+    uint32_t tag = 0u, pl32 = 0u;
+    uint8_t codec = sh[4u];
+    uint64_t drl = 0ull, clen = 0ull;
+    std::memcpy(&tag, sh + 0u, 4u);
+    std::memcpy(&pl32, sh + 5u, 4u);
+    std::memcpy(&drl, sh + 9u, 8u);
+    std::memcpy(&clen, sh + 17u, 8u);
+
+    constexpr uint64_t kMaxSingleSection = 1024ull * 1024ull * 1024ull; // 1 GiB safety cap per section
+    if (pl32 > 64u * 1024u * 1024u || drl > kMaxSingleSection || clen > kMaxSingleSection) {
+        if (err_out) *err_out = "snapshot section exceeds size safety bound";
+        return false;
+    }
+    if (bytes_read_ + pl32 + clen + 32ull > file_size_) {
+        if (err_out) *err_out = "truncated snapshot section payload";
+        return false;
+    }
+
+    out_sec.tag = tag;
+    out_sec.codec = codec;
+    out_sec.prefix_len = pl32;
+    out_sec.data_raw_len = drl;
+    if (pl32 > 0u) {
+        out_sec.prefix.resize(pl32);
+        if (!read_raw_hashed(out_sec.prefix.data(), pl32, err_out)) return false;
+    }
+
+    if (codec == kSnapCodecAllZero) {
+        if (clen != 0ull) {
+            if (err_out) *err_out = "malformed ALL_ZERO snapshot section with non-zero comp_len";
+            return false;
+        }
+        out_sec.data.clear();
+    } else if (codec == kSnapCodecRaw) {
+        if (clen != drl) {
+            if (err_out) *err_out = "malformed RAW snapshot section (comp_len != raw_len)";
+            return false;
+        }
+        out_sec.data.resize(static_cast<size_t>(drl));
+        if (drl > 0ull && !read_raw_hashed(out_sec.data.data(), static_cast<size_t>(drl), err_out)) return false;
+    } else if (codec == kSnapCodecZstd) {
+        comp_scratch_.resize(static_cast<size_t>(clen));
+        if (clen > 0ull && !read_raw_hashed(comp_scratch_.data(), static_cast<size_t>(clen), err_out)) return false;
+        if (!zstd_ || !zstd_->decompress_buffer(comp_scratch_.data(), comp_scratch_.size(), out_sec.data,
+                                                static_cast<size_t>(drl)) ||
+            out_sec.data.size() != static_cast<size_t>(drl)) {
+            if (err_out) *err_out = "snapshot Zstd decompression failed or size mismatch";
+            return false;
+        }
+    } else {
+        if (err_out) *err_out = "unknown snapshot section codec";
+        return false;
+    }
+
+    if (tag == kSnapSecEnd) {
+        if (bytes_read_ + 32ull != file_size_) {
+            if (err_out) *err_out = "unexpected trailing bytes after snapshot SEC_END";
+            return false;
+        }
+        uint8_t file_digest[32];
+        if (!read_raw_unhashed(file_digest, 32u, err_out)) return false;
+        const auto computed = sha_.final();
+        if (std::memcmp(computed.data(), file_digest, 32u) != 0) {
+            if (err_out) *err_out = "snapshot SHA-256 integrity verification failed (corrupted or tampered)";
+            return false;
+        }
+        eof_verified_ = true;
+        out_eof = true;
+    }
+    return true;
+}
+
+bool inspect_replay_snapshot_header(const std::string& path, SnapshotHeader& out_hdr,
+                                    std::string* err_out) {
+    out_hdr = SnapshotHeader{};
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || st.st_size < 48) {
+        if (err_out) *err_out = "snapshot file missing or too small: " + path;
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        if (err_out) *err_out = "failed opening snapshot: " + path;
+        return false;
+    }
+    uint8_t pre[16];
+    const bool ok_pre = (std::fread(pre, 1u, 16u, f) == 16u);
+    if (!ok_pre) {
+        std::fclose(f);
+        if (err_out) *err_out = "failed reading snapshot preamble";
+        return false;
+    }
+    uint64_t magic = 0ull;
+    uint32_t ver = 0u, hlen = 0u;
+    std::memcpy(&magic, pre + 0u, 8u);
+    std::memcpy(&ver, pre + 8u, 4u);
+    std::memcpy(&hlen, pre + 12u, 4u);
+    if (magic != kSnapshotMagic || ver != kSnapshotVersion) {
+        std::fclose(f);
+        if (err_out) *err_out = "invalid snapshot magic or version";
+        return false;
+    }
+    if (hlen > 16u * 1024u * 1024u || 16ull + hlen + 32ull > static_cast<uint64_t>(st.st_size)) {
+        std::fclose(f);
+        if (err_out) *err_out = "truncated snapshot header";
+        return false;
+    }
+    std::vector<uint8_t> hbody(hlen);
+    const bool ok_h = (std::fread(hbody.data(), 1u, hlen, f) == hlen);
+    std::fclose(f);
+    if (!ok_h || !decode_header_body(hbody.data(), hbody.size(), out_hdr)) {
+        if (err_out) *err_out = "corrupt snapshot header metadata";
+        return false;
+    }
+    out_hdr.version = ver;
+    return true;
+}
+
+bool verify_replay_snapshot_file(const std::string& path, SnapshotHeader& out_hdr,
+                                 std::string* err_out) {
+    out_hdr = SnapshotHeader{};
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || st.st_size < 48) {
+        if (err_out) *err_out = "snapshot file missing or too small: " + path;
+        return false;
+    }
+    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        if (err_out) *err_out = "failed opening snapshot: " + path;
+        return false;
+    }
+    smrast::common::Sha256Stream sha;
+    uint8_t pre[16];
+    if (std::fread(pre, 1u, 16u, f) != 16u) {
+        std::fclose(f);
+        if (err_out) *err_out = "failed reading snapshot preamble";
+        return false;
+    }
+    sha.update(pre, 16u);
+    uint64_t magic = 0ull;
+    uint32_t ver = 0u, hlen = 0u;
+    std::memcpy(&magic, pre + 0u, 8u);
+    std::memcpy(&ver, pre + 8u, 4u);
+    std::memcpy(&hlen, pre + 12u, 4u);
+    if (magic != kSnapshotMagic || ver != kSnapshotVersion) {
+        std::fclose(f);
+        if (err_out) *err_out = "invalid snapshot magic or version";
+        return false;
+    }
+    if (hlen > 16u * 1024u * 1024u || 16ull + hlen + 32ull > fsz) {
+        std::fclose(f);
+        if (err_out) *err_out = "truncated snapshot header";
+        return false;
+    }
+    std::vector<uint8_t> hbody(hlen);
+    if (std::fread(hbody.data(), 1u, hlen, f) != hlen) {
+        std::fclose(f);
+        if (err_out) *err_out = "truncated snapshot header body";
+        return false;
+    }
+    sha.update(hbody.data(), hbody.size());
+    out_hdr.version = ver;
+    if (!decode_header_body(hbody.data(), hbody.size(), out_hdr)) {
+        std::fclose(f);
+        if (err_out) *err_out = "corrupt snapshot header metadata";
+        return false;
+    }
+
+    uint64_t rem = (fsz - 32ull) - (16ull + hlen);
+    std::vector<uint8_t> chunk(4u * 1024u * 1024u);
+    while (rem > 0ull) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(rem, chunk.size()));
+        if (std::fread(chunk.data(), 1u, want, f) != want) {
+            std::fclose(f);
+            if (err_out) *err_out = "I/O error while verifying snapshot integrity";
+            return false;
+        }
+        sha.update(chunk.data(), want);
+        rem -= want;
+    }
+    uint8_t file_digest[32];
+    if (std::fread(file_digest, 1u, 32u, f) != 32u) {
+        std::fclose(f);
+        if (err_out) *err_out = "truncated snapshot SHA-256 seal";
+        return false;
+    }
+    std::fclose(f);
+
+    const auto computed = sha.final();
+    if (std::memcmp(computed.data(), file_digest, 32u) != 0) {
+        if (err_out) *err_out = "snapshot SHA-256 integrity verification failed (corrupted or tampered)";
+        return false;
+    }
+    out_hdr.snapshot_sha256_hex = smrast::common::sha256_hex(computed);
+    return true;
+}
+
+bool is_replay_snapshot_file(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint64_t magic = 0ull;
+    const bool ok = (std::fread(&magic, 1u, 8u, f) == 8u);
+    std::fclose(f);
+    return ok && magic == kSnapshotMagic;
+}
+
+} // namespace smrast::replay

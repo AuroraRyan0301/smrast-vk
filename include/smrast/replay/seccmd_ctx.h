@@ -9,6 +9,8 @@ struct SecCmdRecCtx {
     VkDeviceSize last_vb_off[16]{};
     bool ended_suspended = false;
     bool in_any_rp = false;
+    uint64_t cur_rp_id = 0ull;
+    uint64_t cur_fb_id = 0ull;
     bool active_cr = false;
     bool has_gfx_pipe = false;
     bool has_comp_pipe = false;
@@ -64,6 +66,8 @@ struct SecCmdRecCtx {
         std::memset(last_vb_off, 0, sizeof(last_vb_off));
         ended_suspended = false;
         in_any_rp = false;
+        cur_rp_id = 0ull;
+        cur_fb_id = 0ull;
         active_cr = false;
         has_gfx_pipe = false;
         has_comp_pipe = false;

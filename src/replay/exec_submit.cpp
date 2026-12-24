@@ -63,6 +63,7 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
                     else if (DestroySemaphore) DestroySemaphore(dev, old->second, nullptr);
                 }
                 sems[sid] = s;
+                sem_is_timeline[sid] = (stype != 0u);
                 bin_sem_gpu_signaled.erase(sid);
                 dag_tracker.on_create_semaphore(sid, stype != 0u, init_val);
                 mq_reorderer.on_create_semaphore(sid, stype != 0u, init_val);
@@ -104,6 +105,7 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
         break;
     }
     case SMCL_OP_REGISTER_QUEUE: {
+        const size_t snap_op_start = c.off;
         // Wire layout: queue_id(8), family(4), index(4), qslot(1), flags(8) = 25B
         const uint64_t qid = c.u64();
         const uint32_t qf  = c.u32();
@@ -112,6 +114,9 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
         (void)c.u64();
         if (!c.ok) { stat_decode_errors++; break; }
         registered_queues[qid] = {qf, qi, qs};
+        if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+            snap_tracker.record_create(SnapObjKind::Queue, qid, op, c.p + snap_op_start, c.off - snap_op_start);
+        }
         break;
     }
     case SMCL_OP_SUBMIT_COMMIT: {
@@ -343,6 +348,9 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
                     b.resourceOffset = c.u64(); b.size = c.u64();
                     uint64_t mid = c.u64(); b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64(); b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && lb, 0)) {
+                        snap_tracker.record_sparse_buf_bind(bid, {b.resourceOffset, b.size, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (lb && bc > 0) sbb_vec[i].push_back({lb, bc, sbb_binds[i][j].data()});
             }
@@ -357,6 +365,9 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
                     b.resourceOffset = c.u64(); b.size = c.u64();
                     uint64_t mid = c.u64(); b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64(); b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && li, 0)) {
+                        snap_tracker.record_sparse_img_opaque_bind(iid, {b.resourceOffset, b.size, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (li && bc > 0) sio_vec[i].push_back({li, bc, sio_binds[i][j].data()});
             }
@@ -371,6 +382,9 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
                     c.pod(b.subresource); c.pod(b.offset); c.pod(b.extent);
                     uint64_t mid = c.u64(); b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64(); b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && li, 0)) {
+                        snap_tracker.record_sparse_img_tile_bind(iid, {b.subresource, b.offset, b.extent, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (li && bc > 0) sib_vec[i].push_back({li, bc, sib_binds[i][j].data()});
             }

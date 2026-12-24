@@ -7,6 +7,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
     switch (op) {
     case SMCL_OP_ALLOC_MEM:
     case SMCL_OP_ALLOC_MEM_V2: {
+        const size_t snap_op_start = c.off;
         // R3-02: Decode & validate FULL opcode payload BEFORE any driver call or state mutation!
         uint64_t id = c.u64(), sz = c.u64();
         uint32_t mti = c.u32(), hv = c.u32();
@@ -176,6 +177,12 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             r = AllocateMemory(dev, &plain, nullptr, &m);
         }
         if (r == VK_SUCCESS && m) {
+            if (__builtin_expect(snapshot_recording, 0)) {
+                std::vector<SnapObjRef> deps;
+                if (live_ded_img && ded_img_id) deps.push_back({SnapObjKind::Image, ded_img_id});
+                if (live_ded_buf && ded_buf_id) deps.push_back({SnapObjKind::Buffer, ded_buf_id});
+                snap_tracker.record_create(SnapObjKind::Memory, id, op, c.p + snap_op_start, c.off - snap_op_start, deps);
+            }
             res_versions.on_alloc_mem(id);
             mems[id] = m;
             mem_sizes[id] = sz;
@@ -254,7 +261,11 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         break;
     }
     case SMCL_OP_FREE_MEM: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64();
+        if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+            snap_tracker.record_destroy(SnapObjKind::Memory, id, op, c.p + snap_op_start, c.off - snap_op_start);
+        }
         if (!c.ok) { stat_decode_errors++; break; }
         auto old = mems.find(id);
         if (old != mems.end()) {
@@ -306,8 +317,32 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         break;
     }
     case SMCL_OP_DESTROY_OBJ: {
+        const size_t snap_op_start = c.off;
         uint8_t kind = c.u8();
         uint64_t oid = c.u64();
+        if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+            SnapObjKind sk = SnapObjKind::Count;
+            switch (kind) {
+                case SMCL_DESTROY_BUF:      sk = SnapObjKind::Buffer; break;
+                case SMCL_DESTROY_IMG:      sk = SnapObjKind::Image; break;
+                case SMCL_DESTROY_IVIEW:    sk = SnapObjKind::ImageView; break;
+                case SMCL_DESTROY_BVIEW:    sk = SnapObjKind::BufferView; break;
+                case SMCL_DESTROY_MOD:      sk = SnapObjKind::ShaderModule; break;
+                case SMCL_DESTROY_PIPE:     sk = SnapObjKind::Pipeline; break;
+                case SMCL_DESTROY_SAMP:     sk = SnapObjKind::Sampler; break;
+                case SMCL_DESTROY_DSL:      sk = SnapObjKind::Dsl; break;
+                case SMCL_DESTROY_PL:       sk = SnapObjKind::PipeLayout; break;
+                case SMCL_DESTROY_FB:       sk = SnapObjKind::Framebuffer; break;
+                case SMCL_DESTROY_RP:       sk = SnapObjKind::RenderPass; break;
+                case SMCL_DESTROY_QPOOL:    sk = SnapObjKind::QueryPool; break;
+                case SMCL_DESTROY_AS:       sk = SnapObjKind::AccelStruct; break;
+                case SMCL_DESTROY_MICROMAP: sk = SnapObjKind::Micromap; break;
+                default: break;
+            }
+            if (sk != SnapObjKind::Count) {
+                snap_tracker.record_destroy(sk, oid, op, c.p + snap_op_start, c.off - snap_op_start);
+            }
+        }
         if (!c.ok) { stat_decode_errors++; break; }
         stat_destroys++;
         bool defer = (!sync_mode && has_gpu_work_inflight());
@@ -331,6 +366,8 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     bufs.erase(it);
                 }
                 buf_sizes.erase(oid);
+                buf_can_xfer_src.erase(oid);
+                snap_buf_bda_recs.erase(oid);
                 tap_dyn_ind_ib_bufs.erase(oid);
                 break;
             }
@@ -531,6 +568,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     fbs.erase(it);
                 }
                 fb_metas.erase(oid);
+                fb_att_views.erase(oid);
                 break;
             }
             case SMCL_DESTROY_RP: {
@@ -540,10 +578,14 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     rps.erase(it);
                 }
                 rp_metas.erase(oid);
+                rp_final_layouts.erase(oid);
                 break;
             }
             case SMCL_DESTROY_QPOOL: {
                 qpool_dirty.on_destroy(oid);
+                qpool_metas.erase(oid);
+                snap_qpool_avail.erase(oid);
+                snap_qpool_deferred_reset.erase(oid);
                 auto it = qpools.find(oid);
                 if (it != qpools.end()) {
                     if (it->second) {
@@ -563,6 +605,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     }
                     sems.erase(it);
                     bin_sem_gpu_signaled.erase(oid);
+                    sem_is_timeline.erase(oid);
                 }
                 break;
             }
@@ -577,6 +620,8 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     asses.erase(it);
                 }
                 as_sizes.erase(oid);
+                snap_as_bda_recs.erase(oid);
+                snap_as_built_ids.erase(oid);
                 break;
             }
 #endif
@@ -599,6 +644,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
     }
     case SMCL_OP_CREATE_BUFFER:
     case SMCL_OP_CREATE_BUFFER_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64(), sz = c.u64();
         uint32_t usage = c.u32(), sharing = c.u32();
         (void)sharing;
@@ -612,7 +658,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         else if (opaque_addr != 0ULL) flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         VkBufferOpaqueCaptureAddressCreateInfo boca{VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO, nullptr, opaque_addr};
         VkBufferUsageFlags eff_usage = (VkBufferUsageFlags)usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            (tap_cfg.id_pass_enabled ? (VkBufferUsageFlags)VK_BUFFER_USAGE_TRANSFER_SRC_BIT : (VkBufferUsageFlags)0u);
+            ((tap_cfg.id_pass_enabled || snapshot_recording) ? (VkBufferUsageFlags)VK_BUFFER_USAGE_TRANSFER_SRC_BIT : (VkBufferUsageFlags)0u);
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             (has_bda_cr && opaque_addr != 0ULL) ? (void*)&boca : nullptr,
             (VkBufferCreateFlags)flags, sz, eff_usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
@@ -646,7 +692,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             bci.flags &= ~VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
             br = CreateBuffer(dev, &bci, nullptr, &b);
         }
-        if (br == VK_SUCCESS && b) { bufs[id] = b; buf_sizes[id] = sz; if ((bci.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u) ssbo_capable_bufs.insert(b); res_versions.on_create_buf(id); }
+        if (br == VK_SUCCESS && b) { bufs[id] = b; buf_sizes[id] = sz; buf_can_xfer_src[id] = ((bci.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) != 0u); if ((bci.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u) ssbo_capable_bufs.insert(b); res_versions.on_create_buf(id); if (__builtin_expect(snapshot_recording && c.ok, 0)) snap_tracker.record_create(SnapObjKind::Buffer, id, op, c.p + snap_op_start, c.off - snap_op_start); }
         else {
             stat_buf_fail++;
             if (stat_buf_fail <= 10)
@@ -682,6 +728,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64();
                     b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && lb, 0)) {
+                        snap_tracker.record_sparse_buf_bind(bid, {b.resourceOffset, b.size, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (lb && bc > 0) sbb_vec[i].push_back({lb, bc, sbb_binds[i][j].data()});
             }
@@ -700,6 +749,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64();
                     b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && li, 0)) {
+                        snap_tracker.record_sparse_img_opaque_bind(iid, {b.resourceOffset, b.size, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (li && bc > 0) sio_vec[i].push_back({li, bc, sio_binds[i][j].data()});
             }
@@ -719,6 +771,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     b.memory = mid ? lookup(mems, mid) : VK_NULL_HANDLE;
                     b.memoryOffset = c.u64();
                     b.flags = (VkSparseMemoryBindFlags)c.u32();
+                    if (__builtin_expect(snapshot_recording && c.ok && li, 0)) {
+                        snap_tracker.record_sparse_img_tile_bind(iid, {b.subresource, b.offset, b.extent, mid, b.memoryOffset, (uint32_t)b.flags, 0ull});
+                    }
                 }
                 if (li && bc > 0) sib_vec[i].push_back({li, bc, sib_binds[i][j].data()});
             }
@@ -740,6 +795,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         break;
     }
     case SMCL_OP_BIND_BUF_MEM: {
+        const size_t snap_op_start = c.off;
         uint64_t bid = c.u64(), mid = c.u64(), off = c.u64();
         buf_bind_mem[bid] = {mid, off};
         res_versions.on_bind_buf(bid, mid, off);
@@ -751,17 +807,23 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 if (stat_buf_bind_fail <= 10)
                     fprintf(stderr, "[replay] WARN: BindBufferMemory failed r=%d bid=0x%llx mid=0x%llx off=%llu\n",
                             (int)bbr, (unsigned long long)bid, (unsigned long long)mid, (unsigned long long)off);
-            } else if (off == 0) {
-                auto bsit = buf_sizes.find(bid);
-                auto msit = mem_sizes.find(mid);
-                if (bsit != buf_sizes.end() && msit != mem_sizes.end() && bsit->second >= msit->second) {
-                    mem_full_buf_id[mid] = bid;
+            } else {
+                if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                    snap_tracker.record_attach(SnapObjKind::Buffer, bid, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Memory, mid}});
+                }
+                if (off == 0) {
+                    auto bsit = buf_sizes.find(bid);
+                    auto msit = mem_sizes.find(mid);
+                    if (bsit != buf_sizes.end() && msit != mem_sizes.end() && bsit->second >= msit->second) {
+                        mem_full_buf_id[mid] = bid;
+                    }
                 }
             }
         }
         break;
     }
     case SMCL_OP_GET_BDA: {
+        const size_t snap_op_start = c.off;
         uint64_t bid = c.u64(), rec_bda = c.u64(), bsz = c.u64();
         VkBuffer b = lookup(bufs, bid);
         if (b && rec_bda && GetBufferDeviceAddress) {
@@ -779,11 +841,16 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                             (unsigned long long)rec_bda, (unsigned long long)live_bda, (unsigned long long)bsz);
                 register_bda(rec_bda, bsz, live_bda);
             }
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_attach(SnapObjKind::Buffer, bid, op, c.p + snap_op_start, c.off - snap_op_start);
+                snap_buf_bda_recs[bid] = {0u, bid, rec_bda, live_bda, bsz};
+            }
         }
         break;
     }
     case SMCL_OP_CREATE_IMAGE:
     case SMCL_OP_CREATE_IMAGE_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64();
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = (VkImageType)c.u32();
@@ -816,17 +883,52 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 }
             }
         }
+        const bool is_msaa_snap = ((snapshot_recording || restoring_snapshot) &&
+            ici.samples != VK_SAMPLE_COUNT_1_BIT &&
+            (ici.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0u);
+        if (is_msaa_snap) {
+            const VkFormat unorm_alias = snap_vk_format_srgb_to_unorm(ici.format);
+            if (unorm_alias != ici.format) {
+                ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                if (!vfmts.empty() && std::find(vfmts.begin(), vfmts.end(), unorm_alias) == vfmts.end()) {
+                    vfmts.push_back(unorm_alias);
+                }
+            }
+        }
         if (!vfmts.empty()) { flci.viewFormatCount = (uint32_t)vfmts.size(); flci.pViewFormats = vfmts.data(); ici.pNext = &flci; }
         VkImage im = VK_NULL_HANDLE;
+        const bool is_transient_att = ((ici.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0u);
         bool want_clear_usage = ((ici.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0u);
-        bool want_tap_src = (tap_cfg.enabled && want_clear_usage &&
-            ((ici.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0u));
+        bool want_tap_src = ((tap_cfg.enabled && want_clear_usage &&
+            ((ici.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0u)) ||
+            (snapshot_recording && want_clear_usage));
         VkImageUsageFlags orig_u = ici.usage;
+        if (want_clear_usage && is_transient_att) {
+            ici.usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        }
         if (want_clear_usage) ici.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (want_tap_src) ici.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (is_msaa_snap) {
+            if (snapshot_recording) ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (restoring_snapshot) {
+                const SnapMsaaClass mc = snap_vk_format_msaa_class(ici.format);
+                if (mc == SnapMsaaClass::DepthOnly || mc == SnapMsaaClass::StencilOnly || mc == SnapMsaaClass::DepthStencil) {
+                    ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                } else if (mc != SnapMsaaClass::Unsupported) {
+                    ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                }
+            }
+        }
         VkResult cr = CreateImage(dev, &ici, nullptr, &im);
+        if (cr != VK_SUCCESS && is_msaa_snap) {
+            ici.usage = (is_transient_att ? (orig_u & ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) : orig_u) |
+                        (want_clear_usage ? (VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT : (VkImageUsageFlags)0u) |
+                        (want_tap_src ? (VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_SRC_BIT : (VkImageUsageFlags)0u);
+            cr = CreateImage(dev, &ici, nullptr, &im);
+        }
         if (cr != VK_SUCCESS && want_tap_src && (orig_u & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u) {
-            ici.usage = orig_u | (want_clear_usage ? (VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT : (VkImageUsageFlags)0u);
+            ici.usage = (is_transient_att ? (orig_u & ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) : orig_u) |
+                        (want_clear_usage ? (VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT : (VkImageUsageFlags)0u);
             cr = CreateImage(dev, &ici, nullptr, &im);
         }
         if (cr != VK_SUCCESS && want_clear_usage && (orig_u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
@@ -839,11 +941,16 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             img_flags[id] = ici.flags;
             img_metas[id] = {ici.format, ici.mipLevels, ici.arrayLayers,
                 (ici.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0u,
-                ici.extent.width, ici.extent.height, (uint32_t)ici.samples, false,
+                ici.extent.width, ici.extent.height, ici.extent.depth, (uint32_t)ici.samples, false,
                 (ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u,
-                (uint32_t)orig_u, (uint32_t)ici.flags, 0u, 0u};
+                (uint32_t)orig_u, (uint32_t)ici.flags, 0u, 0u, ici.imageType, ici.tiling,
+                (ici.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u};
+            live_img_dims[im] = {ici.mipLevels, (ici.imageType == VK_IMAGE_TYPE_3D) ? 1u : ici.arrayLayers};
             cow_sync_img_meta(id, img_metas[id]);
             layout_tracker.set_whole(im, VK_IMAGE_LAYOUT_UNDEFINED);
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::Image, id, op, c.p + snap_op_start, c.off - snap_op_start);
+            }
         } else {
             stat_img_fail++;
             if (stat_img_fail <= 10)
@@ -854,6 +961,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         break;
     }
     case SMCL_OP_BIND_IMG_MEM: {
+        const size_t snap_op_start = c.off;
         uint64_t iid = c.u64(), mid = c.u64(), off = c.u64();
         VkImage im = lookup(imgs, iid); VkDeviceMemory m = lookup(mems, mid);
         if (im && m) {
@@ -945,8 +1053,11 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             }
             // Zero-clear newly created dedicated images (both fallback and app-dedicated DEVICE_LOCAL);
             // NEVER wipe app placed-heap memory (those heaps are already zeroed once at ALLOC_MEM!).
+            if (bound_ok && __builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_attach(SnapObjKind::Image, iid, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Memory, mid}});
+            }
             bool is_app_ded_img = (mem_is_ded_img.count(mid) != 0);
-            if (bound_ok && (used_dedicated || is_app_ded_img) && !is_hv) {
+            if (bound_ok && !restoring_snapshot && (used_dedicated || is_app_ded_img) && !is_hv) {
                 auto im_it = img_metas.find(iid);
                 if (im_it != img_metas.end()) {
                     VkFormat fmt = im_it->second.fmt;
@@ -1031,6 +1142,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         break;
     }
     case SMCL_OP_CREATE_SWAPCHAIN_IMG: {
+        const size_t snap_op_start = c.off;
         uint64_t id = c.u64();
         VkFormat fmt = (VkFormat)c.u32();
         uint32_t w = c.u32(), h = c.u32();
@@ -1047,13 +1159,20 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             VkDeviceMemory sm = VK_NULL_HANDLE;
             if (AllocateMemory(dev, &mai, nullptr, &sm) == VK_SUCCESS && sm) BindImageMemory(dev, im, sm, 0);
             imgs[id] = im;
-            img_metas[id] = {fmt, 1u, 1u, true, w, h, 1u, true, true};
+            img_metas[id] = {fmt, 1u, 1u, true, w, h, 1u, 1u, true, true,
+                             (uint32_t)ici.usage, (uint32_t)ici.flags, 0u, 0u, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL};
+            live_img_dims[im] = {1u, 1u};
+            layout_tracker.set_whole(im, VK_IMAGE_LAYOUT_UNDEFINED);
             cow_sync_img_meta(id, img_metas[id]);
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::Image, id, op, c.p + snap_op_start, c.off - snap_op_start);
+            }
         }
         break;
     }
     case SMCL_OP_CREATE_IMG_VIEW:
     case SMCL_OP_CREATE_IMG_VIEW_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t vid = c.u64(), iid = c.u64();
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = lookup(imgs, iid);
@@ -1099,6 +1218,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 if (ivsl.sliceCount != 0u) rec.ext_mask |= 4u;
             }
             img_view_recs[vid] = rec;
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::ImageView, vid, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Image, iid}});
+            }
             if (tap_cfg.enabled) {
                 view_metas[vid] = {iid, vci.format, vci.subresourceRange.aspectMask,
                                    vci.subresourceRange.baseMipLevel, vci.subresourceRange.baseArrayLayer};
@@ -1115,6 +1237,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
     }
     case SMCL_OP_CREATE_BUF_VIEW:
     case SMCL_OP_CREATE_BUF_VIEW_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t bvid = c.u64(), bid = c.u64();
         VkBufferViewCreateInfo bvci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
         bvci.buffer = lookup(bufs, bid);
@@ -1129,6 +1252,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         if (bvr == VK_SUCCESS && bv) {
             bviews[bvid] = bv;
             buf_view_recs[bvid] = {bid, bvci.format, bvci.offset, bvci.range, usage2};
+            if (__builtin_expect(snapshot_recording && c.ok, 0)) {
+                snap_tracker.record_create(SnapObjKind::BufferView, bvid, op, c.p + snap_op_start, c.off - snap_op_start, {{SnapObjKind::Buffer, bid}});
+            }
         }
         else {
             stat_bview_fail++;
@@ -1140,6 +1266,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
     }
     case SMCL_OP_CREATE_SAMPLER:
     case SMCL_OP_CREATE_SAMPLER_V2: {
+        const size_t snap_op_start = c.off;
         uint64_t sid = c.u64();
         VkSamplerCreateInfo sci{};
         if (!c.pod(sci)) break;
@@ -1156,7 +1283,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             if (em & 2u) { rmc.reductionMode = (VkSamplerReductionMode)c.u32(); link_s(&rmc); }
         }
         VkSampler s = VK_NULL_HANDLE;
-        if (CreateSampler(dev, &sci, nullptr, &s) == VK_SUCCESS && s) samps[sid] = s;
+        if (CreateSampler(dev, &sci, nullptr, &s) == VK_SUCCESS && s) { samps[sid] = s; if (__builtin_expect(snapshot_recording && c.ok, 0)) snap_tracker.record_create(SnapObjKind::Sampler, sid, op, c.p + snap_op_start, c.off - snap_op_start); }
         else stat_samp_fail++;
         break;
     }
