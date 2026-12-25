@@ -164,6 +164,7 @@ SmCaptureSessionState sm_calllog_session_state();
 uint64_t sm_calllog_capture_errors();
 uint64_t sm_calllog_next_frame_id();
 bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path);
+bool sm_calllog_should_dump_live_frame_ex(uint64_t mono_fid, std::string& out_rgb_path, std::string& out_depth_path);
 std::string sm_calllog_get_dir();
 
 // Resource Pool & Object Creation hooks (always active when g_sm_calllog_enabled)

@@ -57,6 +57,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandPool(VkDevice d, VkCommandPool poo
                 kv.second->cmds.clear();
                 kv.second->snap_ops.clear();
                 kv.second->active_rps.clear();
+                kv.second->reset_depth_tracking();
                 kv.second->has_exec_cmds = false;
                 kv.second->sr_is_reusable = kv.second->is_secondary;
                 kv.second->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
@@ -74,6 +75,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandBuffer(VkCommandBuffer cb, VkComma
         rec->cmds.clear();
         rec->snap_ops.clear();
         rec->active_rps.clear();
+        rec->reset_depth_tracking();
         rec->has_exec_cmds = false;
         rec->sr_is_reusable = rec->is_secondary;
         rec->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
@@ -89,6 +91,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
         rec->cmds.clear();
         rec->snap_ops.clear();
         rec->active_rps.clear();
+        rec->reset_depth_tracking();
         rec->has_exec_cmds = false;
         const VkCommandBufferUsageFlags uflags = bi ? bi->flags : 0u;
         rec->sr_is_reusable = smrast::capture::skip_render_cb_is_reusable(rec->is_secondary, uflags);
@@ -149,20 +152,47 @@ static void apply_cb_snap_ops_submit(DevData* dd,
                                      const uint64_t* sig_bin, uint32_t sig_cnt) {
     if (!sm_calllog_is_snapshot_mode()) return;
     std::vector<const std::vector<smrast::capture::CbSnapOp>*> op_ptrs;
-    std::shared_lock<std::shared_mutex> clk(dd->cb_mtx);
-    if (cbs && cb_cnt > 0u) {
-        op_ptrs.reserve(cb_cnt);
-        for (uint32_t j = 0; j < cb_cnt; ++j) {
-            auto it = dd->cb_map.find(cbs[j]);
-            if (it != dd->cb_map.end() && !it->second->snap_ops.empty()) {
-                op_ptrs.push_back(&it->second->snap_ops);
+    std::vector<smrast::capture::DepthPassHit> sub_depth_hits;
+    {
+        std::shared_lock<std::shared_mutex> clk(dd->cb_mtx);
+        if (cbs && cb_cnt > 0u) {
+            op_ptrs.reserve(cb_cnt);
+            for (uint32_t j = 0; j < cb_cnt; ++j) {
+                auto it = dd->cb_map.find(cbs[j]);
+                if (it != dd->cb_map.end()) {
+                    if (!it->second->snap_ops.empty()) {
+                        op_ptrs.push_back(&it->second->snap_ops);
+                    }
+                    if (!it->second->depth_passes.empty()) {
+                        sub_depth_hits.insert(sub_depth_hits.end(),
+                                              it->second->depth_passes.begin(),
+                                              it->second->depth_passes.end());
+                    }
+                }
+            }
+        }
+        smrast::capture::mid_session_tracker().on_submit_apply(
+            wait_bin, wait_cnt,
+            op_ptrs.empty() ? nullptr : op_ptrs.data(), (uint32_t)op_ptrs.size(),
+            sig_bin, sig_cnt);
+    }
+    if (!sub_depth_hits.empty()) {
+        std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
+        for (const auto& h : sub_depth_hits) {
+            if (!h.img || h.draws == 0u) continue;
+            auto it = dd->frame_depth_cands.find(h.img);
+            if (it == dd->frame_depth_cands.end()) {
+                dd->frame_depth_cands.emplace(h.img, h);
+            } else {
+                auto& dst = it->second;
+                if (h.has_clear && (!dst.has_clear || h.draws >= dst.draws)) {
+                    dst.clear_z = h.clear_z;
+                    dst.has_clear = true;
+                }
+                dst.draws += h.draws;
             }
         }
     }
-    smrast::capture::mid_session_tracker().on_submit_apply(
-        wait_bin, wait_cnt,
-        op_ptrs.empty() ? nullptr : op_ptrs.data(), (uint32_t)op_ptrs.size(),
-        sig_bin, sig_cnt);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hk_EndCommandBuffer(VkCommandBuffer cb) {

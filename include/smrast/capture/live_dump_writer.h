@@ -88,6 +88,124 @@ inline bool write_live_ppm_atomic(const std::string& path, uint32_t w, uint32_t 
     return true;
 }
 
+// =============================================================================
+// Hardware Z-Buffer Readback Format ("SMZ1") + Nearest-Stride Downsampler
+// =============================================================================
+static constexpr uint32_t kSmzMaxWidth  = 518u;
+static constexpr uint32_t kSmzMaxHeight = 294u;
+
+struct SmzHeader {
+    char     magic[4];    // {'S','M','Z','1'}
+    uint32_t width;       // downsampled output width (<= 518), or 0 if no depth buffer
+    uint32_t height;      // downsampled output height (<= 294), or 0 if no depth buffer
+    uint32_t src_width;   // original hardware depth image width
+    uint32_t src_height;  // original hardware depth image height
+    uint32_t vk_format;   // VkFormat
+    uint32_t flags;       // bit 0: is_reversed_z (has_clear ? clear_z < 0.5f : true), bit 1: has_clear
+    float    clear_z;     // hardware depth clear value
+};
+static_assert(sizeof(SmzHeader) == 32, "SmzHeader must be 32 bytes");
+
+inline uint32_t make_smz_flags(bool has_clear, float clear_z) noexcept {
+    const bool is_reversed_z = has_clear ? (clear_z < 0.5f) : true;
+    return (is_reversed_z ? 1u : 0u) | (has_clear ? 2u : 0u);
+}
+
+inline uint32_t depth_format_bytes_per_pixel(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+            return 2u;
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return 4u;
+        default:
+            return 0u;
+    }
+}
+
+inline float decode_depth_pixel_f32(const uint8_t* src, size_t idx, VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_D16_UNORM_S8_UINT: {
+            uint16_t v = 0u;
+            std::memcpy(&v, src + idx * 2u, sizeof(v));
+            return static_cast<float>(v) / 65535.0f;
+        }
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D24_UNORM_S8_UINT: {
+            uint32_t v = 0u;
+            std::memcpy(&v, src + idx * 4u, sizeof(v));
+            return static_cast<float>(v & 0x00FFFFFFu) / 16777215.0f;
+        }
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT: {
+            float v = 0.0f;
+            std::memcpy(&v, src + idx * 4u, sizeof(v));
+            return v;
+        }
+        default:
+            return 0.0f;
+    }
+}
+
+// Convert hardware depth pixels copied with VK_IMAGE_ASPECT_DEPTH_BIT into f32 NDC depth.
+// When src_w > 518 || src_h > 294, downsamples to 518x294 using exact center-pixel nearest
+// sampling (NEVER bilinear — zero ghost walls at depth discontinuities).
+inline void convert_depth_to_f32_nearest(const uint8_t* src, uint32_t src_w, uint32_t src_h,
+                                         VkFormat fmt, std::vector<float>& out_pixels,
+                                         uint32_t& out_w, uint32_t& out_h) {
+    if (!src || src_w == 0u || src_h == 0u || depth_format_bytes_per_pixel(fmt) == 0u) {
+        out_w = 0u;
+        out_h = 0u;
+        out_pixels.clear();
+        return;
+    }
+    const bool need_ds = (src_w > kSmzMaxWidth || src_h > kSmzMaxHeight);
+    out_w = need_ds ? kSmzMaxWidth : src_w;
+    out_h = need_ds ? kSmzMaxHeight : src_h;
+    out_pixels.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h));
+    float* dst = out_pixels.data();
+    for (uint32_t y = 0u; y < out_h; ++y) {
+        const uint32_t sy = need_ds
+            ? std::min<uint32_t>(src_h - 1u, static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h + (src_h / 2u)) / out_h))
+            : y;
+        const size_t row_off = static_cast<size_t>(sy) * static_cast<size_t>(src_w);
+        const size_t dst_off = static_cast<size_t>(y) * static_cast<size_t>(out_w);
+        for (uint32_t x = 0u; x < out_w; ++x) {
+            const uint32_t sx = need_ds
+                ? std::min<uint32_t>(src_w - 1u, static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w + (src_w / 2u)) / out_w))
+                : x;
+            dst[dst_off + x] = decode_depth_pixel_f32(src, row_off + sx, fmt);
+        }
+    }
+}
+
+inline bool write_live_smz_atomic(const std::string& path, const SmzHeader& hdr, const float* pixels) {
+    if (path.empty()) return false;
+    const size_t n = static_cast<size_t>(hdr.width) * static_cast<size_t>(hdr.height);
+    if (n > 0u && !pixels) return false;
+    std::string tmp_path = path + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (std::fwrite(&hdr, sizeof(SmzHeader), 1u, f) == 1u);
+    if (ok && n > 0u && pixels != nullptr) {
+        ok = (std::fwrite(pixels, sizeof(float), n, f) == n);
+    }
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
 static constexpr uint32_t kLiveDumpSlotCount = 4u;
 
 struct LiveDumpSlotBookkeeping {

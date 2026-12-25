@@ -146,6 +146,21 @@ struct CbRec {
         std::vector<VkImageView> imageless_views;
     };
     std::vector<ActiveRp> active_rps;
+    uint32_t total_draws = 0u;
+    VkImage active_depth_img = VK_NULL_HANDLE;
+    uint32_t active_depth_draws = 0u;
+    float active_depth_clear_z = 0.0f;
+    bool active_depth_has_clear = false;
+    std::vector<smrast::capture::DepthPassHit> depth_passes;
+
+    void reset_depth_tracking() {
+        total_draws = 0u;
+        active_depth_img = VK_NULL_HANDLE;
+        active_depth_draws = 0u;
+        active_depth_clear_z = 0.0f;
+        active_depth_has_clear = false;
+        depth_passes.clear();
+    }
 };
 
 struct ScInfo {
@@ -250,6 +265,11 @@ struct DevData {
 
     // P2-1: 4-slot rotating async live frame readback ring + background PPM writer
     // (4 slots space binary done_sem reuse past WSI present consumption; buffers allocate lazily per used slot)
+    // Per-frame main scene depth attachment candidates (merged at QueueSubmit, consumed at QueuePresent)
+    std::mutex depth_cand_mtx;
+    std::unordered_map<VkImage, smrast::capture::DepthPassHit> frame_depth_cands;
+    std::unordered_map<VkImage, smrast::capture::DepthPassHit> last_frame_depth_cands;
+
     struct LiveDumpSlot {
         VkCommandBuffer cb = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -263,6 +283,12 @@ struct DevData {
         VkFormat fmt = VK_FORMAT_UNDEFINED;
         bool coherent = false;
         std::string path;
+        uint32_t depth_w = 0, depth_h = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkDeviceSize depth_offset = 0;
+        float depth_clear_z = 0.0f;
+        bool depth_has_clear = false;
+        std::string depth_path;
     };
     std::mutex live_mtx;
     std::condition_variable live_cv;
@@ -673,7 +699,9 @@ void stop_and_destroy_live_dumps(DevData* dd, VkDevice d);
 bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, uint32_t h,
                                     VkFormat fmt, const std::string& path,
                                     uint32_t wait_cnt, const VkSemaphore* wait_sems,
-                                    VkSemaphore* out_done_sem);
+                                    VkSemaphore* out_done_sem,
+                                    const smrast::capture::MainDepthSnapInfo* depth_info = nullptr,
+                                    const std::string& depth_path = {});
 uint8_t get_queue_slot(DevData* dd, VkQueue q);
 VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue(VkDevice d, uint32_t qf, uint32_t qi, VkQueue* q);
 VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2* info, VkQueue* q);

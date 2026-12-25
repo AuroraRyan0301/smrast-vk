@@ -38,11 +38,49 @@ struct CbSnapOp {
     uint32_t u1 = 0u;       // query_count
 };
 
+inline VkImageAspectFlags format_aspect_mask(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+        case VK_FORMAT_S8_UINT:
+            return VK_IMAGE_ASPECT_STENCIL_BIT;
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
 struct RpAttFinalLayout {
     VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool has_separate_stencil = false;
     VkImageLayout stencil_final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool load_clear = false;
+};
+
+struct DepthPassHit {
+    VkImage img = VK_NULL_HANDLE;
+    uint32_t draws = 0u;
+    float clear_z = 0.0f;
+    bool has_clear = false;
+};
+
+struct MainDepthSnapInfo {
+    VkImage img = VK_NULL_HANDLE;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout stencil_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageAspectFlags barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    float clear_z = 0.0f;
+    bool has_clear = false;
+    uint32_t draws = 0u;
 };
 
 struct MidSnapDeviceCtx {
@@ -213,6 +251,16 @@ public:
     void on_binary_sem_signal(VkSemaphore sem);
     void on_present_apply(VkImage pimg, const VkSemaphore* wait_sems, uint32_t wait_cnt);
 
+    // Per-frame main scene depth attachment resolution & scoring for hardware Z-Buffer snap.
+    bool resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
+                              const VkImageView* imageless_views, uint32_t imageless_cnt,
+                              uint32_t clear_cnt, const VkClearValue* clears,
+                              VkImage& out_img, float& out_clear_z, bool& out_has_clear) const;
+    VkImage resolve_iview_depth_img(VkImageView iv) const;
+    bool pick_main_scene_depth(const std::unordered_map<VkImage, DepthPassHit>& cands,
+                               uint32_t sw_w, uint32_t sw_h,
+                               MainDepthSnapInfo& out) const;
+
     // Bit-exact SMSN01 live GPU state snapshot export (fail-closed, atomic .tmp -> rename + SHA-256).
     using ShadowSyncFn = std::function<void(VkDeviceMemory mem, uint64_t total_sz,
                                             uint64_t off, const uint8_t* data, uint64_t len)>;
@@ -287,7 +335,7 @@ private:
     void clear_locked();
     void on_destroy_meta_locked(smrast::replay::SnapObjKind kind, uint64_t obj_id);
 
-    std::mutex mtx_;
+    mutable std::mutex mtx_;
     std::mutex ds_mtx_; // Lock order: mtx_ -> ds_mtx_ (keeps vkUpdateDescriptorSets off mtx_!)
     MidSnapDeviceCtx dev_ctx_{};
     bool has_dev_ = false;

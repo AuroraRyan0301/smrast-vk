@@ -12142,3 +12142,340 @@ TEST_CASE("tier3 skip_render: causal color-RT readback tracker keeps readback RT
     CHECK_FALSE(ctrl.is_image_readback_rt(dev, img_hzb));
     CHECK_FALSE(ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb));
 }
+
+TEST_CASE("zsnap: request protocol snap_rgbd and snap_depth") {
+    using smrast::capture::g_cl;
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_cl.inited = false;
+        g_cl.recording = false;
+        g_cl.present_frames = 0;
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        g_cl.mapped.clear();
+    }
+    char tmpl[] = "/tmp/smrast_zsnap_req_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    std::string dir(td);
+    setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+    setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+    unsetenv("SMRAST_CALLLOG_LIVE_DUMP");
+    sm_calllog_set_standalone_layer(true);
+    sm_calllog_init_env();
+    REQUIRE(g_sm_calllog_enabled);
+
+    std::string rgb_p, dep_p;
+    CHECK_FALSE(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+
+    // 1. calllog.snap: "snap" -> rgb only
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == dir + "/snap.ppm");
+    CHECK(dep_p.empty());
+
+    // 2. calllog.snap: "snap /tmp/only_rgb.ppm" -> rgb only
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap /tmp/only_rgb.ppm\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == "/tmp/only_rgb.ppm");
+    CHECK(dep_p.empty());
+
+    // 3. calllog.snap: "snap_rgbd <rgb> <dep>" -> both paths atomic same-frame
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_rgbd /tmp/zsnap_rgb.ppm /tmp/zsnap_dep.smz\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == "/tmp/zsnap_rgb.ppm");
+    CHECK(dep_p == "/tmp/zsnap_dep.smz");
+
+    // 4. calllog.snap: "snap_rgbd" defaults (0 args and 1 arg)
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_rgbd\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == dir + "/snap.ppm");
+    CHECK(dep_p == dir + "/snap_depth.smz");
+
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_rgbd rel_rgb.ppm\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == dir + "/rel_rgb.ppm");
+    CHECK(dep_p == dir + "/snap_depth.smz");
+
+    // 5. calllog.snap: "snap_depth <dep>" -> depth-only
+    {
+        FILE* f = fopen((dir + "/calllog.snap").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_depth /tmp/only_dep.smz\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p.empty());
+    CHECK(dep_p == "/tmp/only_dep.smz");
+
+    // 6. calllog.req fallback: "snap_depth" default + "snap_rgbd"
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_depth\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p.empty());
+    CHECK(dep_p == dir + "/snap_depth.smz");
+    CHECK(access((dir + "/calllog.req").c_str(), F_OK) != 0);
+
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap_rgbd a.ppm b.smz\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame_ex(1, rgb_p, dep_p));
+    CHECK(rgb_p == dir + "/a.ppm");
+    CHECK(dep_p == dir + "/b.smz");
+
+    sm_calllog_shutdown();
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+    int rc = system(("rm -rf " + dir).c_str());
+    CHECK(rc == 0);
+}
+
+TEST_CASE("zsnap: SMZ1 decoder for D32F/D32FS8/D24S8/D16 and nearest-stride zero-blending downsample") {
+    using namespace smrast::capture;
+    static_assert(sizeof(SmzHeader) == 32, "SmzHeader must be 32 bytes");
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_D16_UNORM), 2u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_D16_UNORM_S8_UINT), 2u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_X8_D24_UNORM_PACK32), 4u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_D24_UNORM_S8_UINT), 4u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_D32_SFLOAT), 4u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_D32_SFLOAT_S8_UINT), 4u);
+    CHECK_EQ(depth_format_bytes_per_pixel(VK_FORMAT_R8G8B8A8_UNORM), 0u);
+
+    std::vector<float> out;
+    uint32_t ow = 0u, oh = 0u;
+
+    // 1. D32_SFLOAT & D32_SFLOAT_S8_UINT exact 1:1
+    {
+        const float src[4] = {0.0f, 0.05f, 0.5f, 1.0f};
+        convert_depth_to_f32_nearest(reinterpret_cast<const uint8_t*>(src), 2u, 2u, VK_FORMAT_D32_SFLOAT, out, ow, oh);
+        CHECK_EQ(ow, 2u); CHECK_EQ(oh, 2u); REQUIRE_EQ(out.size(), 4u);
+        for (size_t i = 0; i < 4; ++i) CHECK(std::fabs(out[i] - src[i]) < 1e-7f);
+
+        convert_depth_to_f32_nearest(reinterpret_cast<const uint8_t*>(src), 2u, 2u, VK_FORMAT_D32_SFLOAT_S8_UINT, out, ow, oh);
+        CHECK_EQ(ow, 2u); CHECK_EQ(oh, 2u); REQUIRE_EQ(out.size(), 4u);
+        for (size_t i = 0; i < 4; ++i) CHECK(std::fabs(out[i] - src[i]) < 1e-7f);
+    }
+
+    // 2. D24_UNORM_S8_UINT (upper 8 bits ignored/masked)
+    {
+        const uint32_t d0 = 0xAB000000u | 0u;
+        const uint32_t d1 = 0xCD000000u | 0x400000u; // 0x400000 / 0xFFFFFF ~= 0.25
+        const uint32_t d2 = 0xEF000000u | 0x800000u; // ~= 0.50
+        const uint32_t d3 = 0x12000000u | 0xFFFFFFu; // 1.0
+        const uint32_t src[4] = {d0, d1, d2, d3};
+        convert_depth_to_f32_nearest(reinterpret_cast<const uint8_t*>(src), 2u, 2u, VK_FORMAT_D24_UNORM_S8_UINT, out, ow, oh);
+        CHECK_EQ(ow, 2u); CHECK_EQ(oh, 2u); REQUIRE_EQ(out.size(), 4u);
+        CHECK(std::fabs(out[0] - 0.0f) < 1e-6f);
+        CHECK(std::fabs(out[1] - (static_cast<float>(0x400000u) / 16777215.0f)) < 1e-6f);
+        CHECK(std::fabs(out[2] - (static_cast<float>(0x800000u) / 16777215.0f)) < 1e-6f);
+        CHECK(std::fabs(out[3] - 1.0f) < 1e-6f);
+    }
+
+    // 3. D16_UNORM
+    {
+        const uint16_t src[4] = {0u, 16384u, 32768u, 65535u};
+        convert_depth_to_f32_nearest(reinterpret_cast<const uint8_t*>(src), 2u, 2u, VK_FORMAT_D16_UNORM, out, ow, oh);
+        CHECK_EQ(ow, 2u); CHECK_EQ(oh, 2u); REQUIRE_EQ(out.size(), 4u);
+        CHECK(std::fabs(out[0] - 0.0f) < 1e-6f);
+        CHECK(std::fabs(out[1] - (16384.0f / 65535.0f)) < 1e-6f);
+        CHECK(std::fabs(out[2] - (32768.0f / 65535.0f)) < 1e-6f);
+        CHECK(std::fabs(out[3] - 1.0f) < 1e-6f);
+    }
+
+    // 4. Nearest-stride downsample 1920x1080 -> 518x294 with sharp step edge (ZERO bilinear ghosting!)
+    {
+        constexpr uint32_t W = 1920u, H = 1080u;
+        std::vector<float> src(static_cast<size_t>(W) * H, 0.05f);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = W / 2u; x < W; ++x) {
+                src[static_cast<size_t>(y) * W + x] = 0.95f;
+            }
+        }
+        convert_depth_to_f32_nearest(reinterpret_cast<const uint8_t*>(src.data()), W, H, VK_FORMAT_D32_SFLOAT, out, ow, oh);
+        CHECK_EQ(ow, 518u);
+        CHECK_EQ(oh, 294u);
+        REQUIRE_EQ(out.size(), static_cast<size_t>(518u) * 294u);
+        uint32_t near_cnt = 0u, far_cnt = 0u, blended_cnt = 0u;
+        for (float v : out) {
+            if (std::fabs(v - 0.05f) < 1e-7f) ++near_cnt;
+            else if (std::fabs(v - 0.95f) < 1e-7f) ++far_cnt;
+            else ++blended_cnt;
+        }
+        CHECK_EQ(blended_cnt, 0u);
+        CHECK(near_cnt > 70000u);
+        CHECK(far_cnt > 70000u);
+
+        // Atomic SMZ1 write + readback verification
+        std::string smz_path = "/tmp/smrast_ut_zsnap_test.smz";
+        SmzHeader hdr{};
+        std::memcpy(hdr.magic, "SMZ1", 4);
+        hdr.width = ow; hdr.height = oh;
+        hdr.src_width = W; hdr.src_height = H;
+        hdr.vk_format = static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT);
+        hdr.flags = make_smz_flags(true, 0.0f);
+        hdr.clear_z = 0.0f;
+        CHECK(write_live_smz_atomic(smz_path, hdr, out.data()));
+        FILE* rf = fopen(smz_path.c_str(), "rb");
+        REQUIRE(rf != nullptr);
+        SmzHeader rh{};
+        REQUIRE_EQ(fread(&rh, sizeof(SmzHeader), 1u, rf), 1u);
+        CHECK(std::memcmp(rh.magic, "SMZ1", 4) == 0);
+        CHECK_EQ(rh.width, 518u); CHECK_EQ(rh.height, 294u);
+        CHECK_EQ(rh.src_width, 1920u); CHECK_EQ(rh.src_height, 1080u);
+        CHECK_EQ(rh.flags, 3u); // bit0=reversed_z, bit1=has_clear
+        std::vector<float> rp(static_cast<size_t>(518u) * 294u);
+        REQUIRE_EQ(fread(rp.data(), sizeof(float), rp.size(), rf), rp.size());
+        fclose(rf);
+        CHECK(std::fabs(rp[0] - 0.05f) < 1e-7f);
+        CHECK(std::fabs(rp[517] - 0.95f) < 1e-7f);
+        unlink(smz_path.c_str());
+
+        // Empty 32-byte SMZ1 marker
+        SmzHeader eh{};
+        std::memcpy(eh.magic, "SMZ1", 4);
+        CHECK(write_live_smz_atomic(smz_path, eh, nullptr));
+        FILE* ef = fopen(smz_path.c_str(), "rb");
+        REQUIRE(ef != nullptr);
+        fseek(ef, 0, SEEK_END);
+        CHECK_EQ(ftell(ef), 32L);
+        fclose(ef);
+        unlink(smz_path.c_str());
+    }
+}
+
+TEST_CASE("zsnap: MidSessionTracker pick_main_scene_depth scoring and reversed-Z detection") {
+    using namespace smrast::capture;
+    MidSessionTracker tr;
+
+    auto mk_img = [&](uint64_t id, uint32_t w, uint32_t h, VkFormat fmt, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                      VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) -> VkImage {
+        VkImage im = reinterpret_cast<VkImage>(static_cast<uintptr_t>(id));
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {w, h, 1u};
+        ci.mipLevels = 1u;
+        ci.arrayLayers = 1u;
+        ci.samples = samples;
+        ci.usage = usage;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        tr.on_create_img_meta(im, ci);
+        tr.on_bind_img_meta(im, reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(0x90000 + id)), 0u);
+        return im;
+    };
+
+    VkImage im_main   = mk_img(0x1001, 1920u, 1080u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_shadow = mk_img(0x1002, 2048u, 2048u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_ui     = mk_img(0x1003, 1920u, 1080u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_d24s8  = mk_img(0x1004, 1280u, 720u, VK_FORMAT_D24_UNORM_S8_UINT);
+
+    // Transition all 4 into valid depth layouts via submit ops
+    std::vector<CbSnapOp> ops;
+    auto push_bar = [&](VkImage im, VkImageAspectFlags asp, VkImageLayout lay) {
+        CbSnapOp op{};
+        op.kind = CbSnapOp::Kind::ImageBarrier;
+        op.image = im;
+        op.range = {asp, 0u, 1u, 0u, 1u};
+        op.new_layout = lay;
+        ops.push_back(op);
+    };
+    push_bar(im_main,   VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    push_bar(im_shadow, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    push_bar(im_ui,     VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    push_bar(im_d24s8,  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    const std::vector<CbSnapOp>* ptrs[1] = {&ops};
+    tr.on_submit_apply(nullptr, 0u, ptrs, 1u, nullptr, 0u);
+
+    // Case 1: 1920x1080 main scene (450 draws, reversed-Z clear 0.0) beats 2048x2048 shadow map (3000 draws) & 2-draw UI pass
+    std::unordered_map<VkImage, DepthPassHit> cands;
+    cands[im_shadow] = {im_shadow, 3000u, 1.0f, true};
+    cands[im_ui]     = {im_ui,     2u,    0.0f, true};
+    cands[im_main]   = {im_main,   450u,  0.0f, true};
+
+    MainDepthSnapInfo picked{};
+    REQUIRE(tr.pick_main_scene_depth(cands, 1920u, 1080u, picked));
+    CHECK_EQ(picked.img, im_main);
+    CHECK_EQ(picked.w, 1920u);
+    CHECK_EQ(picked.h, 1080u);
+    CHECK_EQ(picked.fmt, VK_FORMAT_D32_SFLOAT);
+    CHECK_EQ(picked.depth_layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    CHECK_EQ(picked.barrier_aspect, VK_IMAGE_ASPECT_DEPTH_BIT);
+    CHECK(picked.has_clear);
+    CHECK(std::fabs(picked.clear_z - 0.0f) < 1e-6f);
+    CHECK_EQ(make_smz_flags(picked.has_clear, picked.clear_z), 3u); // reversed-Z + has_clear
+
+    // Case 2: Standard-Z D24_UNORM_S8_UINT (clear_z = 1.0) gets combined DEPTH|STENCIL barrier & reversed_z=0
+    std::unordered_map<VkImage, DepthPassHit> cands2;
+    cands2[im_d24s8] = {im_d24s8, 120u, 1.0f, true};
+    MainDepthSnapInfo picked2{};
+    REQUIRE(tr.pick_main_scene_depth(cands2, 1280u, 720u, picked2));
+    CHECK_EQ(picked2.img, im_d24s8);
+    CHECK_EQ(picked2.barrier_aspect, static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+    CHECK_EQ(make_smz_flags(picked2.has_clear, picked2.clear_z), 2u); // standard-Z (bit0=0), has_clear (bit1=1)
+
+    // Case 3: Separate stencil layout forces DEPTH-only barrier_aspect
+    std::vector<CbSnapOp> ops2;
+    CbSnapOp sep_op{};
+    sep_op.kind = CbSnapOp::Kind::ImageBarrier;
+    sep_op.image = im_d24s8;
+    sep_op.range = {VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 1u, 0u, 1u};
+    sep_op.new_layout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+    ops2.push_back(sep_op);
+    const std::vector<CbSnapOp>* ptrs2[1] = {&ops2};
+    tr.on_submit_apply(nullptr, 0u, ptrs2, 1u, nullptr, 0u);
+    REQUIRE(tr.pick_main_scene_depth(cands2, 1280u, 720u, picked2));
+    CHECK_EQ(picked2.barrier_aspect, static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
+
+    // Case 4: resolve_rp_depth_att extracts clear_z + load_clear from RenderPass + Framebuffer + ImageView
+    VkImageView iv_main = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(0x2001));
+    VkRenderPass rp = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x3001));
+    VkFramebuffer fb = reinterpret_cast<VkFramebuffer>(static_cast<uintptr_t>(0x4001));
+    tr.on_create_iview_meta(iv_main, im_main, {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u});
+    std::vector<RpAttFinalLayout> finals(2);
+    finals[0] = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false, VK_IMAGE_LAYOUT_UNDEFINED, true};
+    finals[1] = {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, VK_IMAGE_LAYOUT_UNDEFINED, true};
+    tr.on_create_rp_meta(rp, std::move(finals));
+    tr.on_create_fb_meta(fb, {VK_NULL_HANDLE, iv_main});
+    VkClearValue clears[2]{};
+    clears[1].depthStencil = {0.0f, 0u};
+    VkImage r_img = VK_NULL_HANDLE; float r_cz = -1.0f; bool r_hc = false;
+    REQUIRE(tr.resolve_rp_depth_att(rp, fb, nullptr, 0u, 2u, clears, r_img, r_cz, r_hc));
+    CHECK_EQ(r_img, im_main);
+    CHECK(r_hc);
+    CHECK(std::fabs(r_cz - 0.0f) < 1e-6f);
+    CHECK_EQ(tr.resolve_iview_depth_img(iv_main), im_main);
+}

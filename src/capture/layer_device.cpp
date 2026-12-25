@@ -554,32 +554,45 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImage(VkDevice d, const VkImageCreateInf
     if (!ci) return dd->CreateImage(d, ci, c, out);
     VkImageCreateInfo ici = *ci;
     bool augmented = false;
-    if (g_sm_calllog_enabled && sm_calllog_is_snapshot_mode()) {
+    if (g_sm_calllog_enabled) {
         InstData* id = get_inst(dd->pd);
-        if (ici.samples == VK_SAMPLE_COUNT_1_BIT) {
-            if (!(ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        if (sm_calllog_is_snapshot_mode()) {
+            if (ici.samples == VK_SAMPLE_COUNT_1_BIT) {
+                if (!(ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                    !(ici.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
+                    VkImageCreateInfo cand = ici;
+                    cand.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    if (image_format_supports(id, dd->pd, cand)) {
+                        ici = cand;
+                        augmented = true;
+                    }
+                }
+            } else {
                 VkImageCreateInfo cand = ici;
-                cand.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                cand.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                if (smrast::replay::snap_vk_format_srgb_to_unorm(ici.format) != ici.format) {
+                    cand.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                }
                 if (image_format_supports(id, dd->pd, cand)) {
                     ici = cand;
                     augmented = true;
+                } else if (cand.flags != ici.flags) {
+                    cand.flags = ici.flags;
+                    if (image_format_supports(id, dd->pd, cand)) {
+                        ici = cand;
+                        augmented = true;
+                    }
                 }
             }
-        } else {
+        } else if (ici.samples == VK_SAMPLE_COUNT_1_BIT &&
+                   (smrast::capture::format_aspect_mask(ici.format) & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u &&
+                   !(ici.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+                   !(ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
             VkImageCreateInfo cand = ici;
-            cand.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-            if (smrast::replay::snap_vk_format_srgb_to_unorm(ici.format) != ici.format) {
-                cand.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-            }
+            cand.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             if (image_format_supports(id, dd->pd, cand)) {
                 ici = cand;
                 augmented = true;
-            } else if (cand.flags != ici.flags) {
-                cand.flags = ici.flags;
-                if (image_format_supports(id, dd->pd, cand)) {
-                    ici = cand;
-                    augmented = true;
-                }
             }
         }
     }
@@ -601,6 +614,11 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyImage(VkDevice d, VkImage im, const VkAlloc
     DevData* dd = get_dev(d);
     std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
     if (dd->lockstep_submit) slk.lock();
+    if (im) {
+        std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
+        dd->frame_depth_cands.erase(im);
+        dd->last_frame_depth_cands.erase(im);
+    }
     if (g_sm_calllog_enabled && im) {
         if (smrast::capture::skip_render().is_enabled()) {
             smrast::capture::skip_render().on_destroy_image(d, im);
@@ -720,23 +738,6 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroyPipelineLayout(VkDevice d, VkPipelineLayout
     if (g_sm_calllog_enabled && l) sm_calllog_on_destroy_obj(SMCL_DESTROY_PL, (uint64_t)(uintptr_t)l);
     get_dev(d)->DestroyPipelineLayout(d, l, c);
 }
-static VkImageAspectFlags format_aspect_mask(VkFormat fmt) {
-    switch (fmt) {
-        case VK_FORMAT_D16_UNORM:
-        case VK_FORMAT_X8_D24_UNORM_PACK32:
-        case VK_FORMAT_D32_SFLOAT:
-            return VK_IMAGE_ASPECT_DEPTH_BIT;
-        case VK_FORMAT_S8_UINT:
-            return VK_IMAGE_ASPECT_STENCIL_BIT;
-        case VK_FORMAT_D16_UNORM_S8_UINT:
-        case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT:
-            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        default:
-            return VK_IMAGE_ASPECT_COLOR_BIT;
-    }
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo* ci, const VkAllocationCallbacks* c, VkRenderPass* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateRenderPass(d, ci, c, out);
@@ -745,8 +746,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateRenderPass(VkDevice d, const VkRenderPas
         if (sm_calllog_is_snapshot_mode() && ci) {
             std::vector<smrast::capture::RpAttFinalLayout> finals(ci->attachmentCount);
             for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
-                finals[i].aspect_mask = format_aspect_mask(ci->pAttachments[i].format);
-                finals[i].final_layout = ci->pAttachments[i].finalLayout;
+                const auto& a = ci->pAttachments[i];
+                finals[i].aspect_mask = smrast::capture::format_aspect_mask(a.format);
+                finals[i].final_layout = a.finalLayout;
+                finals[i].load_clear = (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
             }
             smrast::capture::mid_session_tracker().on_create_rp_meta(*out, std::move(finals));
         }
@@ -801,8 +804,9 @@ static VkResult do_CreateRenderPass2(PFN_vkCreateRenderPass2 fn, VkDevice d, con
             std::vector<smrast::capture::RpAttFinalLayout> finals(ci->attachmentCount);
             for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
                 const auto& a = ci->pAttachments[i];
-                finals[i].aspect_mask = format_aspect_mask(a.format);
+                finals[i].aspect_mask = smrast::capture::format_aspect_mask(a.format);
                 finals[i].final_layout = a.finalLayout;
+                finals[i].load_clear = (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
                 for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(a.pNext); n; n = n->pNext) {
                     if (n->sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT) {
                         const auto* sl = reinterpret_cast<const VkAttachmentDescriptionStencilLayout*>(n);

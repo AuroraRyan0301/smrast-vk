@@ -347,32 +347,67 @@ uint64_t sm_calllog_next_frame_id() {
     return g_cl.present_frames + 1ull;
 }
 
-bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path) {
+bool sm_calllog_should_dump_live_frame_ex(uint64_t mono_fid, std::string& out_rgb_path, std::string& out_depth_path) {
+    out_rgb_path.clear();
+    out_depth_path.clear();
     if (!g_sm_calllog_enabled) return false;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     const std::string& ctrl_dir = !g_cl.base_dir.empty() ? g_cl.base_dir : g_cl.dir;
+    auto resolve_dest = [&](const std::string& tok, const char* fallback_name) -> std::string {
+        if (tok.empty()) return ctrl_dir + "/" + fallback_name;
+        if (tok[0] == '/') return tok;
+        return ctrl_dir + "/" + tok;
+    };
+    auto trim_tail = [](std::string& s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+            s.pop_back();
+        }
+    };
+    auto is_delim = [](char c) -> bool {
+        return c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == ':';
+    };
     auto parse_snap_dest = [&](const char* raw, bool allow_bare_path) -> bool {
         if (!raw) return false;
         const char* p = raw;
         while (*p == ' ' || *p == '\t') ++p;
-        if (strncmp(p, "snap", 4) == 0 &&
-            (p[4] == '\0' || p[4] == '\n' || p[4] == '\r' || p[4] == ' ' || p[4] == '\t' || p[4] == ':')) {
+        if (strncmp(p, "snap_rgbd", 9) == 0 && is_delim(p[9])) {
+            p += 9;
+            while (*p == ' ' || *p == '\t' || *p == ':') ++p;
+            std::string rest(p);
+            trim_tail(rest);
+            std::string tok0, tok1;
+            size_t i = 0;
+            while (i < rest.size() && rest[i] != ' ' && rest[i] != '\t') ++i;
+            tok0 = rest.substr(0, i);
+            while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
+            if (i < rest.size()) {
+                size_t j = i;
+                while (j < rest.size() && rest[j] != ' ' && rest[j] != '\t') ++j;
+                tok1 = rest.substr(i, j - i);
+            }
+            out_rgb_path = resolve_dest(tok0, "snap.ppm");
+            out_depth_path = resolve_dest(tok1, "snap_depth.smz");
+            return true;
+        }
+        if (strncmp(p, "snap_depth", 10) == 0 && is_delim(p[10])) {
+            p += 10;
+            while (*p == ' ' || *p == '\t' || *p == ':') ++p;
+            std::string rest(p);
+            trim_tail(rest);
+            out_rgb_path.clear();
+            out_depth_path = resolve_dest(rest, "snap_depth.smz");
+            return true;
+        }
+        if (strncmp(p, "snap", 4) == 0 && is_delim(p[4])) {
             p += 4;
             while (*p == ' ' || *p == '\t' || *p == ':') ++p;
         } else if (!allow_bare_path) {
             return false;
         }
         std::string custom(p);
-        while (!custom.empty() && (custom.back() == '\n' || custom.back() == '\r' || custom.back() == ' ' || custom.back() == '\t')) {
-            custom.pop_back();
-        }
-        if (custom.empty()) {
-            out_path = ctrl_dir + "/snap.ppm";
-        } else if (custom[0] == '/') {
-            out_path = custom;
-        } else {
-            out_path = ctrl_dir + "/" + custom;
-        }
+        trim_tail(custom);
+        out_rgb_path = resolve_dest(custom, "snap.ppm");
+        out_depth_path.clear();
         return true;
     };
     // Dedicated <base_dir>/calllog.snap checked FIRST (zero race with calllog.req start/stop!)
@@ -380,24 +415,28 @@ bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path)
         std::string snap_req = ctrl_dir + "/calllog.snap";
         if (access(snap_req.c_str(), F_OK) == 0) {
             FILE* rf = fopen(snap_req.c_str(), "r");
-            char rbuf[512]{};
+            char rbuf[1024]{};
             if (rf) { if (fgets(rbuf, sizeof(rbuf), rf)) {} fclose(rf); }
             unlink(snap_req.c_str());
             (void)parse_snap_dest(rbuf, /*allow_bare_path=*/true);
-            fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.snap) -> %s (recording=%d)\n",
-                    out_path.c_str(), (int)g_cl.recording);
+            fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.snap) -> rgb=%s depth=%s (recording=%d)\n",
+                    out_rgb_path.empty() ? "<none>" : out_rgb_path.c_str(),
+                    out_depth_path.empty() ? "<none>" : out_depth_path.c_str(),
+                    (int)g_cl.recording);
             return true;
         }
-        // Backward compatibility: <base_dir>/calllog.req containing "snap" / "snap <path>" / "snap:<path>"
+        // Backward compatibility: <base_dir>/calllog.req containing "snap*"
         std::string req = ctrl_dir + "/calllog.req";
         if (access(req.c_str(), F_OK) == 0) {
             FILE* rf = fopen(req.c_str(), "r");
-            char rbuf[512]{};
+            char rbuf[1024]{};
             if (rf) { if (fgets(rbuf, sizeof(rbuf), rf)) {} fclose(rf); }
             if (parse_snap_dest(rbuf, /*allow_bare_path=*/false)) {
                 unlink(req.c_str());
-                fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.req) -> %s (recording=%d)\n",
-                        out_path.c_str(), (int)g_cl.recording);
+                fprintf(stderr, "[SmCallLog] Zero-trace SNAP (calllog.req) -> rgb=%s depth=%s (recording=%d)\n",
+                        out_rgb_path.empty() ? "<none>" : out_rgb_path.c_str(),
+                        out_depth_path.empty() ? "<none>" : out_depth_path.c_str(),
+                        (int)g_cl.recording);
                 return true;
             }
         }
@@ -405,8 +444,14 @@ bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path)
     if (!g_cl.recording || !g_cl.live_dump.match(mono_fid)) return false;
     char buf[512];
     snprintf(buf, sizeof(buf), "%s/live_f%06llu.ppm", g_cl.live_dir.c_str(), (unsigned long long)mono_fid);
-    out_path = buf;
+    out_rgb_path = buf;
+    out_depth_path.clear();
     return true;
+}
+
+bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path) {
+    std::string depth_unused;
+    return sm_calllog_should_dump_live_frame_ex(mono_fid, out_path, depth_unused);
 }
 
 std::string sm_calllog_get_dir() {

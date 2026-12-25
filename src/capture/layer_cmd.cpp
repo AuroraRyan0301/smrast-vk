@@ -365,29 +365,46 @@ static inline bool sr_should_drop_draw_for_cb(const CbRec* rec) {
     return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_reason, rec->sr_active_occ_queries, rec->sr_rp_keep_live);
 }
 
+static inline void count_cb_draw(CbRec* rec) noexcept {
+    ++rec->total_draws;
+    if (rec->active_depth_img != VK_NULL_HANDLE) ++rec->active_depth_draws;
+}
+
+static inline void flush_active_depth_pass(CbRec* rec) {
+    if (rec->active_depth_img != VK_NULL_HANDLE && rec->active_depth_draws > 0u) {
+        rec->depth_passes.push_back(smrast::capture::DepthPassHit{
+            rec->active_depth_img, rec->active_depth_draws,
+            rec->active_depth_clear_z, rec->active_depth_has_clear});
+    }
+    rec->active_depth_img = VK_NULL_HANDLE;
+    rec->active_depth_draws = 0u;
+    rec->active_depth_clear_z = 0.0f;
+    rec->active_depth_has_clear = false;
+}
+
 VKAPI_ATTR void VKAPI_CALL hk_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW; c.u[0] = vc; c.u[1] = ic; c.u[2] = fv; c.u[3] = fi; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW; c.u[0] = vc; c.u[1] = ic; c.u[2] = fv; c.u[3] = fi; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDraw(cb, vc, ic, fv, fi);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX; c.u[0] = ic; c.u[1] = inst; c.u[2] = fi; c.i[0] = vo; c.u[3] = finst; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX; c.u[0] = ic; c.u[1] = inst; c.u[2] = fi; c.i[0] = vo; c.u[3] = finst; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawIndexed(cb, ic, inst, fi, vo, finst);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawIndirect(cb, b, off, dc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawIndexedIndirect(cb, b, off, dc, st);
 }
 static void do_DrawIndCnt(PFN_vkCmdDrawIndirectCount fn, SmSecCmd::Type t, VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cntb, VkDeviceSize cntoff, uint32_t mdc, uint32_t st) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = t; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = cntoff; c.u[0] = mdc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = t; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = cntoff; c.u[0] = mdc; c.u[1] = st; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) fn(cb, b, off, cntb, cntoff, mdc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) { do_DrawIndCnt(get_dev(cb)->CmdDrawIndirectCount, SmSecCmd::DRAW_IND_CNT, cb, b, o, c, co, m, s); }
@@ -397,17 +414,17 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexedIndirectCountKHR(VkCommandBuffer cb,
 
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksEXT(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS; c.u[0] = x; c.u[1] = y; c.u[2] = z; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS; c.u[0] = x; c.u[1] = y; c.u[2] = z; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawMeshTasksEXT(cb, x, y, z);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawMeshTasksIndirectEXT(cb, b, off, dc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cntb, VkDeviceSize co, uint32_t m, uint32_t st) {
     bool drop = false;
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND_CNT; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = co; c.u[0] = m; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND_CNT; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = co; c.u[0] = m; c.u[1] = st; rec->cmds.push_back(std::move(c)); count_cb_draw(rec); drop = sr_should_drop_draw_for_cb(rec); REC_END()
     if (!drop) dd->CmdDrawMeshTasksIndirectCountEXT(cb, b, o, cntb, co, m, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT* info) {
@@ -453,12 +470,20 @@ static void rec_begin_rp(DevData* dd, CbRec* rec, const VkRenderPassBeginInfo* r
                 break;
             }
         }
+        rec->active_depth_draws = 0u;
+        (void)smrast::capture::mid_session_tracker().resolve_rp_depth_att(
+            arp.rp, arp.fb,
+            arp.imageless_views.empty() ? nullptr : arp.imageless_views.data(),
+            (uint32_t)arp.imageless_views.size(),
+            rbi->clearValueCount, rbi->pClearValues,
+            rec->active_depth_img, rec->active_depth_clear_z, rec->active_depth_has_clear);
         rec->active_rps.push_back(std::move(arp));
     }
 }
 static void rec_end_rp(CbRec* rec) {
     SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c));
     rec->sr_rp_keep_live = false;
+    flush_active_depth_pass(rec);
     if (sm_calllog_is_snapshot_mode() && !rec->active_rps.empty()) {
         CbRec::ActiveRp arp = std::move(rec->active_rps.back());
         rec->active_rps.pop_back();
@@ -538,6 +563,20 @@ static void do_BeginRendering(PFN_vkCmdBeginRendering fn, VkCommandBuffer cb, co
         if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
             rec->sr_rp_keep_live = smrast::capture::skip_render().rendering_targets_readback_rt(dd->device, ri);
         }
+        if (sm_calllog_is_snapshot_mode()) {
+            rec->active_depth_img = VK_NULL_HANDLE;
+            rec->active_depth_draws = 0u;
+            rec->active_depth_clear_z = 0.0f;
+            rec->active_depth_has_clear = false;
+            if (ri->pDepthAttachment && ri->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+                rec->active_depth_img = smrast::capture::mid_session_tracker().resolve_iview_depth_img(
+                    ri->pDepthAttachment->imageView);
+                if (rec->active_depth_img != VK_NULL_HANDLE) {
+                    rec->active_depth_has_clear = (ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+                    rec->active_depth_clear_z = ri->pDepthAttachment->clearValue.depthStencil.depth;
+                }
+            }
+        }
     }
     REC_END()
     fn(cb, ri);
@@ -545,11 +584,11 @@ static void do_BeginRendering(PFN_vkCmdBeginRendering fn, VkCommandBuffer cb, co
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) { do_BeginRendering(get_dev(cb)->CmdBeginRendering, cb, ri); }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfo* ri) { do_BeginRendering(get_dev(cb)->CmdBeginRenderingKHR, cb, ri); }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRendering(VkCommandBuffer cb) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; flush_active_depth_pass(rec); REC_END()
     dd->CmdEndRendering(cb);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderingKHR(VkCommandBuffer cb) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; flush_active_depth_pass(rec); REC_END()
     dd->CmdEndRenderingKHR(cb);
 }
 
@@ -965,6 +1004,10 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdExecuteCommands(VkCommandBuffer cb, uint32_t cn
                     op.kind = smrast::capture::CbSnapOp::Kind::ExecSecondary;
                     op.obj_id = (uint64_t)(uintptr_t)scbs[k];
                     rec->snap_ops.push_back(op);
+                    if (rec->active_depth_img != VK_NULL_HANDLE) {
+                        CbRec* srec = get_cb(dd, scbs[k]);
+                        rec->active_depth_draws += (srec && srec->total_draws > 0u) ? srec->total_draws : 1u;
+                    }
                 }
             }
         }

@@ -570,9 +570,38 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
         }
     }
 
+    std::unordered_map<VkImage, smrast::capture::DepthPassHit> depth_cands;
+    {
+        std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
+        if (!dd->frame_depth_cands.empty()) {
+            depth_cands.swap(dd->frame_depth_cands);
+            dd->last_frame_depth_cands = depth_cands;
+        } else {
+            depth_cands = dd->last_frame_depth_cands;
+        }
+    }
+
     std::string live_path;
+    std::string depth_path;
     uint64_t next_fid = sm_calllog_next_frame_id();
-    const bool do_live_dump = (pimg && can_tsrc && sm_calllog_should_dump_live_frame(next_fid, live_path));
+    const bool want_snap = sm_calllog_should_dump_live_frame_ex(next_fid, live_path, depth_path);
+    const bool want_rgb = want_snap && !live_path.empty() && (pimg != VK_NULL_HANDLE) && can_tsrc;
+    const bool want_depth = want_snap && !depth_path.empty();
+
+    smrast::capture::MainDepthSnapInfo depth_info{};
+    if (want_depth && sm_calllog_is_snapshot_mode()) {
+        (void)smrast::capture::mid_session_tracker().pick_main_scene_depth(depth_cands, pw, ph, depth_info);
+    }
+
+    bool wrote_empty_depth = false;
+    if (want_depth && !want_rgb && depth_info.img == VK_NULL_HANDLE) {
+        smrast::capture::SmzHeader empty_hdr{};
+        std::memcpy(empty_hdr.magic, "SMZ1", 4);
+        smrast::capture::write_live_smz_atomic(depth_path, empty_hdr, nullptr);
+        wrote_empty_depth = true;
+    }
+
+    const bool do_live_dump = want_rgb || (want_depth && depth_info.img != VK_NULL_HANDLE);
 
     uint64_t tp_drv0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
     VkResult r = VK_SUCCESS;
@@ -618,8 +647,18 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
         if (v_slot_fence && dd->ResetFences) dd->ResetFences(dd->device, 1u, &v_slot_fence);
         VkSemaphore live_done_sem = VK_NULL_HANDLE;
         const bool dumped_async = do_live_dump &&
-            enqueue_live_frame_dump(dd, q, pimg, pw, ph, pfmt, live_path,
-                                    pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem);
+            enqueue_live_frame_dump(dd, q,
+                                    want_rgb ? pimg : VK_NULL_HANDLE,
+                                    want_rgb ? pw : 0u, want_rgb ? ph : 0u, pfmt,
+                                    want_rgb ? live_path : std::string{},
+                                    pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem,
+                                    (want_depth && depth_info.img != VK_NULL_HANDLE) ? &depth_info : nullptr,
+                                    want_depth ? depth_path : std::string{});
+        if (!dumped_async && want_depth && !wrote_empty_depth) {
+            smrast::capture::SmzHeader empty_hdr{};
+            std::memcpy(empty_hdr.magic, "SMZ1", 4);
+            smrast::capture::write_live_smz_atomic(depth_path, empty_hdr, nullptr);
+        }
         VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         VkPipelineStageFlags live_wstage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         std::vector<VkPipelineStageFlags> wstages;
@@ -649,8 +688,18 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
     } else {
         VkSemaphore live_done_sem = VK_NULL_HANDLE;
         const bool dumped_async = do_live_dump &&
-            enqueue_live_frame_dump(dd, q, pimg, pw, ph, pfmt, live_path,
-                                    pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem);
+            enqueue_live_frame_dump(dd, q,
+                                    want_rgb ? pimg : VK_NULL_HANDLE,
+                                    want_rgb ? pw : 0u, want_rgb ? ph : 0u, pfmt,
+                                    want_rgb ? live_path : std::string{},
+                                    pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem,
+                                    (want_depth && depth_info.img != VK_NULL_HANDLE) ? &depth_info : nullptr,
+                                    want_depth ? depth_path : std::string{});
+        if (!dumped_async && want_depth && !wrote_empty_depth) {
+            smrast::capture::SmzHeader empty_hdr{};
+            std::memcpy(empty_hdr.magic, "SMZ1", 4);
+            smrast::capture::write_live_smz_atomic(depth_path, empty_hdr, nullptr);
+        }
         if (dumped_async && live_done_sem) {
             VkPresentInfoKHR pi2 = *pi;
             pi2.waitSemaphoreCount = 1u;

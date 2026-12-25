@@ -25,6 +25,7 @@ uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits
 // =============================================================================
 static void live_writer_thread_fn(DevData* dd) {
     std::vector<uint8_t> rgb_scratch;
+    std::vector<float> depth_scratch;
     for (;;) {
         uint32_t sidx = 0u;
         VkFence fence = VK_NULL_HANDLE;
@@ -34,6 +35,12 @@ static void live_writer_thread_fn(DevData* dd) {
         uint32_t w = 0u, h = 0u;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
         std::string path;
+        uint32_t depth_w = 0u, depth_h = 0u;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkDeviceSize depth_offset = 0ull;
+        float depth_clear_z = 0.0f;
+        bool depth_has_clear = false;
+        std::string depth_path;
         {
             std::unique_lock<std::mutex> lk(dd->live_mtx);
             dd->live_cv.wait(lk, [&]() { return dd->live_writer_stop || !dd->live_write_q.empty(); });
@@ -49,20 +56,51 @@ static void live_writer_thread_fn(DevData* dd) {
             h = sl.h;
             fmt = sl.fmt;
             path = sl.path;
+            depth_w = sl.depth_w;
+            depth_h = sl.depth_h;
+            depth_fmt = sl.depth_fmt;
+            depth_offset = sl.depth_offset;
+            depth_clear_z = sl.depth_clear_z;
+            depth_has_clear = sl.depth_has_clear;
+            depth_path = sl.depth_path;
         }
         VkResult wr = VK_SUCCESS;
-        if (fence && ptr && w > 0u && h > 0u) {
+        const bool has_rgb = (w > 0u && h > 0u && !path.empty());
+        const bool has_depth = (depth_w > 0u && depth_h > 0u && !depth_path.empty());
+        if (fence && ptr && (has_rgb || has_depth)) {
             wr = dd->WaitForFences(dd->device, 1u, &fence, VK_TRUE, 5000000000ULL);
             if (wr == VK_SUCCESS) {
                 if (!coherent && mem && dd->InvalidateMappedMemoryRanges) {
                     VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mem, 0u, VK_WHOLE_SIZE};
                     (void)dd->InvalidateMappedMemoryRanges(dd->device, 1u, &mr);
                 }
-                smrast::capture::convert_live_pixels_to_rgb24(ptr, w, h, fmt, rgb_scratch);
-                smrast::capture::write_live_ppm_atomic(path, w, h, rgb_scratch.data());
+                if (has_rgb) {
+                    smrast::capture::convert_live_pixels_to_rgb24(ptr, w, h, fmt, rgb_scratch);
+                    smrast::capture::write_live_ppm_atomic(path, w, h, rgb_scratch.data());
+                }
+                if (!depth_path.empty()) {
+                    smrast::capture::SmzHeader hdr{};
+                    std::memcpy(hdr.magic, "SMZ1", 4);
+                    if (has_depth) {
+                        uint32_t out_w = 0u, out_h = 0u;
+                        smrast::capture::convert_depth_to_f32_nearest(
+                            ptr + depth_offset, depth_w, depth_h, depth_fmt,
+                            depth_scratch, out_w, out_h);
+                        hdr.width = out_w;
+                        hdr.height = out_h;
+                        hdr.src_width = depth_w;
+                        hdr.src_height = depth_h;
+                        hdr.vk_format = static_cast<uint32_t>(depth_fmt);
+                        hdr.flags = smrast::capture::make_smz_flags(depth_has_clear, depth_clear_z);
+                        hdr.clear_z = depth_clear_z;
+                        smrast::capture::write_live_smz_atomic(depth_path, hdr, depth_scratch.data());
+                    } else {
+                        smrast::capture::write_live_smz_atomic(depth_path, hdr, nullptr);
+                    }
+                }
             } else {
                 fprintf(stderr, "[SmCallLog-Layer] WARN: async live_dump WaitForFences failed/timed out (r=%d) for %s; poisoning slot %u\n",
-                        (int)wr, path.c_str(), sidx);
+                        (int)wr, !path.empty() ? path.c_str() : depth_path.c_str(), sidx);
             }
         }
         {
@@ -126,9 +164,19 @@ void stop_and_destroy_live_dumps(DevData* dd, VkDevice d) {
 bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, uint32_t h,
                                     VkFormat fmt, const std::string& path,
                                     uint32_t wait_cnt, const VkSemaphore* wait_sems,
-                                    VkSemaphore* out_done_sem) {
-    if (!dd || !img || w == 0u || h == 0u || !out_done_sem) return false;
+                                    VkSemaphore* out_done_sem,
+                                    const smrast::capture::MainDepthSnapInfo* depth_info,
+                                    const std::string& depth_path) {
+    if (!dd || !out_done_sem) return false;
     *out_done_sem = VK_NULL_HANDLE;
+    const bool copy_rgb = (img != VK_NULL_HANDLE && w > 0u && h > 0u && !path.empty());
+    const uint32_t depth_bpp = (depth_info && depth_info->img != VK_NULL_HANDLE)
+        ? smrast::capture::depth_format_bytes_per_pixel(depth_info->fmt) : 0u;
+    const bool copy_depth = (depth_info && depth_info->img != VK_NULL_HANDLE &&
+                             depth_info->w > 0u && depth_info->h > 0u &&
+                             depth_bpp > 0u && !depth_path.empty());
+    if (!copy_rgb && !copy_depth) return false;
+
     uint32_t qf = dd->graphics_qfam;
     {
         std::lock_guard<std::mutex> rlk(dd->res_mtx);
@@ -137,7 +185,11 @@ bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, ui
     }
     std::unique_lock<std::mutex> lk(dd->live_mtx);
     const uint32_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
-    const VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * bpp;
+    const VkDeviceSize rgb_bytes = copy_rgb ? (static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * bpp) : 0ull;
+    const VkDeviceSize depth_offset = (rgb_bytes + 15ull) & ~15ull;
+    const VkDeviceSize depth_bytes = copy_depth
+        ? (static_cast<VkDeviceSize>(depth_info->w) * static_cast<VkDeviceSize>(depth_info->h) * depth_bpp) : 0ull;
+    const VkDeviceSize bytes = copy_depth ? (depth_offset + depth_bytes) : rgb_bytes;
     if (!dd->live_pool) {
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf};
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -227,28 +279,71 @@ bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, ui
     dd->ResetCommandBuffer(sl.cb, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     dd->BeginCommandBuffer(sl.cb, &bi);
-    VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+
+    VkImageMemoryBarrier pre_bars[2]{};
+    uint32_t pre_cnt = 0u;
+    if (copy_rgb) {
+        pre_bars[pre_cnt++] = {
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+    }
+    if (copy_depth) {
+        pre_bars[pre_cnt++] = {
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            depth_info->depth_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, depth_info->img,
+            {depth_info->barrier_aspect, 0, 1, 0, 1}
+        };
+    }
     dd->CmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           0, 0, nullptr, 0, nullptr, 1, &to_src);
-    VkBufferImageCopy reg{};
-    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    reg.imageExtent = {w, h, 1};
-    dd->CmdCopyImageToBuffer(sl.cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sl.buf, 1, &reg);
+                           0, 0, nullptr, 0, nullptr, pre_cnt, pre_bars);
+
+    if (copy_rgb) {
+        VkBufferImageCopy reg{};
+        reg.bufferOffset = 0u;
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        dd->CmdCopyImageToBuffer(sl.cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sl.buf, 1, &reg);
+    }
+    if (copy_depth) {
+        VkBufferImageCopy dreg{};
+        dreg.bufferOffset = depth_offset;
+        dreg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        dreg.imageExtent = {depth_info->w, depth_info->h, 1};
+        dd->CmdCopyImageToBuffer(sl.cb, depth_info->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sl.buf, 1, &dreg);
+    }
+
     VkBufferMemoryBarrier buf_host_bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sl.buf, 0u, VK_WHOLE_SIZE};
-    VkImageMemoryBarrier to_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageMemoryBarrier post_bars[2]{};
+    uint32_t post_cnt = 0u;
+    if (copy_rgb) {
+        post_bars[post_cnt++] = {
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+    }
+    if (copy_depth) {
+        post_bars[post_cnt++] = {
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth_info->depth_layout,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, depth_info->img,
+            {depth_info->barrier_aspect, 0, 1, 0, 1}
+        };
+    }
     dd->CmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                           0, 0, nullptr, 1, &buf_host_bar, 1, &to_pres);
+                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, 0, nullptr, 1, &buf_host_bar, post_cnt, post_bars);
     dd->EndCommandBuffer(sl.cb);
     dd->ResetFences(dd->device, 1u, &sl.fence);
 
@@ -275,10 +370,17 @@ bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, ui
     }
     if (sub_r != VK_SUCCESS) return false;
 
-    sl.w = w;
-    sl.h = h;
-    sl.fmt = fmt;
-    sl.path = path;
+    sl.w = copy_rgb ? w : 0u;
+    sl.h = copy_rgb ? h : 0u;
+    sl.fmt = copy_rgb ? fmt : VK_FORMAT_UNDEFINED;
+    sl.path = copy_rgb ? path : std::string{};
+    sl.depth_w = copy_depth ? depth_info->w : 0u;
+    sl.depth_h = copy_depth ? depth_info->h : 0u;
+    sl.depth_fmt = copy_depth ? depth_info->fmt : VK_FORMAT_UNDEFINED;
+    sl.depth_offset = copy_depth ? depth_offset : 0ull;
+    sl.depth_clear_z = copy_depth ? depth_info->clear_z : 0.0f;
+    sl.depth_has_clear = copy_depth ? depth_info->has_clear : false;
+    sl.depth_path = depth_path;
     sl.state.in_flight = true;
     dd->live_inflight_cnt.fetch_add(1u, std::memory_order_release);
     dd->live_write_q.push_back(sidx);

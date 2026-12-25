@@ -2,6 +2,8 @@
 // Linked exclusively into libVkLayer_SMRAST_calllog.so alongside replay/snapshot.o and replay/zstd_pool.o.
 
 #include "smrast/capture/mid_session_snapshot.h"
+#include "smrast/capture/live_dump_writer.h"
+#include <cmath>
 #include "smrast/capture/calllog_internal.h"
 #include "smrast/common/host_quota.h"
 #include "smrast_snap_msaa_spv.h"
@@ -1142,6 +1144,133 @@ void MidSessionTracker::resolve_render_pass_end_ops(VkRenderPass rp, VkFramebuff
             out_ops.push_back(op);
         }
     }
+}
+
+bool MidSessionTracker::resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
+                                             const VkImageView* imageless_views, uint32_t imageless_cnt,
+                                             uint32_t clear_cnt, const VkClearValue* clears,
+                                             VkImage& out_img, float& out_clear_z, bool& out_has_clear) const {
+    out_img = VK_NULL_HANDLE;
+    out_clear_z = 0.0f;
+    out_has_clear = false;
+    if (!rp) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto rpit = rps_.find((uint64_t)(uintptr_t)rp);
+    if (rpit == rps_.end() || rpit->second.empty()) return false;
+    const auto& finals = rpit->second;
+
+    const VkImageView* views_ptr = nullptr;
+    uint32_t views_cnt = 0u;
+    if (imageless_views && imageless_cnt > 0u) {
+        views_ptr = imageless_views;
+        views_cnt = imageless_cnt;
+    } else if (fb) {
+        auto fbit = fbs_.find((uint64_t)(uintptr_t)fb);
+        if (fbit != fbs_.end() && !fbit->second.empty()) {
+            views_ptr = fbit->second.data();
+            views_cnt = static_cast<uint32_t>(fbit->second.size());
+        }
+    }
+    if (!views_ptr || views_cnt == 0u) return false;
+
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(finals.size()), views_cnt);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((finals[i].aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) continue;
+        VkImageView iv = views_ptr[i];
+        if (!iv) continue;
+        auto vit = views_.find((uint64_t)(uintptr_t)iv);
+        if (vit == views_.end() || !vit->second.img) continue;
+        out_img = vit->second.img;
+        if (finals[i].load_clear && clears && i < clear_cnt) {
+            out_has_clear = true;
+            out_clear_z = clears[i].depthStencil.depth;
+        }
+        return true;
+    }
+    return false;
+}
+
+VkImage MidSessionTracker::resolve_iview_depth_img(VkImageView iv) const {
+    if (!iv) return VK_NULL_HANDLE;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto vit = views_.find((uint64_t)(uintptr_t)iv);
+    if (vit == views_.end() || !vit->second.img) return VK_NULL_HANDLE;
+    VkImage img = vit->second.img;
+    auto iit = imgs_.find((uint64_t)(uintptr_t)img);
+    if (iit == imgs_.end()) return VK_NULL_HANDLE;
+    if ((format_aspect_mask(iit->second.fmt) & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) return VK_NULL_HANDLE;
+    return img;
+}
+
+bool MidSessionTracker::pick_main_scene_depth(const std::unordered_map<VkImage, DepthPassHit>& cands,
+                                              uint32_t sw_w, uint32_t sw_h,
+                                              MainDepthSnapInfo& out) const {
+    out = MainDepthSnapInfo{};
+    if (cands.empty()) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    bool found = false;
+    double best_score = -1.0;
+    const float sw_ar = (sw_w && sw_h) ? (static_cast<float>(sw_w) / static_cast<float>(sw_h)) : (16.0f / 9.0f);
+    const uint64_t max_area_cap = static_cast<uint64_t>(std::max(sw_w, 1920u)) * static_cast<uint64_t>(std::max(sw_h, 1080u));
+
+    for (const auto& kv : cands) {
+        const DepthPassHit& hit = kv.second;
+        VkImage img = hit.img ? hit.img : kv.first;
+        if (!img || hit.draws < 1u) continue;
+        auto iit = imgs_.find((uint64_t)(uintptr_t)img);
+        if (iit == imgs_.end()) continue;
+        const ImgMeta& im = iit->second;
+        if (!im.can_xfer_src || im.samples != 1u || im.bound_mem_id == 0ull) continue;
+        if (im.w < 320u || im.h < 180u) continue;
+        const VkImageAspectFlags asp = format_aspect_mask(im.fmt);
+        if ((asp & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) continue;
+        if (depth_format_bytes_per_pixel(im.fmt) == 0u) continue;
+
+        const VkImageLayout depth_layout =
+            layout_tracker_.get_subres_aspect(img, 0u, 0u, 0u, VK_IMAGE_LAYOUT_UNDEFINED);
+        if (depth_layout == VK_IMAGE_LAYOUT_UNDEFINED || depth_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) continue;
+
+        const bool has_stencil = ((asp & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
+        const VkImageLayout stencil_layout = has_stencil
+            ? layout_tracker_.get_subres_aspect(img, 1u, 0u, 0u, depth_layout)
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        const bool depth_only_layout =
+            (depth_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+             depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+        const VkImageAspectFlags barrier_aspect =
+            (has_stencil && !depth_only_layout && stencil_layout == depth_layout)
+                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_DEPTH_BIT;
+
+        const float im_ar = static_cast<float>(im.w) / static_cast<float>(im.h);
+        const float ar_rel = std::fabs(im_ar - sw_ar) / std::max(sw_ar, 0.1f);
+        const bool ar_ok = (ar_rel <= 0.18f);
+        const bool res_ok = (sw_w == 0u || sw_h == 0u) ||
+            (im.w >= (sw_w * 40u) / 100u && im.w <= (sw_w * 150u) / 100u &&
+             im.h >= (sw_h * 40u) / 100u && im.h <= (sw_h * 150u) / 100u);
+        const double score =
+            (ar_ok ? 1e9 : 0.0) +
+            (res_ok ? 1e8 : 0.0) +
+            static_cast<double>(std::min<uint64_t>(static_cast<uint64_t>(im.w) * static_cast<uint64_t>(im.h), max_area_cap)) * 10.0 +
+            static_cast<double>(std::min<uint32_t>(hit.draws, 10000u)) * 5000.0 +
+            (hit.has_clear ? 1e5 : 0.0);
+
+        if (!found || score > best_score) {
+            best_score = score;
+            found = true;
+            out.img = img;
+            out.w = im.w;
+            out.h = im.h;
+            out.fmt = im.fmt;
+            out.depth_layout = depth_layout;
+            out.stencil_layout = stencil_layout;
+            out.barrier_aspect = barrier_aspect;
+            out.clear_z = hit.clear_z;
+            out.has_clear = hit.has_clear;
+            out.draws = hit.draws;
+        }
+    }
+    return found;
 }
 
 void MidSessionTracker::on_submit_apply(const uint64_t* wait_bin_sems, uint32_t wait_cnt,
