@@ -307,15 +307,30 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
     }
 
     const bool snap_idle_only = (g_cl.snapshot_mode && !g_cl.recording);
+    bool need_touched_lock = false;
+    if (g_cl.touched_mode_enabled) {
+        if (copies && copy_cnt > 0u && g_cl.ds_tracked_any.load(std::memory_order_acquire)) {
+            need_touched_lock = true;
+        } else if (writes && write_cnt > 0u) {
+            const bool may_hv_img = (g_cl.hv_img_count_atomic.load(std::memory_order_acquire) > 0u);
+            for (uint32_t i = 0u; i < write_cnt; ++i) {
+                const uint8_t kind = smrast::capture::classify_ds_write_kind(writes[i]);
+                if (kind == 1u || kind == 3u || (kind == 2u && may_hv_img)) {
+                    need_touched_lock = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (snap_idle_only && !need_touched_lock) return;
+
     thread_local std::vector<uint8_t> t_ds_bin;
     uint32_t kept_cnt = write_cnt;
     if (!snap_idle_only) {
-        // P2-2: Pre-serialize entire SMCL_OP_UPDATE_DS + SMCL_OP_COPY_DS payload into a thread-local
-        // scratch arena OUTSIDE g_cl.mtx — eliminates per-scalar vector::insert churn and slashes lock contention!
         kept_cnt = smrast::capture::serialize_update_ds_ops(write_cnt, writes, copy_cnt, copies, t_ds_bin);
         if (t_ds_bin.empty()) return;
 
-        if (!g_cl.touched_mode_enabled) {
+        if (!need_touched_lock) {
             std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
             const size_t old_sz = g_cl.ds_pending_buf.size();
             const size_t add_sz = t_ds_bin.size();
@@ -343,6 +358,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
     // Touched-mode descriptor binding tracking (kept live even during snapshot_mode idle so TOUCHED_RANGE sees pre-arm DS bindings)
     if (kept_cnt > 0u && writes && write_cnt > 0u) {
         const bool track_img = (g_cl.hv_img_count > 0u || !g_cl.ds_imgs.empty());
+        const bool any_hv_buf = !g_cl.hv_bufs.empty();
         for (uint32_t i = 0u; i < write_cnt; ++i) {
             const auto& w = writes[i];
             const uint8_t kind = smrast::capture::classify_ds_write_kind(w);
@@ -350,38 +366,60 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 const bool is_dyn = (w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
                                      w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
                 auto dit_cur = g_cl.ds_bufs.find(w.dstSet);
+                if (!is_dyn && !any_hv_buf && dit_cur == g_cl.ds_bufs.end()) continue;
+                VkBuffer last_b = VK_NULL_HANDLE;
+                bool last_b_hv = false;
                 for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
                     VkBuffer b = w.pBufferInfo[k].buffer;
-                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                    if (is_dyn || (b && buf_is_hv_locked(b))) {
-                        if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                    bool b_hv = false;
+                    if (!is_dyn && b && any_hv_buf) {
+                        if (b == last_b) b_hv = last_b_hv;
+                        else { last_b = b; last_b_hv = buf_is_hv_locked(b); b_hv = last_b_hv; }
+                    }
+                    if (is_dyn || b_hv) {
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                        if (dit_cur == g_cl.ds_bufs.end()) {
+                            dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                            g_cl.ds_tracked_any.store(true, std::memory_order_release);
+                        }
                         dit_cur->second[dk] = {b, w.pBufferInfo[k].offset, w.pBufferInfo[k].range, is_dyn};
                     } else if (dit_cur != g_cl.ds_bufs.end()) {
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
                         dit_cur->second.erase(dk);
                     }
                 }
             } else if (kind == 2u && track_img) {
                 auto iit_cur = g_cl.ds_imgs.find(w.dstSet);
+                if (g_cl.hv_img_count == 0u && iit_cur == g_cl.ds_imgs.end()) continue;
                 for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
                     VkImageView iv = w.pImageInfo[k].imageView;
-                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
                     if (iv && iview_is_hv_locked(iv)) {
-                        if (iit_cur == g_cl.ds_imgs.end()) iit_cur = g_cl.ds_imgs.emplace(w.dstSet, std::unordered_map<uint64_t, VkImageView>{}).first;
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                        if (iit_cur == g_cl.ds_imgs.end()) {
+                            iit_cur = g_cl.ds_imgs.emplace(w.dstSet, std::unordered_map<uint64_t, VkImageView>{}).first;
+                            g_cl.ds_tracked_any.store(true, std::memory_order_release);
+                        }
                         iit_cur->second[dk] = iv;
                     } else if (iit_cur != g_cl.ds_imgs.end()) {
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
                         iit_cur->second.erase(dk);
                     }
                 }
             } else if (kind == 3u) {
                 auto dit_cur = g_cl.ds_bufs.find(w.dstSet);
+                if (!any_hv_buf && dit_cur == g_cl.ds_bufs.end()) continue;
                 for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
                     VkBufferView bv = w.pTexelBufferView[k];
-                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                    auto bvit = g_cl.bview_slices.find(bv);
+                    auto bvit = any_hv_buf ? g_cl.bview_slices.find(bv) : g_cl.bview_slices.end();
                     if (bvit != g_cl.bview_slices.end() && bvit->second.buf && buf_is_hv_locked(bvit->second.buf)) {
-                        if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                        if (dit_cur == g_cl.ds_bufs.end()) {
+                            dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                            g_cl.ds_tracked_any.store(true, std::memory_order_release);
+                        }
                         dit_cur->second[dk] = {bvit->second.buf, bvit->second.off, bvit->second.range, false};
                     } else if (dit_cur != g_cl.ds_bufs.end()) {
+                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
                         dit_cur->second.erase(dk);
                     }
                 }
@@ -399,21 +437,25 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 auto sbit = g_cl.ds_bufs.find(cp.srcSet);
                 auto dbit = g_cl.ds_bufs.find(cp.dstSet);
                 if (sbit != g_cl.ds_bufs.end() || dbit != g_cl.ds_bufs.end()) {
+                    bool any_src_hit = false;
                     t_buf_snap.assign(cp.descriptorCount, {false, {}});
-                    if (sbit != g_cl.ds_bufs.end()) {
+                    if (sbit != g_cl.ds_bufs.end() && !sbit->second.empty()) {
                         for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                             uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
                             auto se = sbit->second.find(sk);
-                            if (se != sbit->second.end()) t_buf_snap[k] = {true, se->second};
+                            if (se != sbit->second.end()) { t_buf_snap[k] = {true, se->second}; any_src_hit = true; }
                         }
                     }
-                    for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
-                        uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
-                        if (t_buf_snap[k].first) {
-                            g_cl.ds_bufs[cp.dstSet][dk] = t_buf_snap[k].second;
-                        } else {
-                            auto db = g_cl.ds_bufs.find(cp.dstSet);
-                            if (db != g_cl.ds_bufs.end()) db->second.erase(dk);
+                    if (any_src_hit || (dbit != g_cl.ds_bufs.end() && !dbit->second.empty())) {
+                        auto* dmap = (dbit != g_cl.ds_bufs.end()) ? &dbit->second : nullptr;
+                        for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
+                            uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
+                            if (t_buf_snap[k].first) {
+                                if (!dmap) dmap = &g_cl.ds_bufs[cp.dstSet];
+                                (*dmap)[dk] = t_buf_snap[k].second;
+                            } else if (dmap) {
+                                dmap->erase(dk);
+                            }
                         }
                     }
                 }
@@ -422,21 +464,25 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 auto siit = g_cl.ds_imgs.find(cp.srcSet);
                 auto diit = g_cl.ds_imgs.find(cp.dstSet);
                 if (siit != g_cl.ds_imgs.end() || diit != g_cl.ds_imgs.end()) {
+                    bool any_src_hit = false;
                     t_img_snap.assign(cp.descriptorCount, {false, VK_NULL_HANDLE});
-                    if (siit != g_cl.ds_imgs.end()) {
+                    if (siit != g_cl.ds_imgs.end() && !siit->second.empty()) {
                         for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                             uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
                             auto se = siit->second.find(sk);
-                            if (se != siit->second.end()) t_img_snap[k] = {true, se->second};
+                            if (se != siit->second.end()) { t_img_snap[k] = {true, se->second}; any_src_hit = true; }
                         }
                     }
-                    for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
-                        uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
-                        if (t_img_snap[k].first) {
-                            g_cl.ds_imgs[cp.dstSet][dk] = t_img_snap[k].second;
-                        } else {
-                            auto di = g_cl.ds_imgs.find(cp.dstSet);
-                            if (di != g_cl.ds_imgs.end()) di->second.erase(dk);
+                    if (any_src_hit || (diit != g_cl.ds_imgs.end() && !diit->second.empty())) {
+                        auto* dmap = (diit != g_cl.ds_imgs.end()) ? &diit->second : nullptr;
+                        for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
+                            uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
+                            if (t_img_snap[k].first) {
+                                if (!dmap) dmap = &g_cl.ds_imgs[cp.dstSet];
+                                (*dmap)[dk] = t_img_snap[k].second;
+                            } else if (dmap) {
+                                dmap->erase(dk);
+                            }
                         }
                     }
                 }
@@ -626,7 +672,11 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                               bool is_device_local, uint32_t mem_prop_flags, void** out_app_ptr) {
     if (!g_sm_calllog_enabled || !mem || !host_ptr) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    g_cl.hv_mems.insert(mem);
+    if (g_cl.hv_mems.insert(mem).second) {
+        for (const auto& bkv : g_cl.buf_bindings) {
+            if (bkv.second.mem == mem) g_cl.hv_bufs.insert(bkv.first);
+        }
+    }
     if (size == VK_WHOLE_SIZE) {
         auto it = g_cl.alloc_sizes.find(mem);
         size = (it != g_cl.alloc_sizes.end() && it->second > offset) ? (it->second - offset) : 0;
@@ -678,8 +728,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     // (DXVK sub-allocator tags all heaps with usage=0x219ff incl. STORAGE_BUFFER_BIT, but CPU never reads back from BAR1).
     // Shadowing them in cached DDR5 + byte-selective writeback (when may_gpu_write) eliminates 237 MB/s BAR1 readbacks
     // while never clobbering any GPU-written bytes on the same page!
-    bool want_uffd = !g_cl.snapshot_mode &&
-                     (g_cl.dirty_mode == DirtyMode::UFFD_WP || g_cl.dirty_mode == DirtyMode::AUTO) &&
+    bool want_uffd = (g_cl.dirty_mode == DirtyMode::UFFD_WP || g_cl.dirty_mode == DirtyMode::AUTO) &&
                      g_cl.uffd_wp_ready && out_app_ptr != nullptr && !is_cached && size >= 65536u &&
                      size <= 1024ull * 1024ull * 1024ull;
     auto bit_bda = g_cl.mem_bda_ranges.find(mem);
@@ -688,7 +737,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     const bool has_touched_deny = (bound_usage & kTouchedDenyUsage) != 0u;
     bool touched_bar1 = (g_cl.dirty_mode == DirtyMode::TOUCHED);
     if (const char* tb = getenv("SMRAST_CALLLOG_TOUCHED_BAR1"); tb && *tb) touched_bar1 = (atoi(tb) != 0);
-    bool ww_shadow_avail = (!g_cl.snapshot_mode && !is_cached && out_app_ptr != nullptr && size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
+    bool ww_shadow_avail = (!is_cached && out_app_ptr != nullptr && size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
     if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws && atoi(ws) == 0) ww_shadow_avail = false;
     // In AUTO mode without UFFD_WP: uncached WC BAR1 uses DDR5 ww_shadow + VecWB (eliminating 237 MB/s PCIe reads),
     // while HOST_CACHED and small non-BDA slabs use zero-SIGSEGV TOUCHED_RANGE (unless TOUCHED_BAR1=1 or DIRTY_MODE=touched).
@@ -721,7 +770,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                 r.uffd_len = aligned_sz;
                 r.is_device_local = false; // shadow is fast cached RAM (no WC streaming load needed!)
                 r.track_mode = SlabTrackMode::UFFD_WP;
-                r.uffd_initial_done = false;
+                r.uffd_initial_done = (g_cl.snapshot_mode && !g_cl.recording);
                 r.uffd_may_gpu_write = may_gpu_write;
                 if (may_gpu_write) {
                     r.uffd_submit_shadow.assign(reinterpret_cast<const uint8_t*>(sh),
@@ -768,7 +817,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
         // eliminates slow PCIe BAR1 / WC readbacks AND avoids mprotect on NVIDIA VM_PFNMAP VMAs!
         bool ww_shadow_en = true;
         if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws) ww_shadow_en = (atoi(ws) != 0);
-        const bool want_ww_shadow = !g_cl.snapshot_mode && ww_shadow_en && !is_cached && out_app_ptr != nullptr &&
+        const bool want_ww_shadow = ww_shadow_en && !is_cached && out_app_ptr != nullptr &&
                                     size >= 65536u && size <= 1024ull * 1024ull * 1024ull;
         if (want_ww_shadow) {
             size_t aligned_sz = ((size_t)size + pg_geom.mask) & ~pg_geom.mask;
@@ -778,7 +827,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                 void* hsh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 uintptr_t sh_lo = (uintptr_t)sh;
                 uintptr_t sh_hi = sh_lo + aligned_sz;
-                int slot = ww_register_slab(sh_lo, sh_hi);
+                int slot = ww_register_slab(sh_lo, sh_hi, /*force_armed=*/true, /*init_overflow=*/!(g_cl.snapshot_mode && !g_cl.recording));
                 if (slot >= 0) {
                     r.host_ptr = reinterpret_cast<uint8_t*>(sh);
                     r.real_ptr = reinterpret_cast<uint8_t*>(host_ptr);
@@ -815,12 +864,9 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                 r.head_unaligned = (size_t)(p_lo - raw_lo);
                 r.tail_off = (size_t)(p_hi - raw_lo);
                 r.tail_unaligned = (size_t)(raw_hi - p_hi);
-                static const bool s_ww_hot_optin = []() {
-                    const char* e = getenv("SMRAST_CALLLOG_WW_HOT");
-                    return (e && *e && atoi(e) != 0);
-                }();
+                const bool ww_hot_en = ww_hot_enabled_default();
                 size_t hlen = (size_t)(p_hi - p_lo);
-                if (s_ww_hot_optin && hlen > 0u) {
+                if (ww_hot_en && hlen > 0u) {
                     void* hsh = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                     if (hsh != MAP_FAILED) {
                         r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
@@ -860,10 +906,12 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto it = g_cl.mapped.find(mem);
     if (it != g_cl.mapped.end()) {
-        if (g_cl.recording || !g_cl.snapshot_mode) {
+        if (g_cl.recording || (!g_cl.snapshot_mode && !g_cl.post_stop_idle)) {
             auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
             if (it->second.track_mode != SlabTrackMode::READBACK_SKIP) scan_single_mapped_locked(mem, it->second, sink, /*is_unmap=*/true);
             if (!g_cl.recording) g_cl.init_dirty = true;
+        } else if (it->second.host_ptr && it->second.real_ptr && it->second.host_ptr != it->second.real_ptr) {
+            flush_single_shadow_writeback_locked(it->second, /*rearm=*/false);
         }
         if (it->second.ww_slot >= 0) {
             ww_unregister_slab(it->second.ww_slot);

@@ -18,6 +18,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
 
 namespace smrast::replay {
 
@@ -210,6 +214,8 @@ public:
     void clear_ds(uint64_t ds_id);
     void record_ds_write(uint64_t ds_id, uint32_t binding, uint32_t elem, const SnapDsSlot& slot);
     void record_ds_write_batch(uint64_t ds_id, uint32_t binding, uint32_t start_elem, const SnapDsSlot* slots, uint32_t count);
+    void record_ds_update_vk_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                                   uint32_t copy_cnt, const VkCopyDescriptorSet* copies);
     void record_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
                         uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count);
 
@@ -269,11 +275,61 @@ private:
     std::unordered_map<uint64_t, std::vector<SnapSparseImgBind>> sparse_img_tile_binds_;
     struct DsBindingSlots {
         static constexpr uint32_t kDenseLimit = 4u << 20;
-        std::vector<SnapDsSlot> dense;
+        SnapDsSlot slot0{}; // inline elem 0 -> zero heap allocation for single-descriptor bindings
+        std::vector<SnapDsSlot> dense; // when non-empty, dense[0] is authoritative
         std::unordered_map<uint32_t, SnapDsSlot> sparse;
+
+        void ensure_dense(size_t need) {
+            if (dense.empty()) {
+                const size_t init_sz = (need <= 8u) ? need : std::min<size_t>(kDenseLimit, need);
+                dense.resize(init_sz);
+                if (slot0.kind != 0u && !dense.empty()) dense[0] = slot0;
+                slot0 = SnapDsSlot{};
+            } else if (dense.size() < need) {
+                const size_t dbl = dense.size() * 2u;
+                const size_t grow = std::max<size_t>(need, std::min<size_t>(kDenseLimit, dbl));
+                dense.resize(grow);
+            }
+        }
+        SnapDsSlot read_elem(uint32_t elem) const noexcept {
+            if (dense.empty()) {
+                if (elem == 0u) return slot0;
+                if (!sparse.empty()) {
+                    auto it = sparse.find(elem);
+                    if (it != sparse.end()) return it->second;
+                }
+                return SnapDsSlot{};
+            }
+            if (elem < dense.size()) return dense[elem];
+            if (!sparse.empty()) {
+                auto it = sparse.find(elem);
+                if (it != sparse.end()) return it->second;
+            }
+            return SnapDsSlot{};
+        }
     };
-    // ds_id -> binding -> DsBindingSlots
-    std::unordered_map<uint64_t, std::unordered_map<uint32_t, DsBindingSlots>> ds_slots_;
+    struct DsSetSlots {
+        static constexpr uint32_t kDirectBindings = 64u;
+        std::vector<DsBindingSlots> direct; // O(1) indexed for binding < 64
+        std::unordered_map<uint32_t, DsBindingSlots> extra;
+
+        DsBindingSlots& get_or_add(uint32_t binding) {
+            if (binding < kDirectBindings) {
+                if (direct.size() <= binding) direct.resize(static_cast<size_t>(binding) + 1u);
+                return direct[binding];
+            }
+            return extra[binding];
+        }
+        const DsBindingSlots* find(uint32_t binding) const noexcept {
+            if (binding < kDirectBindings) {
+                return (binding < direct.size()) ? &direct[binding] : nullptr;
+            }
+            auto it = extra.find(binding);
+            return (it != extra.end()) ? &it->second : nullptr;
+        }
+    };
+    // ds_id -> flat DsSetSlots (eliminates nested unordered_map & per-binding heap churn)
+    std::unordered_map<uint64_t, DsSetSlots> ds_slots_;
 };
 
 // Streaming atomic writer for SMSN01 snapshots (constant RAM overhead regardless of VRAM size).
@@ -293,7 +349,8 @@ public:
                        const uint8_t* prefix, size_t prefix_len,
                        const uint8_t* data, size_t data_len,
                        bool allow_zero_opt,
-                       std::string* err_out = nullptr);
+                       std::string* err_out = nullptr,
+                       bool* out_was_zero = nullptr);
 
     // Write a section with an explicit codec and pre-encoded payload (e.g. kSnapCodecCasChunks).
     bool write_preencoded_section(uint32_t tag, uint8_t codec,
@@ -309,7 +366,11 @@ public:
     uint64_t total_disk_bytes() const noexcept { return total_written_bytes_; }
 
 private:
-    bool write_raw(const uint8_t* p, size_t n, std::string* err_out);
+    bool enqueue_io_buf(std::vector<uint8_t>&& buf, std::string* err_out);
+    std::vector<uint8_t> acquire_io_buf(size_t reserve_bytes);
+    void io_worker_loop();
+    bool stop_and_join_io(bool drain, std::string* err_out);
+    bool write_raw_sync(const uint8_t* p, size_t n, std::string* err_out);
 
     FILE* fp_ = nullptr;
     std::vector<uint8_t> io_buf_;
@@ -323,6 +384,18 @@ private:
     uint64_t total_comp_bytes_ = 0ull;
     uint64_t total_written_bytes_ = 0ull;
     bool finished_ = false;
+
+    // Pipelined async IO + hardware SHA-256 worker (overlaps fwrite+SHA256 with Zstd & GPU DMA!)
+    std::thread io_thread_;
+    std::mutex io_mtx_;
+    std::condition_variable io_cv_;
+    std::condition_variable io_drain_cv_;
+    std::deque<std::vector<uint8_t>> io_queue_;
+    std::deque<std::vector<uint8_t>> io_free_;
+    bool io_stop_ = false;
+    bool io_abort_ = false;
+    bool io_failed_ = false;
+    std::string io_err_;
 };
 
 struct SnapshotSectionView {

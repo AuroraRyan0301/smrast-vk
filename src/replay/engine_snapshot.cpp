@@ -920,7 +920,19 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
         SnapFormatAspectInfo finfo{};
         uint32_t eff_layers = 1u;
         bool has_any_data = false;
+        bool skip_pixel_readback = false;
     };
+    const auto& sio_map = snap_tracker.sparse_img_opaque_binds();
+    const auto& sit_map = snap_tracker.sparse_img_tile_binds();
+    std::unordered_set<uint64_t> sparse_img_mems;
+    for (const auto& kv : sio_map) {
+        if (!imgs.count(kv.first)) continue;
+        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+    }
+    for (const auto& kv : sit_map) {
+        if (!imgs.count(kv.first)) continue;
+        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+    }
     std::vector<uint64_t> sorted_img_ids;
     sorted_img_ids.reserve(imgs.size());
     for (const auto& kv : imgs) {
@@ -943,15 +955,41 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
         if (!layout_tracker.has_non_undefined(im)) {
             continue; // All subresources are UNDEFINED -> nothing to capture or transition
         }
-        if ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u) {
-            if (err_out) {
-                *err_out = "fail-closed: live non-UNDEFINED sparse image img_id=" + std::to_string(iid) +
-                           " (" + std::to_string(meta.w) + "x" + std::to_string(meta.h) +
-                           ", fmt=" + std::to_string((int)meta.fmt) + ")";
+        const bool is_sparse = ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u);
+        bool has_sparse_backing = false;
+        if (is_sparse) {
+            if (meta.samples > 1u) {
+                if (err_out) {
+                    *err_out = "fail-closed: live non-UNDEFINED sparse MSAA image img_id=" + std::to_string(iid) +
+                               " (samples=" + std::to_string(meta.samples) + ", fmt=" + std::to_string((int)meta.fmt) + ")";
+                }
+                return false;
             }
-            return false;
-        }
-        if (meta.samples > 1u) {
+            auto oit = sio_map.find(iid);
+            if (oit != sio_map.end()) {
+                for (const auto& e : oit->second) {
+                    if (e.mem_id != 0ull && e.size > 0ull) { has_sparse_backing = true; break; }
+                }
+            }
+            if (!has_sparse_backing) {
+                auto tit = sit_map.find(iid);
+                if (tit != sit_map.end()) {
+                    for (const auto& e : tit->second) {
+                        if (e.mem_id != 0ull && e.extent.width > 0u && e.extent.height > 0u && e.extent.depth > 0u) {
+                            has_sparse_backing = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_sparse_backing && (!meta.can_xfer_src || !meta.can_xfer_dst)) {
+                if (err_out) {
+                    *err_out = "fail-closed: live bound sparse image img_id=" + std::to_string(iid) +
+                               " lacks TRANSFER_SRC/TRANSFER_DST usage";
+                }
+                return false;
+            }
+        } else if (meta.samples > 1u) {
             if (meta.image_type != VK_IMAGE_TYPE_2D || meta.mips > 1u ||
                 !meta.can_sample || snap_vk_format_msaa_class(meta.fmt) == SnapMsaaClass::Unsupported) {
                 if (err_out) {
@@ -982,6 +1020,7 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
         plan.meta = meta;
         plan.finfo = finfo;
         plan.eff_layers = (meta.image_type == VK_IMAGE_TYPE_3D) ? 1u : std::max(1u, meta.layers);
+        plan.skip_pixel_readback = (is_sparse && !has_sparse_backing);
         const uint32_t eff_mips = std::max(1u, meta.mips);
 
         // Collect per-subresource non-UNDEFINED layouts
@@ -1256,11 +1295,14 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
             put_u32(pref, flags);
             put_u64(pref, shadow_len);
             const bool allow_z = (len >= 4u);
-            if (allow_z && snap_is_all_zero(data, static_cast<size_t>(len))) mem_zero_bytes += len;
+            bool was_zero = false;
+            const bool ok = writer.write_section(kSnapSecMemChunk, pref.data(), pref.size(),
+                                                 data, static_cast<size_t>(len), allow_z, err_out, &was_zero);
+            if (!ok) return false;
+            if (was_zero) mem_zero_bytes += len;
             mem_total_bytes += len;
             mem_chunks_written++;
-            return writer.write_section(kSnapSecMemChunk, pref.data(), pref.size(),
-                                        data, static_cast<size_t>(len), allow_z, err_out);
+            return true;
         };
 
         auto readback_buf_chunks = [&](VkBuffer src_buf, uint64_t total_sz, uint8_t target_kind,
@@ -1302,7 +1344,8 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
             if (msit == mem_sizes.end() || msit->second == 0ull) continue;
             const uint64_t msz = static_cast<uint64_t>(msit->second);
             const bool is_hv = (mapped_ptrs.count(mid) != 0u);
-            const bool has_imgs = (mem_img_ranges.count(mid) != 0u && !mem_img_ranges[mid].empty());
+            const bool has_imgs = (mem_img_ranges.count(mid) != 0u && !mem_img_ranges[mid].empty()) ||
+                                  (sparse_img_mems.count(mid) != 0u);
             const std::vector<uint8_t>* sh_ptr = nullptr;
             auto shit = mem_shadows.find(mid);
             if (shit != mem_shadows.end() && !shit->second.empty()) sh_ptr = &shit->second;
@@ -1557,6 +1600,7 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
 
         MsaaTransferCtx msaa_exp_ctx;
         for (const auto& plan : img_plans) {
+            if (plan.skip_pixel_readback) continue;
             if (plan.meta.samples > 1u) {
                 if (!flush_img_batch()) return false;
                 if (!msaa_exp_ctx.ensure_init(this, err_out)) return false;

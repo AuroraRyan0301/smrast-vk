@@ -464,7 +464,13 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     append_u64(dst, (uint64_t)(uintptr_t)mem);
     mid_snap_notify_destroy_locked(MID_SNAP_MEMORY, (uint64_t)(uintptr_t)mem, dst, snap_op_off);
     g_cl.alloc_sizes.erase(mem);
-    g_cl.hv_mems.erase(mem);
+    if (g_cl.hv_mems.erase(mem) > 0u && !g_cl.hv_bufs.empty()) {
+        for (auto bit = g_cl.hv_bufs.begin(); bit != g_cl.hv_bufs.end(); ) {
+            auto bbit = g_cl.buf_bindings.find(*bit);
+            if (bbit == g_cl.buf_bindings.end() || bbit->second.mem == mem) bit = g_cl.hv_bufs.erase(bit);
+            else ++bit;
+        }
+    }
     g_cl.mem_usage.erase(mem);
     g_cl.mem_active_ranges.erase(mem);
     g_cl.mem_bda_ranges.erase(mem);
@@ -516,13 +522,17 @@ void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id) {
         g_cl.buf_app_usage.erase(b);
         g_cl.buf_sizes.erase(b);
         g_cl.buf_bindings.erase(b);
+        g_cl.hv_bufs.erase(b);
     } else if (kind == SMCL_DESTROY_IMG) {
         VkImage im = (VkImage)(uintptr_t)handle_id;
         g_cl.img_formats.erase(im);
         g_cl.img_infos.erase(im);
         auto ibit = g_cl.img_bindings.find(im);
         if (ibit != g_cl.img_bindings.end()) {
-            if (g_cl.hv_mems.count(ibit->second.mem) && g_cl.hv_img_count > 0u) g_cl.hv_img_count--;
+            if (g_cl.hv_mems.count(ibit->second.mem) && g_cl.hv_img_count > 0u) {
+                g_cl.hv_img_count--;
+                g_cl.hv_img_count_atomic.store(g_cl.hv_img_count, std::memory_order_release);
+            }
             g_cl.img_bindings.erase(ibit);
         }
     } else if (kind == SMCL_DESTROY_IVIEW) {
@@ -636,9 +646,8 @@ static void promote_readback_to_ww_locked(VkDeviceMemory mem) {
 
 
 bool buf_is_hv_locked(VkBuffer buf) {
-    if (!buf || g_cl.hv_mems.empty()) return false;
-    auto bit = g_cl.buf_bindings.find(buf);
-    return (bit != g_cl.buf_bindings.end() && g_cl.hv_mems.count(bit->second.mem) != 0u);
+    if (!buf || g_cl.hv_bufs.empty()) return false;
+    return g_cl.hv_bufs.count(buf) != 0u;
 }
 
 bool iview_is_hv_locked(VkImageView iv) {
@@ -684,6 +693,15 @@ bool upgrade_touched_slab_to_ww_locked(VkDeviceMemory mem) {
             r.head_unaligned = (size_t)(p_lo - raw_lo);
             r.tail_off = (size_t)(p_hi - raw_lo);
             r.tail_unaligned = (size_t)(raw_hi - p_hi);
+            const size_t hlen = (size_t)(p_hi - p_lo);
+            if (ww_hot_enabled_default() && hlen > 0u) {
+                void* hsh = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (hsh != MAP_FAILED) {
+                    r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
+                    r.ww_hot_shadow_len = hlen;
+                    r.ww_hot_ttl.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
+                }
+            }
             return true;
         }
     }
@@ -906,6 +924,8 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
     }
     if (buf) {
         g_cl.buf_bindings[buf] = {mem, offset, eff_sz, app_u};
+        if (g_cl.hv_mems.count(mem) != 0u) g_cl.hv_bufs.insert(buf);
+        else g_cl.hv_bufs.erase(buf);
         auto& dst = obj_sink_locked();
         const size_t snap_op_off = dst.size();
         append_u8(dst, SMCL_OP_BIND_BUF_MEM);
@@ -1000,6 +1020,7 @@ void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize 
     }
     g_cl.img_bindings[img] = {mem, offset, est};
     if (g_cl.hv_mems.count(mem)) g_cl.hv_img_count++;
+    g_cl.hv_img_count_atomic.store(g_cl.hv_img_count, std::memory_order_release);
     auto& dst = obj_sink_locked();
     const size_t snap_op_off = dst.size();
     append_u8(dst, SMCL_OP_BIND_IMG_MEM);

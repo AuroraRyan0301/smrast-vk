@@ -6,6 +6,9 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -190,8 +193,45 @@ void snap_format_query_result(const uint64_t* vals, uint32_t vals_per_slot,
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static bool snap_is_all_zero_avx2(const uint8_t* data, size_t len) noexcept {
+    size_t i = 0u;
+    while (i + 128u <= len) {
+        __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 0u));
+        __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32u));
+        __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 64u));
+        __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 96u));
+        __m256i acc = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        if (!_mm256_testz_si256(acc, acc)) return false;
+        i += 128u;
+    }
+    while (i + 32u <= len) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        if (!_mm256_testz_si256(v, v)) return false;
+        i += 32u;
+    }
+    while (i + 8u <= len) {
+        uint64_t a;
+        std::memcpy(&a, data + i, 8u);
+        if (a != 0ull) return false;
+        i += 8u;
+    }
+    while (i < len) {
+        if (data[i++] != 0u) return false;
+    }
+    return true;
+}
+#endif
+
 bool snap_is_all_zero(const uint8_t* data, size_t len) noexcept {
     if (!data || len == 0u) return true;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool s_has_avx2 = __builtin_cpu_supports("avx2");
+    if (s_has_avx2 && len >= 64u) {
+        return snap_is_all_zero_avx2(data, len);
+    }
+#endif
     size_t i = 0u;
     while (i + 32u <= len) {
         uint64_t a, b, c, d;
@@ -615,13 +655,11 @@ void SnapshotObjectTracker::clear_ds(uint64_t ds_id) {
 
 void SnapshotObjectTracker::record_ds_write(uint64_t ds_id, uint32_t binding, uint32_t elem,
                                             const SnapDsSlot& slot) {
-    auto& bs = ds_slots_[ds_id][binding];
-    if (elem < DsBindingSlots::kDenseLimit) {
-        if (bs.dense.size() <= elem) {
-            const size_t need = static_cast<size_t>(elem) + 1u;
-            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, bs.dense.size() ? bs.dense.size() * 2u : 64u));
-            bs.dense.resize(grow);
-        }
+    auto& bs = ds_slots_[ds_id].get_or_add(binding);
+    if (elem == 0u && bs.dense.empty()) {
+        bs.slot0 = slot;
+    } else if (elem < DsBindingSlots::kDenseLimit) {
+        bs.ensure_dense(static_cast<size_t>(elem) + 1u);
         bs.dense[elem] = slot;
     } else {
         bs.sparse[elem] = slot;
@@ -631,19 +669,19 @@ void SnapshotObjectTracker::record_ds_write(uint64_t ds_id, uint32_t binding, ui
 void SnapshotObjectTracker::record_ds_write_batch(uint64_t ds_id, uint32_t binding, uint32_t start_elem,
                                                   const SnapDsSlot* slots, uint32_t count) {
     if (!slots || count == 0u) return;
-    auto& bs = ds_slots_[ds_id][binding];
+    auto& bs = ds_slots_[ds_id].get_or_add(binding);
+    if (count == 1u && start_elem == 0u && bs.dense.empty()) {
+        bs.slot0 = slots[0];
+        return;
+    }
     if (start_elem < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - start_elem) {
-        const size_t need = static_cast<size_t>(start_elem) + count;
-        if (bs.dense.size() < need) {
-            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, bs.dense.size() ? bs.dense.size() * 2u : 64u));
-            bs.dense.resize(grow);
-        }
+        bs.ensure_dense(static_cast<size_t>(start_elem) + count);
         std::memcpy(bs.dense.data() + start_elem, slots, static_cast<size_t>(count) * sizeof(SnapDsSlot));
     } else {
         for (uint32_t k = 0u; k < count; ++k) {
             const uint32_t e = start_elem + k;
             if (e < DsBindingSlots::kDenseLimit) {
-                if (bs.dense.size() <= e) bs.dense.resize(static_cast<size_t>(e) + 1u);
+                bs.ensure_dense(static_cast<size_t>(e) + 1u);
                 bs.dense[e] = slots[k];
             } else {
                 bs.sparse[e] = slots[k];
@@ -652,43 +690,215 @@ void SnapshotObjectTracker::record_ds_write_batch(uint64_t ds_id, uint32_t bindi
     }
 }
 
-void SnapshotObjectTracker::record_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
-                                           uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) {
-    if (count == 0u) return;
-    std::vector<SnapDsSlot> tmp(count); // kind == 0 means empty!
-    auto sit = ds_slots_.find(src_ds);
-    if (sit != ds_slots_.end()) {
-        auto bit = sit->second.find(sb);
-        if (bit != sit->second.end()) {
-            const auto& sbs = bit->second;
-            if (sae < sbs.dense.size() && count <= sbs.dense.size() - sae) {
-                std::memcpy(tmp.data(), sbs.dense.data() + sae, static_cast<size_t>(count) * sizeof(SnapDsSlot));
-            } else {
-                for (uint32_t k = 0u; k < count; ++k) {
-                    const uint32_t se = sae + k;
-                    if (se < sbs.dense.size()) {
-                        tmp[k] = sbs.dense[se];
-                    } else if (!sbs.sparse.empty()) {
-                        auto eit = sbs.sparse.find(se);
-                        if (eit != sbs.sparse.end()) tmp[k] = eit->second;
+void SnapshotObjectTracker::record_ds_update_vk_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
+                                                      uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
+    if (writes && write_cnt > 0u) {
+        uint64_t last_ds_id = 0ull;
+        DsSetSlots* last_set = nullptr;
+        for (uint32_t i = 0u; i < write_cnt; ++i) {
+            const auto& w = writes[i];
+            if (!w.dstSet || w.descriptorCount == 0u) continue;
+            uint8_t kind = 0u;
+            switch (w.descriptorType) {
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                    kind = 1u; break;
+                case VK_DESCRIPTOR_TYPE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                    kind = 2u; break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                    kind = 3u; break;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+                    kind = 4u; break;
+#endif
+                default: kind = 0u; break;
+            }
+            if (kind == 0u) continue;
+            const uint64_t ds_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w.dstSet));
+            if (ds_id != last_ds_id || !last_set) {
+                last_ds_id = ds_id;
+                last_set = &ds_slots_[ds_id];
+            }
+            DsBindingSlots& bs = last_set->get_or_add(w.dstBinding);
+            const uint32_t start = w.dstArrayElement;
+            const uint32_t cnt = w.descriptorCount;
+            const uint32_t dt = static_cast<uint32_t>(w.descriptorType);
+            const bool single_slot0 = (start == 0u && cnt == 1u && bs.dense.empty());
+            const bool all_dense = !single_slot0 && (start < DsBindingSlots::kDenseLimit && cnt <= DsBindingSlots::kDenseLimit - start);
+            SnapDsSlot* dst_ptr = nullptr;
+            if (single_slot0) {
+                dst_ptr = &bs.slot0;
+            } else if (all_dense) {
+                bs.ensure_dense(static_cast<size_t>(start) + cnt);
+                dst_ptr = bs.dense.data() + start;
+            }
+
+            if (kind == 1u && w.pBufferInfo) {
+                if (dst_ptr) {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        const auto& bi = w.pBufferInfo[k];
+                        dst_ptr[k] = SnapDsSlot{1u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bi.buffer)), bi.offset, bi.range};
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        const auto& bi = w.pBufferInfo[k];
+                        const uint32_t e = start + k;
+                        SnapDsSlot sl{1u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bi.buffer)), bi.offset, bi.range};
+                        if (e < DsBindingSlots::kDenseLimit) { bs.ensure_dense(static_cast<size_t>(e) + 1u); bs.dense[e] = sl; }
+                        else bs.sparse[e] = sl;
                     }
                 }
+            } else if (kind == 2u && w.pImageInfo) {
+                if (dst_ptr) {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        const auto& ii = w.pImageInfo[k];
+                        dst_ptr[k] = SnapDsSlot{2u, dt,
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ii.sampler)),
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ii.imageView)),
+                            static_cast<uint64_t>(ii.imageLayout)};
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        const auto& ii = w.pImageInfo[k];
+                        const uint32_t e = start + k;
+                        SnapDsSlot sl{2u, dt,
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ii.sampler)),
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ii.imageView)),
+                            static_cast<uint64_t>(ii.imageLayout)};
+                        if (e < DsBindingSlots::kDenseLimit) { bs.ensure_dense(static_cast<size_t>(e) + 1u); bs.dense[e] = sl; }
+                        else bs.sparse[e] = sl;
+                    }
+                }
+            } else if (kind == 3u && w.pTexelBufferView) {
+                if (dst_ptr) {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        dst_ptr[k] = SnapDsSlot{3u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w.pTexelBufferView[k])), 0ull, 0ull};
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        const uint32_t e = start + k;
+                        SnapDsSlot sl{3u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w.pTexelBufferView[k])), 0ull, 0ull};
+                        if (e < DsBindingSlots::kDenseLimit) { bs.ensure_dense(static_cast<size_t>(e) + 1u); bs.dense[e] = sl; }
+                        else bs.sparse[e] = sl;
+                    }
+                }
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+            } else if (kind == 4u) {
+                const VkWriteDescriptorSetAccelerationStructureKHR* asw = nullptr;
+                for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
+                    if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+                        asw = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
+                        break;
+                    }
+                }
+                if (asw && asw->pAccelerationStructures) {
+                    const uint32_t n_as = std::min(cnt, asw->accelerationStructureCount);
+                    if (dst_ptr) {
+                        for (uint32_t k = 0u; k < n_as; ++k) {
+                            dst_ptr[k] = SnapDsSlot{4u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(asw->pAccelerationStructures[k])), 0ull, 0ull};
+                        }
+                    } else {
+                        for (uint32_t k = 0u; k < n_as; ++k) {
+                            const uint32_t e = start + k;
+                            SnapDsSlot sl{4u, dt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(asw->pAccelerationStructures[k])), 0ull, 0ull};
+                            if (e < DsBindingSlots::kDenseLimit) { bs.ensure_dense(static_cast<size_t>(e) + 1u); bs.dense[e] = sl; }
+                            else bs.sparse[e] = sl;
+                        }
+                    }
+                }
+#endif
             }
         }
     }
-    auto& dbs = ds_slots_[dst_ds][db];
-    if (dae < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - dae) {
-        const size_t need = static_cast<size_t>(dae) + count;
-        if (dbs.dense.size() < need) {
-            const size_t grow = std::max<size_t>(need, std::min<size_t>(DsBindingSlots::kDenseLimit, dbs.dense.size() ? dbs.dense.size() * 2u : 64u));
-            dbs.dense.resize(grow);
+    if (copies && copy_cnt > 0u) {
+        for (uint32_t i = 0u; i < copy_cnt; ++i) {
+            const auto& cp = copies[i];
+            if (!cp.srcSet || !cp.dstSet || cp.descriptorCount == 0u) continue;
+            record_ds_copy(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cp.srcSet)), cp.srcBinding, cp.srcArrayElement,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cp.dstSet)), cp.dstBinding, cp.dstArrayElement,
+                cp.descriptorCount);
         }
+    }
+}
+
+void SnapshotObjectTracker::record_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
+                                           uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) {
+    if (count == 0u) return;
+    if (src_ds == dst_ds && sb == db && sae == dae) return;
+
+    if (count == 1u) {
+        SnapDsSlot sl{};
+        auto sit = ds_slots_.find(src_ds);
+        if (sit != ds_slots_.end()) {
+            if (const DsBindingSlots* sbs = sit->second.find(sb)) sl = sbs->read_elem(sae);
+        }
+        auto& dbs = ds_slots_[dst_ds].get_or_add(db);
+        if (dae == 0u && dbs.dense.empty()) {
+            dbs.slot0 = sl;
+        } else if (dae < DsBindingSlots::kDenseLimit) {
+            dbs.ensure_dense(static_cast<size_t>(dae) + 1u);
+            dbs.dense[dae] = sl;
+        } else {
+            if (sl.kind != 0u) dbs.sparse[dae] = sl;
+            else dbs.sparse.erase(dae);
+        }
+        return;
+    }
+
+    const bool dst_dense_ok = (dae < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - dae);
+    if (src_ds == dst_ds && sb == db && dst_dense_ok &&
+        sae < DsBindingSlots::kDenseLimit && count <= DsBindingSlots::kDenseLimit - sae) {
+        auto& dbs = ds_slots_[dst_ds].get_or_add(db);
+        const size_t max_need = std::max<size_t>(static_cast<size_t>(sae) + count, static_cast<size_t>(dae) + count);
+        dbs.ensure_dense(max_need);
+        std::memmove(dbs.dense.data() + dae, dbs.dense.data() + sae, static_cast<size_t>(count) * sizeof(SnapDsSlot));
+        return;
+    }
+    if (dst_dense_ok && (src_ds != dst_ds || sb != db)) {
+        DsBindingSlots& dbs = ds_slots_[dst_ds].get_or_add(db);
+        dbs.ensure_dense(static_cast<size_t>(dae) + count);
+        const DsBindingSlots* sbs = nullptr;
+        auto sit = ds_slots_.find(src_ds);
+        if (sit != ds_slots_.end()) sbs = sit->second.find(sb);
+        if (!sbs) {
+            std::fill_n(dbs.dense.data() + dae, count, SnapDsSlot{});
+            return;
+        }
+        if (!sbs->dense.empty() && sae < sbs->dense.size() && count <= sbs->dense.size() - sae) {
+            std::memcpy(dbs.dense.data() + dae, sbs->dense.data() + sae, static_cast<size_t>(count) * sizeof(SnapDsSlot));
+            return;
+        }
+        for (uint32_t k = 0u; k < count; ++k) {
+            dbs.dense[dae + k] = sbs->read_elem(sae + k);
+        }
+        return;
+    }
+
+    thread_local std::vector<SnapDsSlot> tmp;
+    tmp.assign(count, SnapDsSlot{});
+    auto sit = ds_slots_.find(src_ds);
+    if (sit != ds_slots_.end()) {
+        if (const DsBindingSlots* sbs = sit->second.find(sb)) {
+            for (uint32_t k = 0u; k < count; ++k) tmp[k] = sbs->read_elem(sae + k);
+        }
+    }
+    auto& dbs = ds_slots_[dst_ds].get_or_add(db);
+    if (dst_dense_ok) {
+        dbs.ensure_dense(static_cast<size_t>(dae) + count);
         std::memcpy(dbs.dense.data() + dae, tmp.data(), static_cast<size_t>(count) * sizeof(SnapDsSlot));
     } else {
         for (uint32_t k = 0u; k < count; ++k) {
             const uint32_t de = dae + k;
             if (de < DsBindingSlots::kDenseLimit) {
-                if (dbs.dense.size() <= de) dbs.dense.resize(static_cast<size_t>(de) + 1u);
+                dbs.ensure_dense(static_cast<size_t>(de) + 1u);
                 dbs.dense[de] = tmp[k];
             } else {
                 if (tmp[k].kind != 0u) dbs.sparse[de] = tmp[k];
@@ -789,14 +999,8 @@ void SnapshotObjectTracker::build_compacted_ds_stream(
     std::sort(ds_ids.begin(), ds_ids.end());
 
     for (uint64_t dsid : ds_ids) {
-        const auto& bmap = ds_slots_.at(dsid);
-        std::vector<uint32_t> bindings;
-        bindings.reserve(bmap.size());
-        for (const auto& bkv : bmap) bindings.push_back(bkv.first);
-        std::sort(bindings.begin(), bindings.end());
-
-        for (uint32_t b : bindings) {
-            const auto& bs = bmap.at(b);
+        const auto& set_slots = ds_slots_.at(dsid);
+        auto emit_binding = [&](uint32_t b, const DsBindingSlots& bs) {
             auto emit_slot = [&](uint32_t e, const SnapDsSlot& sl) {
                 if (sl.kind == 0u) return;
                 if (!is_slot_live(sl)) {
@@ -823,8 +1027,12 @@ void SnapshotObjectTracker::build_compacted_ds_stream(
                 wr.slots.push_back(sl);
                 runs.push_back(std::move(wr));
             };
-            for (size_t e = 0u; e < bs.dense.size(); ++e) {
-                if (bs.dense[e].kind != 0u) emit_slot(static_cast<uint32_t>(e), bs.dense[e]);
+            if (bs.dense.empty()) {
+                if (bs.slot0.kind != 0u) emit_slot(0u, bs.slot0);
+            } else {
+                for (size_t e = 0u; e < bs.dense.size(); ++e) {
+                    if (bs.dense[e].kind != 0u) emit_slot(static_cast<uint32_t>(e), bs.dense[e]);
+                }
             }
             if (!bs.sparse.empty()) {
                 std::vector<uint32_t> elems;
@@ -833,6 +1041,16 @@ void SnapshotObjectTracker::build_compacted_ds_stream(
                 std::sort(elems.begin(), elems.end());
                 for (uint32_t e : elems) emit_slot(e, bs.sparse.at(e));
             }
+        };
+        for (uint32_t b = 0u; b < static_cast<uint32_t>(set_slots.direct.size()); ++b) {
+            emit_binding(b, set_slots.direct[b]);
+        }
+        if (!set_slots.extra.empty()) {
+            std::vector<uint32_t> bindings;
+            bindings.reserve(set_slots.extra.size());
+            for (const auto& bkv : set_slots.extra) bindings.push_back(bkv.first);
+            std::sort(bindings.begin(), bindings.end());
+            for (uint32_t b : bindings) emit_binding(b, set_slots.extra.at(b));
         }
     }
 
@@ -880,10 +1098,117 @@ void SnapshotObjectTracker::build_compacted_ds_stream(
 // ============================================================================
 
 SnapshotWriter::~SnapshotWriter() {
-    if (fp_ && !finished_) abort();
+    if (!finished_) abort();
+}
+
+void SnapshotWriter::io_worker_loop() {
+    for (;;) {
+        std::vector<uint8_t> buf;
+        {
+            std::unique_lock<std::mutex> lk(io_mtx_);
+            io_cv_.wait(lk, [&] { return !io_queue_.empty() || io_stop_ || io_abort_; });
+            if (io_abort_) return;
+            if (io_queue_.empty()) {
+                if (io_stop_) return;
+                continue;
+            }
+            buf = std::move(io_queue_.front());
+            io_queue_.pop_front();
+        }
+        bool ok = true;
+        if (!buf.empty()) {
+            if (std::fwrite(buf.data(), 1u, buf.size(), fp_) != buf.size()) {
+                ok = false;
+            } else {
+                sha_.update(buf.data(), buf.size());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(io_mtx_);
+            if (!ok && !io_failed_) {
+                io_failed_ = true;
+                io_err_ = "failed writing snapshot bytes";
+            }
+            if (io_free_.size() < 4u && buf.capacity() <= 40u * 1024u * 1024u) {
+                buf.clear();
+                io_free_.push_back(std::move(buf));
+            }
+        }
+        io_drain_cv_.notify_all();
+    }
+}
+
+bool SnapshotWriter::stop_and_join_io(bool drain, std::string* err_out) {
+    if (io_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(io_mtx_);
+            if (drain) io_stop_ = true;
+            else io_abort_ = true;
+        }
+        io_cv_.notify_all();
+        io_thread_.join();
+    }
+    io_queue_.clear();
+    io_free_.clear();
+    if (drain && io_failed_) {
+        if (err_out) *err_out = io_err_.empty() ? "failed writing snapshot bytes" : io_err_;
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> SnapshotWriter::acquire_io_buf(size_t reserve_bytes) {
+    std::vector<uint8_t> buf;
+    {
+        std::lock_guard<std::mutex> lk(io_mtx_);
+        if (!io_free_.empty()) {
+            buf = std::move(io_free_.back());
+            io_free_.pop_back();
+        }
+    }
+    buf.clear();
+    if (buf.capacity() < reserve_bytes) buf.reserve(reserve_bytes);
+    return buf;
+}
+
+bool SnapshotWriter::enqueue_io_buf(std::vector<uint8_t>&& buf, std::string* err_out) {
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    const size_t n = buf.size();
+    total_written_bytes_ += static_cast<uint64_t>(n);
+    if (!io_thread_.joinable()) {
+        return write_raw_sync(buf.data(), n, err_out);
+    }
+    {
+        std::unique_lock<std::mutex> lk(io_mtx_);
+        io_drain_cv_.wait(lk, [&] { return io_queue_.size() < 2u || io_failed_ || io_abort_; });
+        if (io_failed_) {
+            if (err_out) *err_out = io_err_.empty() ? "failed writing snapshot bytes" : io_err_;
+            return false;
+        }
+        io_queue_.push_back(std::move(buf));
+    }
+    io_cv_.notify_one();
+    return true;
+}
+
+bool SnapshotWriter::write_raw_sync(const uint8_t* p, size_t n, std::string* err_out) {
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    if (n > 0u && std::fwrite(p, 1u, n, fp_) != n) {
+        if (err_out) *err_out = "failed writing snapshot bytes";
+        return false;
+    }
+    if (n > 0u) sha_.update(p, n);
+    return true;
 }
 
 void SnapshotWriter::abort() {
+    (void)stop_and_join_io(/*drain=*/false, nullptr);
     if (fp_) {
         std::fclose(fp_);
         fp_ = nullptr;
@@ -892,21 +1217,11 @@ void SnapshotWriter::abort() {
         unlink(tmp_path_.c_str());
         tmp_path_.clear();
     }
-}
-
-bool SnapshotWriter::write_raw(const uint8_t* p, size_t n, std::string* err_out) {
-    if (n == 0u) return true;
-    if (!fp_ || !p) {
-        if (err_out) *err_out = "snapshot writer not open";
-        return false;
-    }
-    if (std::fwrite(p, 1u, n, fp_) != n) {
-        if (err_out) *err_out = "failed writing snapshot bytes";
-        return false;
-    }
-    sha_.update(p, n);
-    total_written_bytes_ += static_cast<uint64_t>(n);
-    return true;
+    io_stop_ = false;
+    io_abort_ = false;
+    io_failed_ = false;
+    io_err_.clear();
+    finished_ = false;
 }
 
 bool SnapshotWriter::open(const std::string& path, const SnapshotHeader& hdr,
@@ -933,6 +1248,10 @@ bool SnapshotWriter::open(const std::string& path, const SnapshotHeader& hdr,
     total_comp_bytes_ = 0ull;
     total_written_bytes_ = 0ull;
     finished_ = false;
+    io_stop_ = false;
+    io_abort_ = false;
+    io_failed_ = false;
+    io_err_.clear();
 
     std::vector<uint8_t> hbody;
     encode_header_body(hdr, hbody);
@@ -942,10 +1261,13 @@ bool SnapshotWriter::open(const std::string& path, const SnapshotHeader& hdr,
     push_u32(preamble, kSnapshotVersion);
     push_u32(preamble, static_cast<uint32_t>(hbody.size()));
     preamble.insert(preamble.end(), hbody.begin(), hbody.end());
-    if (!write_raw(preamble.data(), preamble.size(), err_out)) {
+    if (!write_raw_sync(preamble.data(), preamble.size(), err_out)) {
         abort();
         return false;
     }
+    total_written_bytes_ += static_cast<uint64_t>(preamble.size());
+
+    io_thread_ = std::thread(&SnapshotWriter::io_worker_loop, this);
     return true;
 }
 
@@ -953,7 +1275,9 @@ bool SnapshotWriter::write_section(uint32_t tag,
                                    const uint8_t* prefix, size_t prefix_len,
                                    const uint8_t* data, size_t data_len,
                                    bool allow_zero_opt,
-                                   std::string* err_out) {
+                                   std::string* err_out,
+                                   bool* out_was_zero) {
+    if (out_was_zero) *out_was_zero = false;
     if (!fp_) {
         if (err_out) *err_out = "snapshot writer not open";
         return false;
@@ -969,6 +1293,7 @@ bool SnapshotWriter::write_section(uint32_t tag,
         codec = kSnapCodecAllZero;
         payload_ptr = nullptr;
         comp_len = 0ull;
+        if (out_was_zero) *out_was_zero = true;
     } else if (has_zstd_ && data_len >= 128u) {
         if (zstd_enc_.compress_buffer(data, data_len, comp_scratch_) && comp_scratch_.size() < data_len) {
             codec = kSnapCodecZstd;
@@ -987,9 +1312,14 @@ bool SnapshotWriter::write_section(uint32_t tag,
     std::memcpy(sh + 9u, &drl, 8u);
     std::memcpy(sh + 17u, &comp_len, 8u);
 
-    if (!write_raw(sh, sizeof(sh), err_out)) return false;
-    if (prefix_len > 0u && !write_raw(prefix, prefix_len, err_out)) return false;
-    if (comp_len > 0u && !write_raw(payload_ptr, static_cast<size_t>(comp_len), err_out)) return false;
+    const size_t pkt_sz = sizeof(sh) + prefix_len + static_cast<size_t>(comp_len);
+    std::vector<uint8_t> pkt = acquire_io_buf(pkt_sz);
+    pkt.resize(pkt_sz);
+    std::memcpy(pkt.data(), sh, sizeof(sh));
+    if (prefix_len > 0u) std::memcpy(pkt.data() + sizeof(sh), prefix, prefix_len);
+    if (comp_len > 0u) std::memcpy(pkt.data() + sizeof(sh) + prefix_len, payload_ptr, static_cast<size_t>(comp_len));
+
+    if (!enqueue_io_buf(std::move(pkt), err_out)) return false;
 
     total_raw_bytes_ += static_cast<uint64_t>(prefix_len) + drl;
     total_comp_bytes_ += static_cast<uint64_t>(prefix_len) + comp_len;
@@ -1015,10 +1345,14 @@ bool SnapshotWriter::write_preencoded_section(uint32_t tag, uint8_t codec,
     std::memcpy(sh + 5u,  &pl32,         4u);
     std::memcpy(sh + 9u,  &data_raw_len, 8u);
     std::memcpy(sh + 17u, &cl64,         8u);
-    if (!write_raw(sh, sizeof(sh), err_out)) return false;
-    if (prefix_len > 0u && !write_raw(prefix, prefix_len, err_out)) return false;
-    if (comp_len > 0u && !write_raw(comp_data, comp_len, err_out)) return false;
-    return true;
+
+    const size_t pkt_sz = sizeof(sh) + prefix_len + comp_len;
+    std::vector<uint8_t> pkt = acquire_io_buf(pkt_sz);
+    pkt.resize(pkt_sz);
+    std::memcpy(pkt.data(), sh, sizeof(sh));
+    if (prefix_len > 0u) std::memcpy(pkt.data() + sizeof(sh), prefix, prefix_len);
+    if (comp_len > 0u) std::memcpy(pkt.data() + sizeof(sh) + prefix_len, comp_data, comp_len);
+    return enqueue_io_buf(std::move(pkt), err_out);
 }
 
 bool SnapshotWriter::finish(std::string& out_sha256_hex, std::string* err_out) {
@@ -1030,6 +1364,10 @@ bool SnapshotWriter::finish(std::string& out_sha256_hex, std::string* err_out) {
     std::memcpy(end_pref + 0u, &total_raw_bytes_, 8u);
     std::memcpy(end_pref + 8u, &total_comp_bytes_, 8u);
     if (!write_section(kSnapSecEnd, end_pref, sizeof(end_pref), nullptr, 0u, false, err_out)) {
+        abort();
+        return false;
+    }
+    if (!stop_and_join_io(/*drain=*/true, err_out)) {
         abort();
         return false;
     }

@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include "smrast/capture/calllog_internal.h"
 #include "smrast/common/host_quota.h"
 #include "smrast/capture/serialize_arena.h"
@@ -697,9 +698,22 @@ static void harvest_touched_range_locked(void* const* cb_keys, uint32_t cb_cnt, 
     dp_finish();
 }
 
+static void disarm_vclock_on_fail_closed() {
+    using PfnVclockSetArmed = void(*)(int);
+    if (auto fn = reinterpret_cast<PfnVclockSetArmed>(dlsym(RTLD_DEFAULT, "smrast_vclock_set_armed"))) {
+        fn(0);
+    }
+    if (const char* af = getenv("SMRAST_VCLOCK_ARM_FILE"); af && *af) {
+        (void)unlink(af);
+    }
+}
+
 static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt = 0) {
     if (!g_cl.recording) {
-        if (g_cl.post_stop_idle || g_cl.snapshot_mode) return;
+        if (g_cl.post_stop_idle || g_cl.snapshot_mode) {
+            flush_shadow_writebacks_idle_locked();
+            return;
+        }
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             harvest_all_hw_dirty_locked(g_cl.init_stream);
             harvest_touched_range_locked(cb_keys, cb_cnt, g_cl.init_stream);
@@ -1194,8 +1208,12 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
         fprintf(stderr, "[SmCallLog] ERROR: SMRAST_CALLLOG_SNAPSHOT_MODE=1 requires mid_snap_hook.on_take_snapshot (fail-closed)\n");
         g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
         g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        disarm_vclock_on_fail_closed();
         return false;
     }
+    // Flush any live DDR5 shadow (UFFD_WP / ww_shadow) writes into real_ptr BEFORE taking snapshot.smsn
+    // AND re-arm WP/PROT_READ cleanly so any writes occurring during/after snapshot are caught in f000001!
+    flush_shadow_writebacks_idle_locked();
     std::string snap_err;
     const bool ok = g_cl.mid_snap_hook.on_take_snapshot(snap_path, &snap_err);
     if (!ok) {
@@ -1204,6 +1222,7 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
         g_cl.shadows.clear();
         g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
         g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        disarm_vclock_on_fail_closed();
         return false;
     }
 
@@ -1222,13 +1241,21 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
             g_cl.shadows.clear();
             g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
             g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+            disarm_vclock_on_fail_closed();
             return false;
         }
     }
 
-    // Arm WRITEWATCH with zero_overflow=true so ONLY pages dirtied AFTER snapshot.smsn are recorded in f000001+!
+    // Arm WRITEWATCH with zero_overflow=true & mark UFFD_WP initial baseline done so ONLY pages
+    // dirtied AFTER snapshot.smsn are recorded in f000001+!
     g_cl.post_stop_idle = false;
-    ww_set_idle_disarmed_locked(false, /*zero_overflow=*/false);
+    ww_set_idle_disarmed_locked(false, /*zero_overflow=*/true);
+    for (auto& kv : g_cl.mapped) {
+        if (kv.second.track_mode == SlabTrackMode::UFFD_WP) {
+            kv.second.uffd_initial_done = true;
+            kv.second.uffd_cold_streak = 0u;
+        }
+    }
     g_cl.recording = true;
     g_cl.snapshot_auto_pending = false;
     fprintf(stderr, "[SmCallLog] Mid-session clip #%u STARTED at frame %llu -> %s (snapshot=%s, WRITEWATCH armed zero_overflow=1)\n",
@@ -1251,7 +1278,7 @@ static std::string parse_start_clip_dir(const char* buf) {
 void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, uint32_t h, VkFormat fmt,
                            uint64_t vclock_ns, uint64_t audio_sample_start, uint32_t audio_sample_count) {
     if (!g_sm_calllog_enabled) return;
-    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::unique_lock<std::mutex> lk(g_cl.mtx);
 
     // Handle auto-start in snapshot mode (when SMRAST_CALLLOG_RECORDING=1 was set at launch)
     if (g_cl.snapshot_mode && g_cl.snapshot_auto_pending && !g_cl.recording) {
@@ -1422,9 +1449,10 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
     snprintf(fpath, sizeof(fpath), "%s/f%06llu.smcl%s",
              g_cl.dir.c_str(), (unsigned long long)mono_fid, g_cl.zstd.ready() ? ".zst" : "");
 
-    if (g_cl.async_diff && g_cl.w_started) {
-        // O(1) zero-copy move to Stage-1 ordered Delta-Encoder thread!
-        EncodeJob ej;
+    const bool use_async = (g_cl.async_diff && g_cl.w_started);
+    EncodeJob ej;
+    WriteJob job;
+    if (use_async) {
         ej.is_init = false;
         ej.frame_id = mono_fid;
         ej.is_gop = is_gop;
@@ -1443,18 +1471,13 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
         g_cl.cur_stream.clear();
         g_cl.cur_cuts.clear();
         {
-            std::unique_lock<std::mutex> elk(g_cl.e_mtx);
-            if (g_cl.e_queue.size() >= 64u) {
-                g_cl.e_drain_cv.wait(elk, [] { return g_cl.e_queue.size() < 32u || g_cl.e_stop; });
-            }
-            ej.present_us = cl_now_us() - pt0;
-            g_cl.e_queue.push_back(std::move(ej));
+            std::lock_guard<std::mutex> elk(g_cl.e_mtx);
             if (!g_cl.free_arenas.empty()) {
                 g_cl.cur_arena = std::move(g_cl.free_arenas.back());
                 g_cl.free_arenas.pop_back();
             }
         }
-        g_cl.e_cv.notify_one();
+        g_cl.e_inflight_enq.fetch_add(1u, std::memory_order_acq_rel);
     } else {
         std::vector<uint8_t> pkt;
         pkt.reserve(g_cl.cur_stream.size() + 32);
@@ -1465,7 +1488,6 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
         append_u32(pkt, g_cl.frame_dispatches);
         append_bytes(pkt, g_cl.cur_stream.data(), g_cl.cur_stream.size());
 
-        WriteJob job;
         job.frame_id = mono_fid;
         job.is_gop = is_gop;
         job.path = fpath;
@@ -1476,24 +1498,15 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
         job.rp_cnt = g_cl.cur_rp_blocks.size();
         job.rp_rep = g_cl.frame_rp_repeats;
         job.scan_us = scan_us;
-        job.present_us = cl_now_us() - pt0;
         job.pool_hits = g_cl.pool_hits.load(std::memory_order_relaxed);
         job.pool_misses = g_cl.pool_misses.load(std::memory_order_relaxed);
         job.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
         job.vclock_ns = vclock_ns;
         job.aud_start = audio_sample_start;
         job.aud_cnt = audio_sample_count;
-
-        {
-            std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
-            if (g_cl.w_queue.size() >= 256u) {
-                g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 128u || g_cl.w_stop; });
-            }
-            g_cl.w_queue.push_back(std::move(job));
-        }
-        g_cl.w_cv.notify_one();
         g_cl.cur_stream.clear();
         g_cl.cur_cuts.clear();
+        g_cl.w_inflight_enq.fetch_add(1u, std::memory_order_acq_rel);
     }
 
     g_cl.prev_frame_rp_hashes.clear();
@@ -1506,4 +1519,31 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
     g_cl.frame_draws = 0;
     g_cl.frame_dispatches = 0;
     g_cl.frame_rp_repeats = 0;
+
+    // Release g_cl.mtx BEFORE any encoder/writer backpressure wait so other Vulkan threads never freeze!
+    lk.unlock();
+
+    if (use_async) {
+        {
+            std::unique_lock<std::mutex> elk(g_cl.e_mtx);
+            if (g_cl.e_queue.size() >= 64u) {
+                g_cl.e_drain_cv.wait(elk, [] { return g_cl.e_queue.size() < 32u || g_cl.e_stop; });
+            }
+            ej.present_us = cl_now_us() - pt0;
+            g_cl.e_queue.push_back(std::move(ej));
+            g_cl.e_inflight_enq.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        g_cl.e_cv.notify_one();
+    } else {
+        {
+            std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
+            if (g_cl.w_queue.size() >= 256u) {
+                g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 128u || g_cl.w_stop; });
+            }
+            job.present_us = cl_now_us() - pt0;
+            g_cl.w_queue.push_back(std::move(job));
+            g_cl.w_inflight_enq.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        g_cl.w_cv.notify_one();
+    }
 }

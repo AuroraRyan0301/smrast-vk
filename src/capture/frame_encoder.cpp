@@ -901,14 +901,20 @@ void maybe_auto_flush_init_locked(bool half_threshold) {
 void drain_writer() {
     {
         std::unique_lock<std::mutex> lk(g_cl.e_mtx);
-        g_cl.e_drain_cv.wait(lk, [] { return g_cl.e_queue.empty() && !g_cl.e_busy; });
+        g_cl.e_drain_cv.wait(lk, [] {
+            return g_cl.e_queue.empty() && !g_cl.e_busy &&
+                   g_cl.e_inflight_enq.load(std::memory_order_acquire) == 0u;
+        });
     }
     {
         std::unique_lock<std::mutex> lk(g_cl.p_mtx);
         g_cl.p_drain_cv.wait(lk, [] { return g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0; });
     }
     std::unique_lock<std::mutex> lk(g_cl.w_mtx);
-    g_cl.w_drain_cv.wait(lk, [] { return g_cl.w_queue.empty() && g_cl.w_busy_cnt == 0; });
+    g_cl.w_drain_cv.wait(lk, [] {
+        return g_cl.w_queue.empty() && g_cl.w_busy_cnt == 0 &&
+               g_cl.w_inflight_enq.load(std::memory_order_acquire) == 0u;
+    });
 }
 
 

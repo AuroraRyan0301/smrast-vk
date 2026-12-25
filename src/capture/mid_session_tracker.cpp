@@ -18,7 +18,8 @@ using namespace smrast::replay;
 
 namespace {
 
-constexpr uint64_t kMidSnapStagingBytes  = 64ull * 1024ull * 1024ull;
+constexpr uint64_t kMidSnapStagingBytes  = 32ull * 1024ull * 1024ull;
+constexpr uint64_t kMidSnapStagingMin    =  4ull * 1024ull * 1024ull;
 constexpr uint64_t kMidSnapMemChunkBytes = 32ull * 1024ull * 1024ull;
 
 inline void put_u8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
@@ -46,15 +47,32 @@ uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t type
     return UINT32_MAX;
 }
 
-uint32_t find_mem_type_readback(const VkPhysicalDeviceMemoryProperties& mp, uint32_t type_bits) noexcept {
-    uint32_t mti = find_mem_type(mp, type_bits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mti < mp.memoryTypeCount) return mti;
-    mti = find_mem_type(mp, type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    if (mti < mp.memoryTypeCount) return mti;
-    mti = find_mem_type(mp, type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mti < mp.memoryTypeCount) return mti;
-    return find_mem_type(mp, type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+// Ordered HOST_VISIBLE candidates for snapshot staging: prefer system-RAM (non-DEVICE_LOCAL)
+// HOST_CACHED types first so 7+ GB VRAM games (cyberpunk_2077, silent_hill_2) never OOM in BAR1/VRAM.
+void collect_mem_types_readback(const VkPhysicalDeviceMemoryProperties& mp, uint32_t type_bits,
+                                std::vector<uint32_t>& out) {
+    out.clear();
+    auto push_unique = [&](uint32_t i) {
+        if (std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+    };
+    const VkMemoryPropertyFlags tiers[] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    // Pass 0: avoid DEVICE_LOCAL (use host system RAM); Pass 1: allow DEVICE_LOCAL as last resort
+    for (int pass = 0; pass < 2; ++pass) {
+        for (VkMemoryPropertyFlags req : tiers) {
+            for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
+                if ((type_bits & (1u << i)) == 0u) continue;
+                const VkMemoryPropertyFlags pf = mp.memoryTypes[i].propertyFlags;
+                if ((pf & req) != req) continue;
+                const bool is_dl = (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u;
+                if ((pass == 0 && !is_dl) || (pass == 1 && is_dl)) push_unique(i);
+            }
+        }
+    }
 }
 
 VkAccessFlags snap_access_for_layout(VkImageLayout lay, bool is_src) noexcept {
@@ -86,6 +104,7 @@ struct MidStagingBuf {
     uint8_t* ptr = nullptr;
     VkDeviceSize cap = 0ull;
     VkDeviceAddress bda = 0ull;
+    uint32_t mti = UINT32_MAX;
     bool coherent = true;
 
     ~MidStagingBuf() { destroy(); }
@@ -100,6 +119,7 @@ struct MidStagingBuf {
         ptr = nullptr;
         cap = 0ull;
         bda = 0ull;
+        mti = UINT32_MAX;
         d = nullptr;
     }
 
@@ -110,47 +130,107 @@ struct MidStagingBuf {
         if (want_bda && d->has_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes, usage,
                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        if (d->CreateBuffer(d->device, &bci, nullptr, &buf) != VK_SUCCESS || !buf) {
-            if (err_out) *err_out = "failed creating mid-session snapshot staging buffer";
+        VkResult rc = d->CreateBuffer(d->device, &bci, nullptr, &buf);
+        if (rc != VK_SUCCESS || !buf) {
+            if (err_out) {
+                *err_out = "failed creating mid-session snapshot staging buffer (bytes=" +
+                           std::to_string((unsigned long long)bytes) + ", want_bda=" +
+                           std::to_string((int)(want_bda && d->has_bda)) + ", rc=" + std::to_string((int)rc) + ")";
+            }
             destroy();
             return false;
         }
         VkMemoryRequirements mr{};
         d->GetBufferMemoryRequirements(d->device, buf, &mr);
-        uint32_t mti = find_mem_type_readback(d->mem_props, mr.memoryTypeBits);
-        if (mti >= d->mem_props.memoryTypeCount) {
-            if (err_out) *err_out = "no HOST_VISIBLE memory type for mid-session snapshot staging buffer";
+        std::vector<uint32_t> mtis;
+        collect_mem_types_readback(d->mem_props, mr.memoryTypeBits, mtis);
+        if (mtis.empty()) {
+            if (err_out) {
+                *err_out = "no HOST_VISIBLE memory type for mid-session snapshot staging buffer (typeBits=0x" +
+                           std::to_string(mr.memoryTypeBits) + ")";
+            }
             destroy();
             return false;
         }
-        coherent = ((d->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
         VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
                                       VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0u};
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                 (want_bda && d->has_bda) ? &afi : nullptr, mr.size, mti};
-        if (d->AllocateMemory(d->device, &mai, nullptr, &mem) != VK_SUCCESS || !mem) {
-            if (err_out) *err_out = "failed allocating mid-session snapshot staging memory";
+        VkResult last_alloc_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint32_t chosen_mti = UINT32_MAX;
+        for (uint32_t cand : mtis) {
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     (want_bda && d->has_bda) ? &afi : nullptr, mr.size, cand};
+            VkDeviceMemory try_mem = VK_NULL_HANDLE;
+            const VkResult arc = d->AllocateMemory(d->device, &mai, nullptr, &try_mem);
+            if (arc == VK_SUCCESS && try_mem) {
+                const VkResult brc = d->BindBufferMemory(d->device, buf, try_mem, 0);
+                if (brc == VK_SUCCESS) {
+                    void* p = nullptr;
+                    const VkResult mrc = d->MapMemory(d->device, try_mem, 0, mr.size, 0, &p);
+                    if (mrc == VK_SUCCESS && p) {
+                        mem = try_mem;
+                        ptr = static_cast<uint8_t*>(p);
+                        chosen_mti = cand;
+                        break;
+                    }
+                    last_alloc_rc = mrc;
+                } else {
+                    last_alloc_rc = brc;
+                }
+                d->FreeMemory(d->device, try_mem, nullptr);
+            } else {
+                last_alloc_rc = arc;
+            }
+        }
+        if (chosen_mti == UINT32_MAX || !mem || !ptr) {
+            if (err_out) {
+                *err_out = "failed allocating/mapping mid-session snapshot staging memory (bytes=" +
+                           std::to_string((unsigned long long)bytes) + ", mr.size=" +
+                           std::to_string((unsigned long long)mr.size) + ", tried=" +
+                           std::to_string(mtis.size()) + " memTypes, last_rc=" + std::to_string((int)last_alloc_rc) + ")";
+            }
             destroy();
             return false;
         }
-        if (d->BindBufferMemory(d->device, buf, mem, 0) != VK_SUCCESS) {
-            if (err_out) *err_out = "failed binding mid-session snapshot staging memory";
-            destroy();
-            return false;
-        }
-        void* p = nullptr;
-        if (d->MapMemory(d->device, mem, 0, mr.size, 0, &p) != VK_SUCCESS || !p) {
-            if (err_out) *err_out = "failed mapping mid-session snapshot staging memory";
-            destroy();
-            return false;
-        }
-        ptr = static_cast<uint8_t*>(p);
+        mti = chosen_mti;
+        coherent = ((d->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
         cap = bytes;
         if (want_bda && d->has_bda && d->GetBufferDeviceAddress) {
             VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
             bda = d->GetBufferDeviceAddress(d->device, &ai);
         }
         return true;
+    }
+
+    bool init_with_fallback(const MidSnapDeviceCtx* ctx, VkDeviceSize pref_bytes, VkDeviceSize min_bytes,
+                            bool want_bda, std::string* err_out) {
+        const VkDeviceSize ladder[] = {
+            pref_bytes,
+            32ull * 1024ull * 1024ull,
+            16ull * 1024ull * 1024ull,
+             8ull * 1024ull * 1024ull,
+             4ull * 1024ull * 1024ull,
+        };
+        std::string last_err;
+        VkDeviceSize prev_try = 0ull;
+        for (VkDeviceSize sz : ladder) {
+            if (sz > pref_bytes || sz < min_bytes || sz == prev_try) continue;
+            prev_try = sz;
+            if (init(ctx, sz, want_bda, &last_err)) {
+                if (sz != pref_bytes) {
+                    fprintf(stderr,
+                            "[SmCallLog] Mid-session staging fallback succeeded: %llu MiB (pref=%llu MiB, mti=%u, flags=0x%x)\n",
+                            (unsigned long long)(sz / (1024ull * 1024ull)),
+                            (unsigned long long)(pref_bytes / (1024ull * 1024ull)),
+                            mti,
+                            mti < ctx->mem_props.memoryTypeCount ? ctx->mem_props.memoryTypes[mti].propertyFlags : 0u);
+                }
+                return true;
+            }
+            fprintf(stderr, "[SmCallLog] Mid-session staging attempt %llu MiB failed: %s\n",
+                    (unsigned long long)(sz / (1024ull * 1024ull)), last_err.c_str());
+        }
+        if (err_out) *err_out = last_err;
+        return false;
     }
 
     void invalidate() const {
@@ -551,6 +631,7 @@ struct SubresReadJob {
 // =============================================================================
 
 void MidSessionTracker::clear_locked() {
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     snap_tracker_.clear();
     layout_tracker_.clear();
     mems_.clear();
@@ -617,6 +698,8 @@ void MidSessionTracker::on_obj_create(SnapObjKind kind, uint64_t obj_id, uint8_t
             }
         }
     }
+    std::unique_lock<std::mutex> dlk;
+    if (kind == SnapObjKind::DescriptorSet) dlk = std::unique_lock<std::mutex>(ds_mtx_);
     snap_tracker_.record_create(kind, obj_id, op, payload, len, deps);
     switch (kind) {
         case SnapObjKind::BufferView:    bviews_.insert(obj_id); break;
@@ -696,118 +779,34 @@ void MidSessionTracker::on_destroy_meta_locked(SnapObjKind kind, uint64_t obj_id
 void MidSessionTracker::on_obj_destroy(SnapObjKind kind, uint64_t obj_id, uint8_t destroy_op,
                                        const uint8_t* destroy_payload, size_t destroy_len) {
     std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> dlk;
+    if (kind == SnapObjKind::DescriptorSet) dlk = std::unique_lock<std::mutex>(ds_mtx_);
     snap_tracker_.record_destroy(kind, obj_id, destroy_op, destroy_payload, destroy_len);
     on_destroy_meta_locked(kind, obj_id);
 }
 
 void MidSessionTracker::on_ds_clear(uint64_t ds_id) {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     snap_tracker_.clear_ds(ds_id);
 }
 
 void MidSessionTracker::on_ds_write(uint64_t ds_id, uint32_t binding, uint32_t elem,
                                     const SnapDsSlot& slot) {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     snap_tracker_.record_ds_write(ds_id, binding, elem, slot);
 }
 
 void MidSessionTracker::on_ds_copy(uint64_t src_ds, uint32_t sb, uint32_t sae,
                                    uint64_t dst_ds, uint32_t db, uint32_t dae, uint32_t count) {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     snap_tracker_.record_ds_copy(src_ds, sb, sae, dst_ds, db, dae, count);
 }
 
 void MidSessionTracker::on_ds_update_batch(uint32_t write_cnt, const VkWriteDescriptorSet* writes,
                                            uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
     if ((!writes || write_cnt == 0u) && (!copies || copy_cnt == 0u)) return;
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (writes && write_cnt > 0u) {
-        for (uint32_t i = 0u; i < write_cnt; ++i) {
-            const auto& w = writes[i];
-            if (!w.dstSet || w.descriptorCount == 0u) continue;
-            uint8_t kind = 0u;
-            switch (w.descriptorType) {
-                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-                    kind = 1u; break;
-                case VK_DESCRIPTOR_TYPE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-                    kind = 2u; break;
-                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                    kind = 3u; break;
-#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-                case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-                    kind = 4u; break;
-#endif
-                default: kind = 0u; break;
-            }
-            const uint64_t ds_id = (uint64_t)(uintptr_t)w.dstSet;
-            if (kind == 1u && w.pBufferInfo) {
-                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                    SnapDsSlot slot{};
-                    slot.kind = 1u;
-                    slot.desc_type = (uint32_t)w.descriptorType;
-                    slot.id0 = (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer;
-                    slot.id1 = w.pBufferInfo[k].offset;
-                    slot.id2 = w.pBufferInfo[k].range;
-                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
-                }
-            } else if (kind == 2u && w.pImageInfo) {
-                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                    SnapDsSlot slot{};
-                    slot.kind = 2u;
-                    slot.desc_type = (uint32_t)w.descriptorType;
-                    slot.id0 = (uint64_t)(uintptr_t)w.pImageInfo[k].sampler;
-                    slot.id1 = (uint64_t)(uintptr_t)w.pImageInfo[k].imageView;
-                    slot.id2 = (uint64_t)w.pImageInfo[k].imageLayout;
-                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
-                }
-            } else if (kind == 3u && w.pTexelBufferView) {
-                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
-                    SnapDsSlot slot{};
-                    slot.kind = 3u;
-                    slot.desc_type = (uint32_t)w.descriptorType;
-                    slot.id0 = (uint64_t)(uintptr_t)w.pTexelBufferView[k];
-                    snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
-                }
-#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-            } else if (kind == 4u) {
-                const VkWriteDescriptorSetAccelerationStructureKHR* asw = nullptr;
-                for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
-                    if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
-                        asw = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
-                        break;
-                    }
-                }
-                if (asw && asw->pAccelerationStructures) {
-                    const uint32_t ac = std::min(w.descriptorCount, asw->accelerationStructureCount);
-                    for (uint32_t k = 0u; k < ac; ++k) {
-                        SnapDsSlot slot{};
-                        slot.kind = 4u;
-                        slot.desc_type = (uint32_t)w.descriptorType;
-                        slot.id0 = (uint64_t)(uintptr_t)asw->pAccelerationStructures[k];
-                        snap_tracker_.record_ds_write(ds_id, w.dstBinding, w.dstArrayElement + k, slot);
-                    }
-                }
-#endif
-            }
-        }
-    }
-    if (copies && copy_cnt > 0u) {
-        for (uint32_t i = 0u; i < copy_cnt; ++i) {
-            const auto& c = copies[i];
-            if (!c.srcSet || !c.dstSet || c.descriptorCount == 0u) continue;
-            snap_tracker_.record_ds_copy(
-                (uint64_t)(uintptr_t)c.srcSet, c.srcBinding, c.srcArrayElement,
-                (uint64_t)(uintptr_t)c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount);
-        }
-    }
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
+    snap_tracker_.record_ds_update_vk_batch(write_cnt, writes, copy_cnt, copies);
 }
 
 void MidSessionTracker::on_sparse_bind(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
@@ -1059,6 +1058,7 @@ void MidSessionTracker::on_alloc_ds_pool(VkDescriptorPool pool, VkDescriptorSet 
 void MidSessionTracker::on_free_ds_pool(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets) {
     if (!sets || count == 0u) return;
     std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     auto pit = ds_by_pool_.find(pool);
     for (uint32_t i = 0u; i < count; ++i) {
         if (!sets[i]) continue;
@@ -1072,6 +1072,7 @@ void MidSessionTracker::on_free_ds_pool(VkDescriptorPool pool, uint32_t count, c
 void MidSessionTracker::on_reset_or_destroy_ds_pool(VkDescriptorPool pool) {
     if (!pool) return;
     std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> dlk(ds_mtx_);
     auto pit = ds_by_pool_.find(pool);
     if (pit == ds_by_pool_.end()) return;
     for (uint64_t dsid : pit->second) {
@@ -1271,21 +1272,28 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         pending_spv_.clear();
     }
 
-    // Create temporary command pool, command buffer, and fence on graphics_qfam
+    // Create temporary command pool and 2x command buffers + fences on graphics_qfam for
+    // double-buffered async GPU DMA overlapped with CPU Zstd + SHA256-NI!
     VkCommandPool aux_pool = VK_NULL_HANDLE;
-    VkCommandBuffer aux_cb = VK_NULL_HANDLE;
-    VkFence aux_fence = VK_NULL_HANDLE;
+    VkCommandBuffer aux_cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence aux_fences[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     struct AuxGuard {
         const MidSnapDeviceCtx* d;
         VkCommandPool& pool;
-        VkCommandBuffer& cb;
-        VkFence& fence;
+        VkCommandBuffer (&cbs)[2];
+        VkFence (&fences)[2];
         ~AuxGuard() {
-            if (fence && d->DestroyFence) d->DestroyFence(d->device, fence, nullptr);
-            if (cb && pool && d->FreeCommandBuffers) d->FreeCommandBuffers(d->device, pool, 1u, &cb);
+            for (int i = 0; i < 2; ++i) {
+                if (fences[i] && d->DestroyFence) d->DestroyFence(d->device, fences[i], nullptr);
+            }
+            if (pool && d->FreeCommandBuffers) {
+                for (int i = 0; i < 2; ++i) {
+                    if (cbs[i]) d->FreeCommandBuffers(d->device, pool, 1u, &cbs[i]);
+                }
+            }
             if (pool && d->DestroyCommandPool) d->DestroyCommandPool(d->device, pool, nullptr);
         }
-    } aux_guard{&d, aux_pool, aux_cb, aux_fence};
+    } aux_guard{&d, aux_pool, aux_cbs, aux_fences};
 
     {
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -1296,37 +1304,47 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             return false;
         }
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                         aux_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
-        if (d.AllocateCommandBuffers(d.device, &cbai, &aux_cb) != VK_SUCCESS || !aux_cb) {
-            if (err_out) *err_out = "failed allocating aux command buffer for mid-session snapshot";
+                                         aux_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2u};
+        if (d.AllocateCommandBuffers(d.device, &cbai, aux_cbs) != VK_SUCCESS || !aux_cbs[0] || !aux_cbs[1]) {
+            if (err_out) *err_out = "failed allocating aux command buffers for mid-session snapshot";
             return false;
         }
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
-        if (d.CreateFence(d.device, &fci, nullptr, &aux_fence) != VK_SUCCESS || !aux_fence) {
-            if (err_out) *err_out = "failed creating aux fence for mid-session snapshot";
-            return false;
+        for (int i = 0; i < 2; ++i) {
+            if (d.CreateFence(d.device, &fci, nullptr, &aux_fences[i]) != VK_SUCCESS || !aux_fences[i]) {
+                if (err_out) *err_out = "failed creating aux fence for mid-session snapshot";
+                return false;
+            }
         }
     }
 
-    auto run_aux_cb = [&](auto&& record_fn) -> bool {
-        if (d.ResetCommandBuffer(aux_cb, 0u) != VK_SUCCESS) return false;
+    auto submit_aux_cb = [&](int slot, auto&& record_fn) -> bool {
+        VkCommandBuffer cb = aux_cbs[slot];
+        VkFence fn = aux_fences[slot];
+        if (d.ResetCommandBuffer(cb, 0u) != VK_SUCCESS) return false;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        if (d.BeginCommandBuffer(aux_cb, &bi) != VK_SUCCESS) return false;
-        record_fn(aux_cb);
-        if (d.EndCommandBuffer(aux_cb) != VK_SUCCESS) return false;
-        if (d.ResetFences(d.device, 1u, &aux_fence) != VK_SUCCESS) return false;
+        if (d.BeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+        record_fn(cb);
+        if (d.EndCommandBuffer(cb) != VK_SUCCESS) return false;
+        if (d.ResetFences(d.device, 1u, &fn) != VK_SUCCESS) return false;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1u;
-        si.pCommandBuffers = &aux_cb;
+        si.pCommandBuffers = &cb;
         VkResult sr = VK_SUCCESS;
         {
             std::unique_lock<std::mutex> hlk;
             if (d.headless_q_mtx) hlk = std::unique_lock<std::mutex>(*d.headless_q_mtx);
-            sr = d.QueueSubmit(d.gfx_q, 1u, &si, aux_fence);
+            sr = d.QueueSubmit(d.gfx_q, 1u, &si, fn);
         }
-        if (sr != VK_SUCCESS) return false;
-        return d.WaitForFences(d.device, 1u, &aux_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        return sr == VK_SUCCESS;
+    };
+    auto wait_aux_cb = [&](int slot) -> bool {
+        return d.WaitForFences(d.device, 1u, &aux_fences[slot], VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    };
+    auto run_aux_cb = [&](auto&& record_fn) -> bool {
+        if (!submit_aux_cb(0, record_fn)) return false;
+        return wait_aux_cb(0);
     };
 
     // 1. Validate all live images BEFORE writing anything (fail-closed!)
@@ -1336,7 +1354,20 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         SnapFormatAspectInfo finfo{};
         uint32_t eff_layers = 1u;
         bool has_any_data = false;
+        bool skip_pixel_readback = false; // Unbound sparse image: preserve layout only
     };
+    const auto& sio_map = snap_tracker_.sparse_img_opaque_binds();
+    const auto& sit_map = snap_tracker_.sparse_img_tile_binds();
+    std::unordered_set<uint64_t> sparse_img_mems;
+    for (const auto& kv : sio_map) {
+        if (!imgs_.count(kv.first)) continue;
+        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+    }
+    for (const auto& kv : sit_map) {
+        if (!imgs_.count(kv.first)) continue;
+        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+    }
+
     std::vector<uint64_t> sorted_img_ids;
     sorted_img_ids.reserve(imgs_.size());
     for (const auto& kv : imgs_) {
@@ -1352,15 +1383,41 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         const ImgMeta& meta = imgs_[iid];
         VkImage im = meta.handle;
         if (!layout_tracker_.has_non_undefined(im)) continue;
-        if ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u) {
-            if (err_out) {
-                *err_out = "fail-closed: live non-UNDEFINED sparse image img_id=" + std::to_string(iid) +
-                           " (" + std::to_string(meta.w) + "x" + std::to_string(meta.h) +
-                           ", fmt=" + std::to_string((int)meta.fmt) + ")";
+        const bool is_sparse = ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u);
+        bool has_sparse_backing = false;
+        if (is_sparse) {
+            if (meta.samples > 1u) {
+                if (err_out) {
+                    *err_out = "fail-closed: live non-UNDEFINED sparse MSAA image img_id=" + std::to_string(iid) +
+                               " (samples=" + std::to_string(meta.samples) + ", fmt=" + std::to_string((int)meta.fmt) + ")";
+                }
+                return false;
             }
-            return false;
-        }
-        if (meta.samples > 1u) {
+            auto oit = sio_map.find(iid);
+            if (oit != sio_map.end()) {
+                for (const auto& e : oit->second) {
+                    if (e.mem_id != 0ull && e.size > 0ull) { has_sparse_backing = true; break; }
+                }
+            }
+            if (!has_sparse_backing) {
+                auto tit = sit_map.find(iid);
+                if (tit != sit_map.end()) {
+                    for (const auto& e : tit->second) {
+                        if (e.mem_id != 0ull && e.extent.width > 0u && e.extent.height > 0u && e.extent.depth > 0u) {
+                            has_sparse_backing = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_sparse_backing && !meta.can_xfer_src) {
+                if (err_out) {
+                    *err_out = "fail-closed: live bound sparse image img_id=" + std::to_string(iid) +
+                               " lacks TRANSFER_SRC usage";
+                }
+                return false;
+            }
+        } else if (meta.samples > 1u) {
             if (meta.image_type != VK_IMAGE_TYPE_2D || meta.mips > 1u ||
                 !meta.can_sample || snap_vk_format_msaa_class(meta.fmt) == SnapMsaaClass::Unsupported) {
                 if (err_out) {
@@ -1390,6 +1447,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         plan.meta = meta;
         plan.finfo = finfo;
         plan.eff_layers = (meta.image_type == VK_IMAGE_TYPE_3D) ? 1u : std::max(1u, meta.layers);
+        plan.skip_pixel_readback = (is_sparse && !has_sparse_backing);
         const uint32_t eff_mips = std::max(1u, meta.mips);
 
         for (uint32_t a = 0u; a < finfo.aspect_count; ++a) {
@@ -1613,17 +1671,36 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         las.reserve(asses_.size()); for (const auto& kv : asses_) if (kv.second.handle) las.insert(kv.first);
 
         std::vector<uint8_t> ds_stream;
-        snap_tracker_.build_compacted_ds_stream(ds_stream, lb, lv, samps_, bviews_, las, &live_ds_slots, &pruned_ds_slots);
+        {
+            std::lock_guard<std::mutex> dlk(ds_mtx_);
+            snap_tracker_.build_compacted_ds_stream(ds_stream, lb, lv, samps_, bviews_, las, &live_ds_slots, &pruned_ds_slots);
+        }
         if (!writer.write_section(kSnapSecDsStream, nullptr, 0u, ds_stream.data(), ds_stream.size(), false, err_out)) {
             return false;
         }
     }
 
-    // 8. Allocate cached 64 MiB readback staging buffer
-    MidStagingBuf stg;
-    if (!stg.init(&d, kMidSnapStagingBytes, /*want_bda=*/!live_built_as.empty(), err_out)) {
+    // 8. Allocate double-buffered cached staging buffers (2 x 32 MiB preferred, progressive fallback
+    //    32 -> 16 -> 8 -> 4 MiB, system-RAM HOST_CACHED preferred over VRAM/BAR1; no BDA required here
+    //    because AS serialization allocates big_as_buf on demand).
+    MidStagingBuf stgs[2];
+    if (!stgs[0].init_with_fallback(&d, kMidSnapStagingBytes, kMidSnapStagingMin, /*want_bda=*/false, err_out)) {
         return false;
     }
+    int num_stgs = 1;
+    {
+        std::string stg2_err;
+        if (stgs[1].init_with_fallback(&d, stgs[0].cap, kMidSnapStagingMin, /*want_bda=*/false, &stg2_err)) {
+            num_stgs = 2;
+        } else {
+            fprintf(stderr, "[SmCallLog] Mid-session double-buffered staging unavailable (%s); continuing single-buffered\n",
+                    stg2_err.c_str());
+        }
+    }
+    MidStagingBuf& stg = stgs[0];
+    const uint64_t mem_chunk_cap = std::min<uint64_t>(
+        kMidSnapMemChunkBytes,
+        num_stgs == 2 ? std::min<uint64_t>(stgs[0].cap, stgs[1].cap) : stgs[0].cap);
 
     // 9. Write SEC_MEM_CHUNK ("MEMC") — exact live GPU memory & buffers + shadow baseline sync!
     uint64_t mem_chunks_written = 0ull, mem_zero_bytes = 0ull, mem_total_bytes = 0ull;
@@ -1643,47 +1720,87 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
 
         auto emit_mem_chunk = [&](uint8_t target_kind, uint64_t obj_id, uint64_t off, uint64_t len,
                                   uint32_t flags, uint64_t shadow_len, const uint8_t* data) -> bool {
-            std::vector<uint8_t> pref;
-            pref.reserve(37u);
-            put_u8(pref, target_kind);
-            put_u64(pref, obj_id);
-            put_u64(pref, off);
-            put_u64(pref, len);
-            put_u32(pref, flags);
-            put_u64(pref, shadow_len);
+            uint8_t pref[37];
+            pref[0] = target_kind;
+            std::memcpy(pref +  1, &obj_id, 8u);
+            std::memcpy(pref +  9, &off, 8u);
+            std::memcpy(pref + 17, &len, 8u);
+            std::memcpy(pref + 25, &flags, 4u);
+            std::memcpy(pref + 29, &shadow_len, 8u);
             const bool allow_z = (len >= 4u);
-            if (allow_z && snap_is_all_zero(data, static_cast<size_t>(len))) mem_zero_bytes += len;
+            bool was_zero = false;
+            const bool ok = writer.write_section(kSnapSecMemChunk, pref, sizeof(pref),
+                                                 data, static_cast<size_t>(len), allow_z, err_out, &was_zero);
+            if (!ok) return false;
+            if (was_zero) mem_zero_bytes += len;
             mem_total_bytes += len;
             mem_chunks_written++;
-            return writer.write_section(kSnapSecMemChunk, pref.data(), pref.size(),
-                                        data, static_cast<size_t>(len), allow_z, err_out);
+            return true;
         };
 
         auto readback_buf_chunks = [&](VkBuffer src_buf, uint64_t total_sz, uint8_t target_kind,
                                        uint64_t obj_id, uint32_t base_flags,
                                        VkDeviceMemory sync_mem_handle, uint64_t sync_total_sz) -> bool {
-            for (uint64_t off = 0ull; off < total_sz; off += kMidSnapMemChunkBytes) {
-                const uint64_t len = std::min<uint64_t>(kMidSnapMemChunkBytes, total_sz - off);
-                if (!run_aux_cb([&](VkCommandBuffer cb) {
+            if (total_sz == 0ull) return true;
+            auto submit_chunk = [&](int slot, uint64_t off, uint64_t len) -> bool {
+                return submit_aux_cb(slot, [&](VkCommandBuffer cb) {
                     VkBufferCopy reg{off, 0ull, len};
-                    d.CmdCopyBuffer(cb, src_buf, stg.buf, 1u, &reg);
+                    d.CmdCopyBuffer(cb, src_buf, stgs[slot].buf, 1u, &reg);
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
                     d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                          0, 1u, &mb, 0, nullptr, 0, nullptr);
-                })) {
-                    if (err_out) *err_out = "GPU buffer readback failed during mid-session snapshot export";
+                });
+            };
+            int cur_slot = 0;
+            uint64_t cur_off = 0ull;
+            uint64_t cur_len = std::min<uint64_t>(mem_chunk_cap, total_sz);
+            if (!submit_chunk(cur_slot, cur_off, cur_len)) {
+                if (err_out) *err_out = "GPU buffer readback submit failed during mid-session snapshot export";
+                return false;
+            }
+            while (cur_off < total_sz) {
+                if (!wait_aux_cb(cur_slot)) {
+                    if (err_out) *err_out = "GPU buffer readback wait failed during mid-session snapshot export";
                     return false;
                 }
-                stg.invalidate();
+                stgs[cur_slot].invalidate();
+
+                // Kick off GPU DMA for next chunk into the other staging buffer while CPU runs
+                // shadow_sync + AVX2 zero-scan + Zstd MT + async SHA256-NI/fwrite on cur_slot!
+                const uint64_t next_off = cur_off + cur_len;
+                const uint64_t next_len = (next_off < total_sz) ? std::min<uint64_t>(mem_chunk_cap, total_sz - next_off) : 0ull;
+                int next_slot = (num_stgs == 2) ? (1 - cur_slot) : 0;
+                bool pipelined_next = false;
+                if (next_off < total_sz && num_stgs == 2) {
+                    if (!submit_chunk(next_slot, next_off, next_len)) {
+                        if (err_out) *err_out = "GPU buffer readback pipelined submit failed during mid-session snapshot export";
+                        return false;
+                    }
+                    pipelined_next = true;
+                }
+
                 uint32_t cflags = base_flags;
                 uint64_t sh_len = 0ull;
                 if (sync_mem_handle != VK_NULL_HANDLE && shadow_sync) {
-                    shadow_sync(sync_mem_handle, sync_total_sz, off, stg.ptr, len);
+                    shadow_sync(sync_mem_handle, sync_total_sz, cur_off, stgs[cur_slot].ptr, cur_len);
                     cflags |= kSnapMemFlagShadowMatches;
                     sh_len = sync_total_sz;
                 }
-                if (!emit_mem_chunk(target_kind, obj_id, off, len, cflags, sh_len, stg.ptr)) return false;
+                if (!emit_mem_chunk(target_kind, obj_id, cur_off, cur_len, cflags, sh_len, stgs[cur_slot].ptr)) {
+                    if (pipelined_next) (void)wait_aux_cb(next_slot);
+                    return false;
+                }
+
+                cur_off = next_off;
+                cur_len = next_len;
+                cur_slot = next_slot;
+                if (cur_off < total_sz && !pipelined_next) {
+                    if (!submit_chunk(cur_slot, cur_off, cur_len)) {
+                        if (err_out) *err_out = "GPU buffer readback submit failed during mid-session snapshot export";
+                        return false;
+                    }
+                }
             }
             return true;
         };
@@ -1709,7 +1826,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             const auto& mm = mems_[mid];
             if (mm.is_ded_img || mm.size == 0ull) continue;
             const uint64_t msz = static_cast<uint64_t>(mm.size);
-            const bool has_imgs = (mem_imgs_.count(mid) != 0u && !mem_imgs_[mid].empty());
+            const bool has_imgs = (mem_imgs_.count(mid) != 0u && !mem_imgs_[mid].empty()) ||
+                                  (sparse_img_mems.count(mid) != 0u);
 
             if (mm.is_hv || !has_imgs) {
                 VkBuffer read_buf = VK_NULL_HANDLE;
@@ -1803,70 +1921,21 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         }
     }
 
-    // 11. Write SEC_IMG_BATCH ("IMSB") — batched 64 MiB GPU image readback + exact layout restore!
+    // 11. Write SEC_IMG_BATCH ("IMSB") — double-buffered GPU image readback overlapped with Zstd + SHA256-NI!
     uint64_t img_subres_written = 0ull, img_zero_bytes = 0ull, img_total_bytes = 0ull;
     {
         std::vector<SubresReadJob> batch;
+        std::vector<SubresReadJob> pending_batch;
         uint64_t batch_off = 0ull;
+        int cur_img_slot = 0;
+        int pending_img_slot = -1;
 
-        auto flush_img_batch = [&]() -> bool {
-            if (batch.empty()) return true;
-            std::vector<VkImageMemoryBarrier> pre_bars, post_bars;
-            pre_bars.reserve(batch.size());
-            post_bars.reserve(batch.size());
-
-            struct BarKey {
-                VkImage im;
-                uint32_t asp, mip, lay;
-                bool operator<(const BarKey& o) const noexcept {
-                    if (im != o.im) return im < o.im;
-                    if (asp != o.asp) return asp < o.asp;
-                    if (mip != o.mip) return mip < o.mip;
-                    return lay < o.lay;
-                }
-            };
-            std::map<BarKey, VkImageLayout> seen_bars;
-            for (const auto& j : batch) {
-                BarKey bk{j.im, static_cast<uint32_t>(j.barrier_aspect), j.mip, j.layer};
-                if (seen_bars.emplace(bk, j.orig_lay).second && j.orig_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-                    VkImageSubresourceRange srr{j.barrier_aspect, j.mip, 1u, j.layer, 1u};
-                    pre_bars.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                                        snap_access_for_layout(j.orig_lay, true), VK_ACCESS_TRANSFER_READ_BIT,
-                                        j.orig_lay, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, j.im, srr});
-                    post_bars.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                                         VK_ACCESS_TRANSFER_READ_BIT, snap_access_for_layout(j.orig_lay, false),
-                                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, j.orig_lay,
-                                         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, j.im, srr});
-                }
-            }
-
-            if (!run_aux_cb([&](VkCommandBuffer cb) {
-                if (!pre_bars.empty()) {
-                    d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         0, 0, nullptr, 0, nullptr,
-                                         static_cast<uint32_t>(pre_bars.size()), pre_bars.data());
-                }
-                for (const auto& j : batch) {
-                    VkBufferImageCopy reg{};
-                    reg.bufferOffset = j.stg_off;
-                    reg.imageSubresource = {j.aspect, j.mip, j.layer, 1u};
-                    reg.imageOffset = {0, static_cast<int32_t>(j.y_off), static_cast<int32_t>(j.z_off)};
-                    reg.imageExtent = {j.w, j.y_cnt, j.z_cnt};
-                    d.CmdCopyImageToBuffer(cb, j.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg.buf, 1u, &reg);
-                }
-                VkMemoryBarrier hmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
-                d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                     0, 1u, &hmb, 0, nullptr,
-                                     static_cast<uint32_t>(post_bars.size()), post_bars.empty() ? nullptr : post_bars.data());
-            })) {
-                if (err_out) *err_out = "GPU image readback failed during mid-session snapshot export";
+        auto pack_and_write_img_batch = [&](int slot, const std::vector<SubresReadJob>& jobs) -> bool {
+            if (!wait_aux_cb(slot)) {
+                if (err_out) *err_out = "GPU image readback wait failed during mid-session snapshot export";
                 return false;
             }
-            stg.invalidate();
-
+            stgs[slot].invalidate();
             constexpr size_t kMaxPackedBatchBytes = 32u * 1024u * 1024u;
             std::vector<uint8_t> bpref, bdata;
             uint32_t bcnt = 0u;
@@ -1879,8 +1948,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                 bpref.clear(); bdata.clear(); bcnt = 0u;
                 return ok;
             };
-            for (const auto& j : batch) {
-                const uint8_t* ptr = stg.ptr + j.stg_off;
+            for (const auto& j : jobs) {
+                const uint8_t* ptr = stgs[slot].ptr + j.stg_off;
                 const bool is_z = snap_is_all_zero(ptr, static_cast<size_t>(j.raw_bytes));
                 if (is_z) img_zero_bytes += j.raw_bytes;
                 img_total_bytes += j.raw_bytes;
@@ -1908,16 +1977,109 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                 }
                 bcnt++;
             }
-            if (!emit_packed()) return false;
-            batch.clear();
-            batch_off = 0ull;
+            return emit_packed();
+        };
+
+        auto drain_pending_img_batch = [&]() -> bool {
+            if (pending_img_slot < 0) return true;
+            const int pslot = pending_img_slot;
+            pending_img_slot = -1;
+            const bool ok = pack_and_write_img_batch(pslot, pending_batch);
+            pending_batch.clear();
+            return ok;
+        };
+
+        auto flush_img_batch = [&](bool force_drain = false) -> bool {
+            if (!batch.empty()) {
+                std::vector<VkImageMemoryBarrier> pre_bars, post_bars;
+                pre_bars.reserve(batch.size());
+                post_bars.reserve(batch.size());
+
+                struct BarKey {
+                    VkImage im;
+                    uint32_t asp, mip, lay;
+                    bool operator<(const BarKey& o) const noexcept {
+                        if (im != o.im) return im < o.im;
+                        if (asp != o.asp) return asp < o.asp;
+                        if (mip != o.mip) return mip < o.mip;
+                        return lay < o.lay;
+                    }
+                };
+                std::map<BarKey, VkImageLayout> seen_bars;
+                for (const auto& j : batch) {
+                    BarKey bk{j.im, static_cast<uint32_t>(j.barrier_aspect), j.mip, j.layer};
+                    if (seen_bars.emplace(bk, j.orig_lay).second && j.orig_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                        VkImageSubresourceRange srr{j.barrier_aspect, j.mip, 1u, j.layer, 1u};
+                        pre_bars.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                            snap_access_for_layout(j.orig_lay, true), VK_ACCESS_TRANSFER_READ_BIT,
+                                            j.orig_lay, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, j.im, srr});
+                        post_bars.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                             VK_ACCESS_TRANSFER_READ_BIT, snap_access_for_layout(j.orig_lay, false),
+                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, j.orig_lay,
+                                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, j.im, srr});
+                    }
+                }
+
+                // Single-buffered or slot collision -> drain previous first
+                if (num_stgs < 2 || pending_img_slot == cur_img_slot) {
+                    if (!drain_pending_img_batch()) return false;
+                }
+                const int submit_slot = cur_img_slot;
+                if (!submit_aux_cb(submit_slot, [&](VkCommandBuffer cb) {
+                    if (!pre_bars.empty()) {
+                        d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0, 0, nullptr, 0, nullptr,
+                                             static_cast<uint32_t>(pre_bars.size()), pre_bars.data());
+                    }
+                    for (const auto& j : batch) {
+                        VkBufferImageCopy reg{};
+                        reg.bufferOffset = j.stg_off;
+                        reg.imageSubresource = {j.aspect, j.mip, j.layer, 1u};
+                        reg.imageOffset = {0, static_cast<int32_t>(j.y_off), static_cast<int32_t>(j.z_off)};
+                        reg.imageExtent = {j.w, j.y_cnt, j.z_cnt};
+                        d.CmdCopyImageToBuffer(cb, j.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stgs[submit_slot].buf, 1u, &reg);
+                    }
+                    VkMemoryBarrier hmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+                    d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         0, 1u, &hmb, 0, nullptr,
+                                         static_cast<uint32_t>(post_bars.size()), post_bars.empty() ? nullptr : post_bars.data());
+                })) {
+                    if (pending_img_slot >= 0) (void)wait_aux_cb(pending_img_slot);
+                    if (err_out) *err_out = "GPU image readback submit failed during mid-session snapshot export";
+                    return false;
+                }
+
+                // While GPU DMAs submit_slot, drain previous pending_img_slot on CPU (zero-check + Zstd + SHA256)!
+                if (pending_img_slot >= 0) {
+                    const int prev_slot = pending_img_slot;
+                    pending_img_slot = -1;
+                    if (!pack_and_write_img_batch(prev_slot, pending_batch)) {
+                        (void)wait_aux_cb(submit_slot);
+                        return false;
+                    }
+                    pending_batch.clear();
+                }
+
+                pending_batch.swap(batch);
+                batch.clear();
+                batch_off = 0ull;
+                pending_img_slot = submit_slot;
+                cur_img_slot = (num_stgs == 2) ? (1 - submit_slot) : 0;
+            }
+            if (force_drain) {
+                return drain_pending_img_batch();
+            }
             return true;
         };
 
         MidMsaaExtractCtx msaa_ctx;
         for (const auto& plan : img_plans) {
+            if (plan.skip_pixel_readback) continue; // Unbound sparse image: layout preserved via SEC_IMG_LAYOUTS
             if (plan.meta.samples > 1u) {
-                if (!flush_img_batch()) return false;
+                if (!flush_img_batch(/*force_drain=*/true)) return false;
                 if (!msaa_ctx.ensure_init(&d, err_out)) return false;
                 const uint32_t S = plan.meta.samples;
                 const uint32_t L = plan.eff_layers;
@@ -1948,9 +2110,15 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                     }
                     uint64_t slice_bytes = 0ull;
                     if (!snap_calc_subres_bytes(mw, mh, 1u, plan.finfo.block_w[a], plan.finfo.block_h[a],
-                                                plan.finfo.block_bytes[a], slice_bytes) || slice_bytes > stg.cap) {
-                        if (err_out) *err_out = "MSAA slice byte size exceeds staging buffer";
+                                                plan.finfo.block_bytes[a], slice_bytes)) {
+                        if (err_out) *err_out = "overflow computing MSAA slice byte size";
                         return false;
+                    }
+                    MidStagingBuf msaa_big_stg;
+                    MidStagingBuf* use_msaa_stg = &stg;
+                    if (slice_bytes > stg.cap) {
+                        if (!msaa_big_stg.init(&d, slice_bytes, /*want_bda=*/false, err_out)) return false;
+                        use_msaa_stg = &msaa_big_stg;
                     }
                     const VkImageAspectFlags copy_asp = (plan.finfo.aspects[a] == VK_IMAGE_ASPECT_STENCIL_BIT)
                         ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT) : plan.finfo.aspects[a];
@@ -1965,7 +2133,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                                 reg.bufferOffset = sj.stg_off;
                                 reg.imageSubresource = {copy_asp, 0u, sj.sl, 1u};
                                 reg.imageExtent = {mw, mh, 1u};
-                                d.CmdCopyImageToBuffer(cb, tmp1x.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg.buf, 1u, &reg);
+                                d.CmdCopyImageToBuffer(cb, tmp1x.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, use_msaa_stg->buf, 1u, &reg);
                             }
                             VkMemoryBarrier hmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
@@ -1975,7 +2143,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                             if (err_out) *err_out = "GPU readback failed for MSAA 1x staging slices";
                             return false;
                         }
-                        stg.invalidate();
+                        use_msaa_stg->invalidate();
                         constexpr size_t kMaxPacked = 32u * 1024u * 1024u;
                         std::vector<uint8_t> bpref, bdata;
                         uint32_t bcnt = 0u;
@@ -1989,7 +2157,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                             return ok;
                         };
                         for (const auto& sj : sjobs) {
-                            const uint8_t* ptr = stg.ptr + sj.stg_off;
+                            const uint8_t* ptr = use_msaa_stg->ptr + sj.stg_off;
                             const bool is_z = snap_is_all_zero(ptr, static_cast<size_t>(slice_bytes));
                             if (is_z) img_zero_bytes += slice_bytes;
                             img_total_bytes += slice_bytes;
@@ -2024,7 +2192,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                         if (lay_vec[l] == VK_IMAGE_LAYOUT_UNDEFINED) continue;
                         for (uint32_t si = 0u; si < S; ++si) {
                             uint64_t off = (scursor + 15ull) & ~15ull;
-                            if (off + slice_bytes > stg.cap) {
+                            if (off + slice_bytes > use_msaa_stg->cap) {
                                 if (!flush_msaa_slices()) return false;
                                 off = 0ull;
                             }
@@ -2064,15 +2232,22 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                             if (err_out) *err_out = "overflow computing subresource byte size";
                             return false;
                         }
-                        if (full_bytes <= stg.cap) {
+                        const uint64_t cur_cap = stgs[cur_img_slot].cap;
+                        if (full_bytes <= cur_cap) {
                             const uint64_t aligned_off = (batch_off + 15ull) & ~15ull;
-                            if (aligned_off + full_bytes > stg.cap) {
+                            if (aligned_off + full_bytes > cur_cap) {
                                 if (!flush_img_batch()) return false;
                             }
                             const uint64_t off = (batch_off + 15ull) & ~15ull;
+                            if (off + full_bytes > stgs[cur_img_slot].cap) {
+                                // Alternate slot may be smaller after fallback; drain & use slot 0
+                                if (!flush_img_batch(/*force_drain=*/true)) return false;
+                                cur_img_slot = 0;
+                            }
+                            const uint64_t off2 = (batch_off + 15ull) & ~15ull;
                             batch.push_back({plan.img_id, plan.meta.handle, plan.meta.fmt, plan.finfo.aspects[a], bar_asp,
-                                             lay, m, l, mw, mh, md, 0u, mh, 0u, md, off, full_bytes});
-                            batch_off = off + full_bytes;
+                                             lay, m, l, mw, mh, md, 0u, mh, 0u, md, off2, full_bytes});
+                            batch_off = off2 + full_bytes;
                         } else {
                             if (!flush_img_batch()) return false;
                             uint64_t row_blk_bytes = 0ull;
@@ -2081,13 +2256,14 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                                 return false;
                             }
                             for (uint32_t z = 0u; z < md; ++z) {
-                                uint32_t rows_per_chunk = static_cast<uint32_t>(std::max<uint64_t>(1ull, stg.cap / row_blk_bytes)) * bh;
+                                const uint64_t slice_cap = stgs[cur_img_slot].cap;
+                                uint32_t rows_per_chunk = static_cast<uint32_t>(std::max<uint64_t>(1ull, slice_cap / row_blk_bytes)) * bh;
                                 rows_per_chunk = std::max<uint32_t>(bh, rows_per_chunk);
                                 for (uint32_t y = 0u; y < mh; y += rows_per_chunk) {
                                     const uint32_t yc = std::min<uint32_t>(rows_per_chunk, mh - y);
                                     uint64_t sl_bytes = 0ull;
-                                    if (!snap_calc_subres_bytes(mw, yc, 1u, bw, bh, bb, sl_bytes) || sl_bytes > stg.cap) {
-                                        if (err_out) *err_out = "single image row exceeds 64 MiB staging buffer";
+                                    if (!snap_calc_subres_bytes(mw, yc, 1u, bw, bh, bb, sl_bytes) || sl_bytes > stgs[cur_img_slot].cap) {
+                                        if (err_out) *err_out = "single image row exceeds staging buffer capacity";
                                         return false;
                                     }
                                     batch.push_back({plan.img_id, plan.meta.handle, plan.meta.fmt, plan.finfo.aspects[a], bar_asp,
@@ -2101,7 +2277,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                 }
             }
         }
-        if (!flush_img_batch()) return false;
+        if (!flush_img_batch(/*force_drain=*/true)) return false;
     }
 
     // 12. Write SEC_AS_BLOB ("ASBL") for live built Ray-Tracing Acceleration Structures
@@ -2267,7 +2443,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         }
     }
 
-    stg.destroy();
+    stgs[0].destroy();
+    stgs[1].destroy();
     std::string sha_hex;
     if (!writer.finish(sha_hex, err_out)) return false;
 
@@ -2359,10 +2536,13 @@ bool hook_take_snapshot(const std::string& snap_path, std::string* err_out) {
         MidSnapMappedView mv{};
         auto it = g_cl.mapped.find(mem);
         if (it != g_cl.mapped.end()) {
+            const auto& r = it->second;
             mv.is_mapped = true;
-            mv.ptr = it->second.real_ptr ? it->second.real_ptr : it->second.host_ptr;
-            mv.offset = it->second.offset;
-            mv.size = it->second.size;
+            const bool use_cached_host = (r.track_mode == SlabTrackMode::UFFD_WP &&
+                                          !r.uffd_may_gpu_write && r.host_ptr != nullptr);
+            mv.ptr = use_cached_host ? r.host_ptr : (r.real_ptr ? r.real_ptr : r.host_ptr);
+            mv.offset = r.offset;
+            mv.size = r.size;
         }
         return mv;
     };

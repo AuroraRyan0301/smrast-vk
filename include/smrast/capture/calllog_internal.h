@@ -598,6 +598,10 @@ struct CallLogState {
     uint64_t touched_submits = 0;
     uint64_t touched_scan_bytes = 0;
     uint32_t hv_img_count = 0;
+    std::atomic<uint32_t> hv_img_count_atomic{0};
+    std::atomic<bool> ds_tracked_any{false};
+    std::atomic<uint32_t> e_inflight_enq{0};
+    std::atomic<uint32_t> w_inflight_enq{0};
     std::vector<uint64_t> pagemap_scratch;
     std::vector<uint32_t> ww_pages_scratch;
     ZstdApi zstd;
@@ -690,6 +694,7 @@ struct CallLogState {
     uint64_t next_obj_gen = 1u;
     std::unordered_map<VkDeviceMemory, VkDeviceSize> alloc_sizes;
     std::unordered_set<VkDeviceMemory> hv_mems;
+    std::unordered_set<VkBuffer> hv_bufs;
     std::unordered_map<VkDeviceMemory, VkBufferUsageFlags> mem_usage;
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_active_ranges;
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_bda_ranges;
@@ -1056,9 +1061,12 @@ inline bool pool_has_key(const CallLogState::PoolBlobKey& key) {
 
 // Cross-TU functions in dirty_backends.cpp
 bool ww_ensure_sig_installed();
-int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi);
+bool ww_hot_enabled_default();
+int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi, bool force_armed = false, bool init_overflow = true);
 void ww_unregister_slab(int slot);
 void ww_release_shadow(MappedRegion& r, bool do_munmap);
+void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm);
+void flush_shadow_writebacks_idle_locked();
 bool vma_supports_softdirty(uintptr_t addr);
 bool uffd_wp_probe_init();
 void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap);

@@ -31,6 +31,7 @@
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
 #include "smrast/capture/calllog_internal.h"
+#include "smrast/capture/vclock_core.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -10232,4 +10233,491 @@ TEST_CASE("sw5: BarrierTracker preserves chained-visibility compute/transfer haz
     bt.clear_xfer_comp();
     CHECK_FALSE(bt.xfer_for(smrast::icd::kStageCompute));
     CHECK(bt.xfer_for(smrast::icd::kStageIndirect));
+}
+
+// =============================================================================
+// Perf T12 Core Regression Tests (VClock Spin-Unblock, DS 700k Benchmark,
+// Async SnapshotWriter + AVX2 Zero-Scan, Snapshot-Mode UFFD_WP / ww_shadow)
+// =============================================================================
+
+TEST_CASE("vclock: deterministic Present stepping + RHI/swapchain QPC spin-wait unblocking & MT monotonicity") {
+    using namespace smrast::capture;
+    VClockCore vc;
+    VClockConfig cfg{};
+    cfg.vfps = 60u;
+    cfg.lock_start_frame = 1ull;
+    cfg.stall_unlock_ns = 3000ull * 1000000ull;
+    cfg.spin_unblock_ns = 50ull * 1000000ull;
+    cfg.spin_qpc_thresh = 4096u;
+    cfg.spin_step_ns    = 100000ull; // 100 us per 64 calls once spinning
+    vc.configure(cfg);
+
+    uint64_t sim_real = 1000ull * 1000000000ull;
+    auto real_fn = [&]() noexcept -> uint64_t { return sim_real; };
+    auto rt_fn   = [&]() noexcept -> uint64_t { return sim_real + 500000000000ull; };
+    uint64_t stall_trips = 0ull;
+    uint64_t kusd_updates = 0ull;
+    auto on_stall = [&](uint64_t, uint64_t, uint64_t) { stall_trips++; };
+    auto on_kusd  = [&](uint64_t) { kusd_updates++; };
+    auto on_step  = [&](uint64_t, bool, uint64_t) {};
+
+    // 1. Deterministic 1/vfps stepping across 120 normal Present frames (0 drift)
+    const uint64_t v0 = vc.step_present(real_fn, rt_fn, on_step);
+    REQUIRE(vc.is_locked());
+    uint64_t prev_v = v0;
+    for (uint64_t f = 2ull; f <= 120ull; ++f) {
+        sim_real += 12ull * 1000000ull; // 12 ms real render time (< 50 ms spin_unblock)
+        // Normal per-frame QPC queries (~20 calls) must never trigger spin unblock
+        for (int q = 0; q < 20; ++q) {
+            uint64_t qv = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+            CHECK(qv >= prev_v);
+            prev_v = qv;
+        }
+        const uint64_t vf = vc.step_present(real_fn, rt_fn, on_step);
+        CHECK(vf > prev_v);
+        prev_v = vf;
+    }
+    CHECK_EQ(vc.spin_unblock_count(), 0ull);
+    CHECK_EQ(stall_trips, 0ull);
+    // Exact 119 frames @ 60 fps = 119 * 1e9 / 60 = 1,983,333,333 ns (zero drift!)
+    const uint64_t expected_span = (120ull * 1000000000ull) / 60ull - (1ull * 1000000000ull) / 60ull;
+    CHECK_EQ(prev_v - v0, expected_span);
+
+    // 2. Tight RHIThread / vkd3d-swapchain spin-wait (`while (QPC() - t0 < 16.67ms) {}`)
+    //    Must break out in milliseconds (NOT 15,000 ms STALL_UNLOCK!) while staying strictly monotonic.
+    const auto wall_t0 = std::chrono::steady_clock::now();
+    const uint64_t spin_t0 = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+    uint64_t spin_prev = spin_t0;
+    uint32_t iters = 0u;
+    while (true) {
+        uint64_t cur = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+        REQUIRE(cur >= spin_prev);
+        spin_prev = cur;
+        iters++;
+        if (cur - spin_t0 >= 16666667ull) break;
+        REQUIRE(iters < 200000u); // Safety cap: must unblock well before 200k iterations
+    }
+    const double wall_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wall_t0).count();
+    CHECK(wall_ms < 50.0);
+    CHECK(vc.spin_unblock_count() >= 1ull);
+    CHECK_EQ(stall_trips, 0ull);
+    CHECK(kusd_updates >= 16ull);
+
+    // Next Present after spin-unblock must remain strictly monotonic and resume exact 1/vfps!
+    const uint64_t post_spin_p1 = vc.step_present(real_fn, rt_fn, on_step);
+    CHECK(post_spin_p1 > spin_prev);
+    sim_real += 10ull * 1000000ull;
+    const uint64_t post_spin_p2 = vc.step_present(real_fn, rt_fn, on_step);
+    CHECK_EQ(post_spin_p2 - post_spin_p1, 1000000000ull / 60ull);
+
+    // 3. Sleep/yield polling loop (`while (QPC() - t0 < 16.67ms) Sleep(1);`)
+    //    Low QPC call rate, but wall-clock exceeds spin_unblock_ns (50 ms) -> unblocks in ~67 ms (not 3000 ms)!
+    const uint64_t sleep_t0 = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+    const uint64_t real_at_sleep_t0 = sim_real;
+    uint64_t sleep_prev = sleep_t0;
+    for (int step = 0; step < 300; ++step) {
+        sim_real += 1000000ull; // +1 ms simulated wall time
+        uint64_t cur = 0ull;
+        // 32 calls per ms matches periodic wall check stride
+        for (int k = 0; k < 32; ++k) {
+            cur = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+            REQUIRE(cur >= sleep_prev);
+            sleep_prev = cur;
+        }
+        if (cur - sleep_t0 >= 16666667ull) break;
+    }
+    CHECK(sleep_prev - sleep_t0 >= 16666667ull);
+    const uint64_t sim_elapsed_ms = (sim_real - real_at_sleep_t0) / 1000000ull;
+    CHECK(sim_elapsed_ms <= 85ull); // ~50ms threshold + ~17ms deadline
+    CHECK_EQ(stall_trips, 0ull);
+
+    // 4. Multi-threaded monotonicity stress test (4 reader threads + 1 Present stepper across 150 frames)
+    VClockCore mt_vc;
+    mt_vc.configure(cfg);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> backwards_jumps{0ull};
+    auto real_live = []() noexcept -> uint64_t {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    };
+    auto rt_live = []() noexcept -> uint64_t {
+        struct timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    };
+    mt_vc.step_present(real_live, rt_live, on_step);
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&]() {
+            uint64_t last = 0ull;
+            while (!stop.load(std::memory_order_relaxed)) {
+                uint64_t cur = mt_vc.query_ns(false, real_live, rt_live, on_stall, on_kusd);
+                if (cur < last) backwards_jumps.fetch_add(1ull, std::memory_order_relaxed);
+                last = cur;
+            }
+        });
+    }
+    for (int f = 0; f < 150; ++f) {
+        mt_vc.step_present(real_live, rt_live, on_step);
+        std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& th : readers) th.join();
+    CHECK_EQ(backwards_jumps.load(), 0ull);
+}
+
+TEST_CASE("snapshot: 5000 vkUpdateDescriptorSets across 700k slots microbenchmark & bit-exact parity (rdr2)") {
+    using namespace smrast::replay;
+    SnapshotObjectTracker trk;
+
+    // 700,000 total slots across 5,000 VkUpdateDescriptorSets batches:
+    // - 4,000 batches writing 100 single-slot & small-array bindings each (400,000 slots)
+    // - 1,000 batches writing 300-element bindless image arrays (300,000 slots)
+    // Plus 200 cross-set & overlapping self-copies to verify bit-exact copy parity.
+    constexpr uint32_t kNumSets = 250u;
+    for (uint32_t s = 0u; s < kNumSets; ++s) {
+        trk.record_create(SnapObjKind::DescriptorSet, 0x500000ull + s, 1u, nullptr, 0u, {});
+    }
+    trk.record_create(SnapObjKind::DescriptorSet, 0x600001ull, 1u, nullptr, 0u, {});
+    trk.record_create(SnapObjKind::DescriptorSet, 0x600002ull, 1u, nullptr, 0u, {});
+    std::unordered_set<uint64_t> live_bufs, live_views, live_samps, live_bviews, live_as;
+    for (uint64_t b = 1u; b <= 2000u; ++b) live_bufs.insert(0x100000ull + b);
+    for (uint64_t v = 1u; v <= 2000u; ++v) live_views.insert(0x200000ull + v);
+    live_samps.insert(0x300001ull);
+    live_bviews.insert(0x400001ull);
+
+    std::vector<VkDescriptorBufferInfo> buf_infos(16u);
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        buf_infos[k] = {(VkBuffer)(uintptr_t)(0x100001ull + k), k * 256ull, 256ull};
+    }
+    std::vector<VkDescriptorImageInfo> img_infos(300u);
+    for (uint32_t k = 0u; k < 300u; ++k) {
+        img_infos[k] = {(VkSampler)(uintptr_t)0x300001ull,
+                        (VkImageView)(uintptr_t)(0x200001ull + (k % 2000u)),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+
+    std::vector<VkWriteDescriptorSet> single_writes(100u);
+    for (uint32_t i = 0u; i < 100u; ++i) {
+        auto& w = single_writes[i];
+        w = {};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstBinding = i % 32u;
+        w.dstArrayElement = (i / 32u);
+        w.descriptorCount = 1u;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &buf_infos[i & 15u];
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t call = 0u; call < 4000u; ++call) {
+        VkDescriptorSet ds = (VkDescriptorSet)(uintptr_t)(0x500000ull + (call % kNumSets));
+        for (auto& w : single_writes) w.dstSet = ds;
+        trk.record_ds_update_vk_batch(static_cast<uint32_t>(single_writes.size()), single_writes.data(), 0u, nullptr);
+    }
+    VkWriteDescriptorSet arr_w{};
+    arr_w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    arr_w.dstBinding = 40u;
+    arr_w.dstArrayElement = 0u;
+    arr_w.descriptorCount = 300u;
+    arr_w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    arr_w.pImageInfo = img_infos.data();
+    for (uint32_t call = 0u; call < 1000u; ++call) {
+        arr_w.dstSet = (VkDescriptorSet)(uintptr_t)(0x500000ull + (call % kNumSets));
+        trk.record_ds_update_vk_batch(1u, &arr_w, 0u, nullptr);
+    }
+
+    // Verify overlapping self-copy + cross-set copy + dead-handle pruning
+    VkDescriptorSet ds_a = (VkDescriptorSet)(uintptr_t)0x600001ull;
+    VkDescriptorSet ds_b = (VkDescriptorSet)(uintptr_t)0x600002ull;
+    VkDescriptorBufferInfo dead_bi{(VkBuffer)(uintptr_t)0xDEAD0001ull, 0ull, 64ull};
+    VkWriteDescriptorSet edge_w[2]{};
+    edge_w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    edge_w[0].dstSet = ds_a;
+    edge_w[0].dstBinding = 0u;
+    edge_w[0].dstArrayElement = 0u;
+    edge_w[0].descriptorCount = 16u;
+    edge_w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    edge_w[0].pBufferInfo = buf_infos.data();
+    edge_w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    edge_w[1].dstSet = ds_a;
+    edge_w[1].dstBinding = 1u;
+    edge_w[1].dstArrayElement = 0u;
+    edge_w[1].descriptorCount = 1u;
+    edge_w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    edge_w[1].pBufferInfo = &dead_bi;
+    VkCopyDescriptorSet edge_c[2]{};
+    // Overlapping self-copy within ds_a binding 0: [0..7] -> [4..11]
+    edge_c[0].sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    edge_c[0].srcSet = ds_a; edge_c[0].srcBinding = 0u; edge_c[0].srcArrayElement = 0u;
+    edge_c[0].dstSet = ds_a; edge_c[0].dstBinding = 0u; edge_c[0].dstArrayElement = 4u;
+    edge_c[0].descriptorCount = 8u;
+    // Cross-set copy ds_a[0..15] -> ds_b[0..15]
+    edge_c[1].sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    edge_c[1].srcSet = ds_a; edge_c[1].srcBinding = 0u; edge_c[1].srcArrayElement = 0u;
+    edge_c[1].dstSet = ds_b; edge_c[1].dstBinding = 0u; edge_c[1].dstArrayElement = 0u;
+    edge_c[1].descriptorCount = 16u;
+    trk.record_ds_update_vk_batch(2u, edge_w, 2u, edge_c);
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[UnitBench] 5000 vkUpdateDescriptorSets (700k slots) took %.2f ms\n", elapsed_ms);
+    CHECK(elapsed_ms < 250.0);
+
+    std::vector<uint8_t> ds_stream;
+    uint64_t live_cnt = 0ull, pruned_cnt = 0ull;
+    trk.build_compacted_ds_stream(ds_stream, live_bufs, live_views, live_samps, live_bviews, live_as,
+                                  &live_cnt, &pruned_cnt);
+    // 250 sets * (100 + 300) + 16 (ds_a b0) + 16 (ds_b b0) = 100,032 live slots; 1 dead slot pruned
+    CHECK_EQ(live_cnt, 100032ull);
+    CHECK_EQ(pruned_cnt, 1ull);
+
+    // Parse compacted SMCL_OP_UPDATE_DS stream for ds_b binding 0 to verify overlapping self-copy!
+    REQUIRE(ds_stream.size() >= 5u);
+    size_t off = 0u;
+    std::vector<uint64_t> dsb_bufs(16u, 0ull);
+    while (off < ds_stream.size()) {
+        REQUIRE(off + 5u <= ds_stream.size());
+        const uint8_t op = ds_stream[off++];
+        REQUIRE_EQ(op, static_cast<uint8_t>(SMCL_OP_UPDATE_DS));
+        uint32_t batch = 0u;
+        std::memcpy(&batch, ds_stream.data() + off, 4u); off += 4u;
+        for (uint32_t r = 0u; r < batch; ++r) {
+            REQUIRE(off + 25u <= ds_stream.size());
+            uint64_t dsid = 0ull; uint32_t bind = 0u, arr = 0u, cnt = 0u, dtype = 0u;
+            std::memcpy(&dsid,  ds_stream.data() + off, 8u); off += 8u;
+            std::memcpy(&bind,  ds_stream.data() + off, 4u); off += 4u;
+            std::memcpy(&arr,   ds_stream.data() + off, 4u); off += 4u;
+            std::memcpy(&cnt,   ds_stream.data() + off, 4u); off += 4u;
+            std::memcpy(&dtype, ds_stream.data() + off, 4u); off += 4u;
+            const uint8_t kind = ds_stream[off++];
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                uint64_t id0 = 0ull;
+                std::memcpy(&id0, ds_stream.data() + off, 8u); off += 8u;
+                if (kind == 1u) {
+                    off += 16u; // offset + range
+                } else if (kind == 2u) {
+                    off += 12u; // imageView(u64) + layout(u32)
+                }
+                if (dsid == 0x600002ull && bind == 0u && arr + k < 16u) {
+                    dsb_bufs[arr + k] = id0;
+                }
+            }
+        }
+    }
+    // Expected after [0..7] -> [4..11] self-copy:
+    // [0..3] = 0..3, [4..11] = 0..7, [12..15] = 12..15
+    for (uint32_t k = 0u; k < 4u; ++k)   CHECK_EQ(dsb_bufs[k], 0x100001ull + k);
+    for (uint32_t k = 4u; k < 12u; ++k)  CHECK_EQ(dsb_bufs[k], 0x100001ull + (k - 4u));
+    for (uint32_t k = 12u; k < 16u; ++k) CHECK_EQ(dsb_bufs[k], 0x100001ull + k);
+}
+
+TEST_CASE("snapshot: AVX2 snap_is_all_zero + async SnapshotWriter SHA256-NI + single zero-scan out_was_zero") {
+    using namespace smrast::replay;
+
+    // 1. Exhaustive edge-case verification of runtime-dispatched AVX2 snap_is_all_zero
+    const size_t lens[] = {0u, 1u, 7u, 15u, 31u, 32u, 63u, 64u, 127u, 128u, 255u, 256u, 4096u, 262144u};
+    for (size_t n : lens) {
+        std::vector<uint8_t> buf(n + 19u, 0u);
+        uint8_t* unaligned = buf.data() + 3u; // intentionally unaligned pointer
+        CHECK(snap_is_all_zero(unaligned, n));
+        if (n > 0u) {
+            unaligned[0] = 1u;
+            CHECK_FALSE(snap_is_all_zero(unaligned, n));
+            unaligned[0] = 0u;
+            unaligned[n / 2u] = 0x80u;
+            CHECK_FALSE(snap_is_all_zero(unaligned, n));
+            unaligned[n / 2u] = 0u;
+            unaligned[n - 1u] = 0x01u;
+            CHECK_FALSE(snap_is_all_zero(unaligned, n));
+            unaligned[n - 1u] = 0u;
+            CHECK(snap_is_all_zero(unaligned, n));
+        }
+    }
+
+    // 2. Async SnapshotWriter + SnapshotReader round-trip with out_was_zero & exact SHA-256 verification
+    char tmpl[] = "/tmp/smrast_ut_async_snap_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    const std::string spath = std::string(td) + "/test_async.smsn";
+
+    std::vector<uint8_t> z4m(4u * 1024u * 1024u, 0u);
+    std::vector<uint8_t> pat4m(4u * 1024u * 1024u);
+    for (size_t i = 0u; i < pat4m.size(); ++i) pat4m[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    const uint8_t pref_a[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint8_t pref_b[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+
+    SnapshotHeader hdr{};
+    hdr.version = kSnapshotVersion;
+    hdr.frame_id = 42ull;
+    std::string err, sha_hex;
+    {
+        SnapshotWriter w;
+        REQUIRE(w.open(spath, hdr, 1, 2, &err));
+        bool was_zero = false;
+        REQUIRE(w.write_section(kSnapSecMemChunk, pref_a, sizeof(pref_a), z4m.data(), z4m.size(), true, &err, &was_zero));
+        CHECK(was_zero);
+        was_zero = true;
+        REQUIRE(w.write_section(kSnapSecMemChunk, pref_b, sizeof(pref_b), pat4m.data(), pat4m.size(), true, &err, &was_zero));
+        CHECK_FALSE(was_zero);
+        REQUIRE(w.finish(sha_hex, &err));
+        CHECK_EQ(sha_hex.size(), 64u);
+    }
+
+    // Read back via SnapshotReader (which independently verifies SEC_END + trailer SHA-256!)
+    ZstdDec zdec;
+    REQUIRE(zdec.init());
+    SnapshotHeader rhdr{};
+    REQUIRE(verify_replay_snapshot_file(spath, rhdr, &err));
+    CHECK_EQ(rhdr.frame_id, 42ull);
+
+    SnapshotReader r;
+    REQUIRE(r.open(spath, zdec, rhdr, &err));
+    CHECK_EQ(rhdr.frame_id, 42ull);
+    SnapshotSectionView s0{}, s1{}, s2{};
+    bool eof = false;
+    REQUIRE(r.next_section(s0, eof, &err));
+    CHECK_FALSE(eof);
+    CHECK(s0.is_all_zero());
+    CHECK_EQ(s0.data_raw_len, z4m.size());
+    REQUIRE_EQ(s0.prefix.size(), sizeof(pref_a));
+    CHECK(std::memcmp(s0.prefix.data(), pref_a, sizeof(pref_a)) == 0);
+
+    REQUIRE(r.next_section(s1, eof, &err));
+    CHECK_FALSE(eof);
+    CHECK_FALSE(s1.is_all_zero());
+    REQUIRE_EQ(s1.prefix.size(), sizeof(pref_b));
+    CHECK(std::memcmp(s1.prefix.data(), pref_b, sizeof(pref_b)) == 0);
+    REQUIRE_EQ(s1.data.size(), pat4m.size());
+    CHECK(std::memcmp(s1.data.data(), pat4m.data(), pat4m.size()) == 0);
+
+    REQUIRE(r.next_section(s2, eof, &err));
+    CHECK(eof);
+    r.close();
+
+    unlink(spath.c_str());
+    rmdir(td);
+}
+
+TEST_CASE("calllog: snapshot_mode unlocks UFFD_WP/ww_shadow with live idle writeback and zero_overflow=true") {
+    using namespace smrast::capture;
+    for (int mode_idx = 0; mode_idx < 2; ++mode_idx) {
+        const char* mode_str = (mode_idx == 0) ? "auto" : "writewatch";
+        sm_calllog_shutdown();
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            g_cl.inited = false;
+            g_cl.recording = false;
+            g_cl.present_frames = 0;
+            g_cl.init_stream.clear();
+            g_cl.init_cuts.clear();
+            g_cl.init_arena = DirtyArena{};
+            g_cl.cur_stream.clear();
+            g_cl.cur_cuts.clear();
+            g_cl.cur_arena = DirtyArena{};
+            g_cl.mapped.clear();
+            g_cl.shadows.clear();
+            g_cl.mid_snap_hook = {};
+        }
+        char tmpl[] = "/tmp/smrast_ut_snapmode_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        std::string dir(td);
+        setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+        setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+        setenv("SMRAST_CALLLOG_SNAPSHOT_MODE", "1", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", mode_str, 1);
+        setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+        setenv("SMRAST_CALLLOG_WW_SHADOW", "1", 1);
+        sm_calllog_set_standalone_layer(true);
+        sm_calllog_init_env();
+        REQUIRE(g_sm_calllog_enabled);
+        REQUIRE(sm_calllog_is_snapshot_mode());
+        REQUIRE(!sm_calllog_is_recording());
+
+        static bool s_snap_called = false;
+        static std::string s_snap_path;
+        s_snap_called = false;
+        s_snap_path.clear();
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            g_cl.mid_snap_hook.on_take_snapshot = [](const std::string& path, std::string*) -> bool {
+                s_snap_called = true;
+                s_snap_path = path;
+                FILE* f = fopen(path.c_str(), "wb");
+                if (f) { fputs("SMSN", f); fclose(f); }
+                return true;
+            };
+        }
+
+        // Map a 512 KiB non-cached (WC-like) host-visible slab -> must unlock UFFD_WP (auto) or ww_shadow (writewatch)!
+        const size_t sz = 512u * 1024u;
+        void* real_buf = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(real_buf != MAP_FAILED);
+        std::memset(real_buf, 0, sz);
+        VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)(0x77770001ull + static_cast<uint64_t>(mode_idx));
+        sm_calllog_on_alloc_memory(mem, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        void* app_ptr = real_buf;
+        sm_calllog_on_map_memory(mem, real_buf, 0, sz, false,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 &app_ptr);
+        REQUIRE(app_ptr != nullptr);
+        if (mode_idx == 1) {
+            // In writewatch mode with SMRAST_CALLLOG_WW_SHADOW=1 on WC-like slab, cached DDR5 ww_shadow must be unlocked!
+            CHECK(app_ptr != real_buf);
+        }
+
+        // Idle write: write 0xA5 to page 0 and page 10 while recording=0, then harvest_dirty ->
+        // real_buf MUST receive the live writeback, while cur_arena/init_arena MUST stay 0 bytes!
+        uint8_t* ap = static_cast<uint8_t*>(app_ptr);
+        uint8_t* rp = static_cast<uint8_t*>(real_buf);
+        std::memset(ap, 0xA5, 4096u);
+        std::memset(ap + 10u * 4096u, 0x3C, 4096u);
+        sm_calllog_harvest_dirty(nullptr, 0);
+        CHECK_EQ(rp[0], 0xA5u);
+        CHECK_EQ(rp[4095], 0xA5u);
+        CHECK_EQ(rp[10u * 4096u], 0x3Cu);
+        CHECK_EQ(rp[10u * 4096u + 4095u], 0x3Cu);
+        CHECK_EQ(rp[4096], 0x00u);
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            CHECK_EQ(g_cl.cur_arena.size, 0u);
+            CHECK_EQ(g_cl.init_arena.size, 0u);
+        }
+
+        // Trigger clip start -> snapshot runs, WRITEWATCH arms with zero_overflow=true & UFFD sets initial_done=true
+        {
+            FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+            REQUIRE(f != nullptr);
+            fputs("start\n", f);
+            fclose(f);
+        }
+        sm_calllog_on_present(1, VK_NULL_HANDLE, 0, 0, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+        REQUIRE(s_snap_called);
+        REQUIRE(sm_calllog_is_recording());
+
+        // Write ONLY page 3 after snapshot -> must NOT trigger a 512 KiB full-slab frame-1 overflow readback!
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            g_cl.frame_buf_delta_bytes = 0ull;
+        }
+        std::memset(ap + 3u * 4096u, 0x5B + mode_idx, 4096u);
+        sm_calllog_harvest_dirty(nullptr, 0);
+        CHECK_EQ(rp[3u * 4096u], static_cast<uint8_t>(0x5B + mode_idx));
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            // Exactly the 1 dirtied 4KB page must be captured (NOT 512KB full-slab overflow!)
+            CHECK_EQ(g_cl.frame_buf_delta_bytes, 4096ull);
+            CHECK(g_cl.cur_stream.size() > 0u);
+            CHECK(g_cl.cur_stream.size() <= 16384u);
+        }
+
+        sm_calllog_on_unmap_memory(mem);
+        sm_calllog_shutdown();
+        munmap(real_buf, sz);
+        unsetenv("SMRAST_CALLLOG_SNAPSHOT_MODE");
+        unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+    }
 }

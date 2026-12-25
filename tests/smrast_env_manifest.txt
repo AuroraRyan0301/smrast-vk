@@ -201,6 +201,9 @@ SMRAST_UAB_PREV_ONLY                       internal_knob
 SMRAST_VALIDATE_SPIRV                      internal_knob
 SMRAST_VCLOCK_ARM_FILE                     capture
 SMRAST_VCLOCK_CB_PTR                       capture
+SMRAST_VCLOCK_SPIN_QPC_THRESH              capture
+SMRAST_VCLOCK_SPIN_STEP_US                 capture
+SMRAST_VCLOCK_SPIN_UNBLOCK_MS              capture
 SMRAST_VCLOCK_STALL_MS                     capture
 SMRAST_VCLOCK_START_FRAME                  capture
 SMRAST_VCLOCK_TSC                          capture

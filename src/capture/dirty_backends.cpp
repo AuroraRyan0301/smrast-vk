@@ -145,7 +145,15 @@ bool ww_ensure_sig_installed() {
     return true;
 }
 
-int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
+bool ww_hot_enabled_default() {
+    const char* e = getenv("SMRAST_CALLLOG_WW_HOT");
+    if (e && *e) return atoi(e) != 0;
+    // Default ON on Linux 5.4 / non-UFFD_WP hosts so BDA-upgraded & unshadowed WW slabs promote hot pages
+    // instead of thrashing mprotect+SIGSEGV on every vkQueueSubmit.
+    return !g_cl.uffd_wp_ready;
+}
+
+int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi, bool force_armed, bool init_overflow) {
     if (page_hi <= page_lo) return -1;
     if (!ww_ensure_sig_installed()) return -1;
     const ClPageGeom& pg_geom = cl_page_geom();
@@ -184,7 +192,7 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.dirty_cnt.store(0u, std::memory_order_relaxed);
         // N04: Force initial full-slab baseline capture on first harvest so pre-existing
         // non-zero pages present before ww_register_slab() are never missed!
-        s.overflow.store(1u, std::memory_order_release);
+        s.overflow.store(init_overflow ? 1u : 0u, std::memory_order_release);
         s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);
         s.snap_lock.store(0u, std::memory_order_relaxed);
         s.snap_owner.store(0u, std::memory_order_relaxed);
@@ -199,7 +207,7 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
             return -1;
         }
         // Publish slab BEFORE mprotect(PROT_READ) so any concurrent thread faulting sees it immediately!
-        if (g_cl.ww_idle_disarmed) {
+        if (g_cl.ww_idle_disarmed && !force_armed) {
             s.disarmed.store(1u, std::memory_order_release);
             s.overflow.store(0u, std::memory_order_release);
             s.state.store(1u, std::memory_order_release);
@@ -643,6 +651,17 @@ void ww_set_idle_disarmed_locked(bool disarm, bool zero_overflow) {
         s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
         s.snap_lock.exchange(1u, std::memory_order_seq_cst);
         while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
+        const bool shadowed = (r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr);
+        if (shadowed) {
+            // Shadowed WW slabs (DDR5 ww_shadow) MUST remain active during idle so CPU writes
+            // continue reaching real_ptr on vkQueueSubmit; never MADV_DONTNEED their ww_hot_shadow!
+            if (!disarm && zero_overflow) {
+                s.overflow.store(0u, std::memory_order_release);
+            }
+            s.snap_lock.store(0u, std::memory_order_seq_cst);
+            s.snap_owner.store(0u, std::memory_order_release);
+            continue;
+        }
         if (disarm) {
             // Restore PROT_READ|PROT_WRITE (with kernel global TLB shootdown) BEFORE marking disarmed!
             (void)mprotect((void*)slo, len, PROT_READ | PROT_WRITE);
@@ -1431,7 +1450,7 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
                 if (e && *e) return (uint32_t)std::max(0, atoi(e));
                 return 32u;
             }();
-            if (s_park_thresh > 0u && ++r.uffd_cold_streak >= s_park_thresh &&
+            if (g_cl.recording && s_park_thresh > 0u && ++r.uffd_cold_streak >= s_park_thresh &&
                 r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr && r.uffd_len > 0u) {
                 uintptr_t sh_lo = (uintptr_t)r.host_ptr;
                 uintptr_t sh_hi = sh_lo + r.uffd_len;
@@ -1777,6 +1796,229 @@ void mirror_gpu_buf_writes_locked(void* const* cb_keys, uint32_t cb_cnt, std::ve
                 }
                 std::memcpy(sh.data.data() + r_dst.offset + d_lo, src_ptr, mlen);
             }
+        }
+    }
+}
+
+void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
+    if (!r.host_ptr || !r.real_ptr || r.host_ptr == r.real_ptr || r.size == 0u) return;
+#ifdef __linux__
+    if (r.track_mode == SlabTrackMode::UFFD_WP) {
+        if (g_cl.pagemap_fd < 0 || r.uffd_len == 0u) {
+            std::memcpy(r.real_ptr, r.host_ptr, (size_t)r.size);
+            return;
+        }
+        const uintptr_t base = (uintptr_t)r.host_ptr;
+        const uintptr_t end = base + r.uffd_len;
+        uintptr_t cur = base;
+        struct page_region vec[256];
+        bool scan_failed = false;
+        while (cur < end) {
+            struct pm_scan_arg arg{};
+            arg.size = sizeof(arg);
+            arg.flags = (rearm ? PM_SCAN_WP_MATCHING : 0ULL) | PM_SCAN_CHECK_WPASYNC;
+            arg.start = (uint64_t)cur;
+            arg.end = (uint64_t)end;
+            arg.vec = (uint64_t)(uintptr_t)vec;
+            arg.vec_len = 256u;
+            arg.category_inverted = PAGE_IS_PFNZERO;
+            arg.category_mask = PAGE_IS_WRITTEN;
+            arg.return_mask = PAGE_IS_WRITTEN;
+            int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
+            if (n < 0) {
+                scan_failed = true;
+                break;
+            }
+            for (int i = 0; i < n; ++i) {
+                size_t lo = (size_t)(vec[i].start - base);
+                size_t hi = std::min<size_t>((size_t)r.size, (size_t)(vec[i].end - base));
+                if (lo < hi) {
+                    const size_t rlen = hi - lo;
+                    if (!r.uffd_may_gpu_write || r.uffd_submit_shadow.size() != (size_t)r.size) {
+                        std::memcpy(r.real_ptr + lo, r.host_ptr + lo, rlen);
+                    } else {
+                        writeback_diff_bytes(r.real_ptr + lo, r.uffd_submit_shadow.data() + lo, r.host_ptr + lo, rlen);
+                    }
+                }
+            }
+            if (arg.walk_end <= cur) {
+                scan_failed = true;
+                break;
+            }
+            cur = (uintptr_t)arg.walk_end;
+        }
+        if (scan_failed) {
+            size_t rem_lo = (size_t)(cur - base);
+            size_t rem_hi = (size_t)r.size;
+            if (rem_lo < rem_hi) {
+                const size_t rlen = rem_hi - rem_lo;
+                if (!r.uffd_may_gpu_write || r.uffd_submit_shadow.size() != (size_t)r.size) {
+                    std::memcpy(r.real_ptr + rem_lo, r.host_ptr + rem_lo, rlen);
+                } else {
+                    writeback_diff_bytes(r.real_ptr + rem_lo, r.uffd_submit_shadow.data() + rem_lo, r.host_ptr + rem_lo, rlen);
+                }
+            }
+        }
+        return;
+    }
+#endif
+    if (r.track_mode == SlabTrackMode::WRITEWATCH && r.ww_slot >= 0) {
+        WwSlab& s = g_ww_slabs[r.ww_slot];
+        if (s.state.load(std::memory_order_acquire) != 1u) return;
+        const ClPageGeom& pg_geom = cl_page_geom();
+        const size_t psz = pg_geom.size;
+        const size_t base_delta = (size_t)(r.page_lo - (uintptr_t)r.host_ptr);
+
+        uint32_t dcnt = s.dirty_cnt.load(std::memory_order_acquire);
+        uint32_t ovf = s.overflow.load(std::memory_order_acquire);
+        uint32_t bscan = s.bitmap_scan_needed.load(std::memory_order_acquire);
+        uint32_t ah = s.active_handlers.load(std::memory_order_acquire);
+        if (dcnt == 0u && ovf == 0u && bscan == 0u && ah == 0u && r.ww_hot_pages.empty()) return;
+
+        static const uint32_t s_hot_cap = []() -> uint32_t {
+            const char* e = getenv("SMRAST_CALLLOG_WW_HOT_CAP");
+            return (e && *e && atoi(e) > 0) ? (uint32_t)atoi(e) : 8192u;
+        }();
+        static const uint8_t s_hot_ttl = []() -> uint8_t {
+            const char* e = getenv("SMRAST_CALLLOG_WW_HOT_TTL");
+            return (e && *e && atoi(e) > 0) ? (uint8_t)std::min(255, atoi(e)) : 8u;
+        }();
+        const bool hot_capable = (r.ww_hot_shadow != nullptr && r.ww_hot_shadow_len >= psz &&
+                                  r.ww_hot_ttl.size() == (size_t)s.num_pages);
+
+        s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
+        s.snap_lock.exchange(1u, std::memory_order_seq_cst);
+        while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
+
+        ovf = s.overflow.load(std::memory_order_acquire);
+        bscan = s.bitmap_scan_needed.load(std::memory_order_acquire);
+        dcnt = s.dirty_cnt.load(std::memory_order_acquire);
+
+        std::vector<uint32_t> pages;
+        if (ovf != 0u) {
+            pages.reserve(s.num_pages);
+            for (uint32_t pg = 0u; pg < s.num_pages; ++pg) pages.push_back(pg);
+        } else if (bscan != 0u) {
+            for (uint32_t pg = 0u; pg < s.num_pages; ++pg) {
+                if (s.dirty_bytes[pg] || s.overflow_bytes[pg]) pages.push_back(pg);
+                s.overflow_bytes[pg] = 0u;
+            }
+            s.bitmap_scan_needed.store(0u, std::memory_order_release);
+        } else {
+            uint32_t n = std::min(dcnt, s.num_pages);
+            pages.reserve(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                uint32_t pg = s.dirty_list[i];
+                if (pg < s.num_pages && s.dirty_bytes[pg]) pages.push_back(pg);
+            }
+        }
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+
+        const bool promote_new = (rearm && hot_capable && ovf == 0u &&
+                                  r.ww_hot_pages.size() + pages.size() <= s_hot_cap);
+        if (rearm && !promote_new && !pages.empty()) {
+            size_t i = 0u;
+            while (i < pages.size()) {
+                uint32_t p0 = pages[i];
+                uint32_t p1 = p0 + 1u;
+                while (i + 1u < pages.size() && pages[i + 1u] == p1) { ++i; ++p1; }
+                ++i;
+                (void)mprotect((void*)(r.page_lo + ((size_t)p0 << pg_geom.shift)),
+                               ((size_t)(p1 - p0) << pg_geom.shift), PROT_READ);
+            }
+        }
+        for (uint32_t pg : pages) s.dirty_bytes[pg] = 0u;
+        s.dirty_cnt.store(0u, std::memory_order_release);
+        s.overflow.store(0u, std::memory_order_release);
+
+        // 1. Write back hot pages (RW -> zero SIGSEGV!) and cool untouched hot pages
+        if (hot_capable && !r.ww_hot_pages.empty()) {
+            std::vector<uint32_t> next_hot;
+            std::vector<uint32_t> cool_pages;
+            next_hot.reserve(r.ww_hot_pages.size());
+            const bool do_decay = (g_cl.present_frames != r.ww_last_decay_frame);
+            if (do_decay) r.ww_last_decay_frame = g_cl.present_frames;
+            for (uint32_t pg : r.ww_hot_pages) {
+                if (pg >= s.num_pages) continue;
+                const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
+                if (p_lo_off >= (size_t)r.size) continue;
+                const size_t p_len = std::min<size_t>(psz, (size_t)r.size - p_lo_off);
+                uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
+                const uint8_t* cur = r.host_ptr + p_lo_off;
+                if (std::memcmp(cur, hprev, p_len) != 0) {
+                    writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, cur, p_len);
+                    r.ww_hot_ttl[pg] = s_hot_ttl;
+                    next_hot.push_back(pg);
+                } else if (!rearm) {
+                    r.ww_hot_ttl[pg] = 0u;
+                } else if (do_decay && r.ww_hot_ttl[pg] <= 1u) {
+                    r.ww_hot_ttl[pg] = 0u;
+                    cool_pages.push_back(pg);
+                } else {
+                    if (do_decay && r.ww_hot_ttl[pg] > 1u) r.ww_hot_ttl[pg]--;
+                    next_hot.push_back(pg);
+                }
+            }
+            if (rearm && !cool_pages.empty()) {
+                std::sort(cool_pages.begin(), cool_pages.end());
+                size_t ci = 0u;
+                while (ci < cool_pages.size()) {
+                    uint32_t p0 = cool_pages[ci];
+                    uint32_t p1 = p0 + 1u;
+                    while (ci + 1u < cool_pages.size() && cool_pages[ci + 1u] == p1) { ++ci; ++p1; }
+                    ++ci;
+                    (void)mprotect((void*)(r.page_lo + ((size_t)p0 << pg_geom.shift)),
+                                   ((size_t)(p1 - p0) << pg_geom.shift), PROT_READ);
+                }
+                // Linearizable post-mprotect re-check
+                for (uint32_t pg : cool_pages) {
+                    const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
+                    if (p_lo_off >= (size_t)r.size) continue;
+                    const size_t p_len = std::min<size_t>(psz, (size_t)r.size - p_lo_off);
+                    uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
+                    const uint8_t* cur = r.host_ptr + p_lo_off;
+                    if (std::memcmp(cur, hprev, p_len) != 0) {
+                        writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, cur, p_len);
+                    }
+                }
+            }
+            r.ww_hot_pages.swap(next_hot);
+        }
+
+        // 2. Write back newly faulted pages (and promote to hot if enabled)
+        for (uint32_t pg : pages) {
+            const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
+            if (p_lo_off >= (size_t)r.size) continue;
+            const size_t p_len = std::min<size_t>(psz, (size_t)r.size - p_lo_off);
+            if (hot_capable) {
+                uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
+                writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, r.host_ptr + p_lo_off, p_len);
+                if (promote_new && r.ww_hot_ttl[pg] == 0u) {
+                    r.ww_hot_ttl[pg] = s_hot_ttl;
+                    r.ww_hot_pages.push_back(pg);
+                }
+            } else {
+                std::memcpy(r.real_ptr + p_lo_off, r.host_ptr + p_lo_off, p_len);
+            }
+        }
+        if (!rearm) {
+            for (uint32_t pg : r.ww_hot_pages) {
+                if (pg < r.ww_hot_ttl.size()) r.ww_hot_ttl[pg] = 0u;
+            }
+            r.ww_hot_pages.clear();
+        }
+
+        s.snap_lock.store(0u, std::memory_order_seq_cst);
+        s.snap_owner.store(0u, std::memory_order_release);
+    }
+}
+
+void flush_shadow_writebacks_idle_locked() {
+    for (auto& kv : g_cl.mapped) {
+        MappedRegion& r = kv.second;
+        if (r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr) {
+            flush_single_shadow_writeback_locked(r, /*rearm=*/true);
         }
     }
 }

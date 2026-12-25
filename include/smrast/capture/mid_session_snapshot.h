@@ -278,6 +278,7 @@ private:
     void on_destroy_meta_locked(smrast::replay::SnapObjKind kind, uint64_t obj_id);
 
     std::mutex mtx_;
+    std::mutex ds_mtx_; // Lock order: mtx_ -> ds_mtx_ (keeps vkUpdateDescriptorSets off mtx_!)
     MidSnapDeviceCtx dev_ctx_{};
     bool has_dev_ = false;
 
