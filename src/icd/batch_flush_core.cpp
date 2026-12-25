@@ -420,6 +420,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     }
     VkPipeline last_vp = VK_NULL_HANDLE;
     VkPipelineLayout last_vpl = VK_NULL_HANDLE;
+    bool last_vbl_bound = false;
     VkDescriptorSet last_sets[8] = {VK_NULL_HANDLE};
     auto bind_vs_draw_state = [&](const SmBatchedDraw& d) {
         if (d.vs_pipe != last_vp) {
@@ -429,11 +430,13 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         bool layout_changed = (d.vs_layout != last_vpl);
         if (layout_changed) {
             last_vpl = d.vs_layout;
+            last_vbl_bound = false;
             for (int s = 0; s < 8; ++s) last_sets[s] = VK_NULL_HANDLE;
-            if (d.vs_owner_pipe && d.vs_owner_pipe->vs_uses_bindless_heap && dev->rast.bindless_ds && d.sm_set_index < 15u) {
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.vs_layout,
-                                              d.sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
-            }
+        }
+        if ((layout_changed || !last_vbl_bound) && d.vs_owner_pipe && d.vs_owner_pipe->vs_uses_bindless_heap && dev->rast.bindless_ds && d.sm_set_index < 15u) {
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.vs_layout,
+                                          d.sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
+            last_vbl_bound = true;
         }
         uint32_t vs_umask = d.vs_owner_pipe ? d.vs_owner_pipe->vs_used_set_mask : 0xFFFFFFFFu;
         for (uint32_t s = 0; s < d.sm_set_index && s < 8u; ++s) {
@@ -725,7 +728,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
         for (uint32_t i = 0; i < K; ++i) {
             const auto& d = B.draws[i];
-            uint32_t dflags = d.bin_rflags | ((i & 0xFFu) << 20u) | (is_single_small ? 65536u : 0u);
+            uint32_t dflags = d.bin_rflags | ((i & 0x7Fu) << 21u) | (((i >> 7u) & 3u) << 30u) | (is_single_small ? 65536u : 0u);
             uint32_t df2 = d.bin_rflags2 | ((B.fs_has_discard || B.is_blend_peel || batch_early_stn || B.is_occ_direct) ? 4u : 0u) |
                            (direct_depth_only ? 16777216u : 0u);
             uint32_t tc = B.is_indirect ? (0xFFFFFF00u | i) : d.total_tris;

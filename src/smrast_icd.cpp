@@ -233,6 +233,7 @@ void sm_dump_device_fault(SmDevice* dev, SmQueue* q, const char* where, VkResult
         }
     }
 #endif
+    sm_rings_print_summary(dev);
     fflush(stderr);
 }
 

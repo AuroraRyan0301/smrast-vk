@@ -1449,3 +1449,239 @@ SmGsPassthroughLayerInfo sm_detect_passthrough_layer_gs(const std::vector<uint32
     if (dbg) fprintf(stderr, "[SmRast GS-Bypass] MATCH loc=%u comp=%u\n", layer_loc, layer_comp);
     return {true, layer_loc, layer_comp};
 }
+
+
+bool sm_outline_3d_image_query_levels(std::vector<uint32_t>& spv) {
+    if (!sm_spirv_validate_stream(spv)) return false;
+    const uint32_t bound = spv[3];
+    if (bound == 0u || bound > 4000000u) return false;
+
+    constexpr uint32_t kOpUndef             = 1u;
+    constexpr uint32_t kOpTypeImage         = 25u;
+    constexpr uint32_t kOpTypeFunction      = 33u;
+    constexpr uint32_t kOpFunction          = 54u;
+    constexpr uint32_t kOpFunctionParameter = 55u;
+    constexpr uint32_t kOpFunctionEnd       = 56u;
+    constexpr uint32_t kOpFunctionCall      = 57u;
+    constexpr uint32_t kOpLoad              = 61u;
+    constexpr uint32_t kOpDecorate          = 71u;
+    constexpr uint32_t kOpMemberDecorate    = 72u;
+    constexpr uint32_t kOpDecorationGroup   = 73u;
+    constexpr uint32_t kOpGroupDecorate     = 74u;
+    constexpr uint32_t kOpGroupMemberDec    = 75u;
+    constexpr uint32_t kOpCopyObject        = 83u;
+    constexpr uint32_t kOpImage             = 100u;
+    constexpr uint32_t kOpImageQueryLevels  = 106u;
+    constexpr uint32_t kOpSelect            = 169u;
+    constexpr uint32_t kOpPhi               = 245u;
+    constexpr uint32_t kOpLoopMerge         = 246u;
+    constexpr uint32_t kOpLabel             = 248u;
+    constexpr uint32_t kOpReturnValue       = 254u;
+    constexpr uint32_t kOpDecorateId        = 332u;
+    constexpr uint32_t kOpDecorateString    = 5632u;
+    constexpr uint32_t kOpMemberDecString   = 5633u;
+    constexpr uint32_t kDim3D               = 2u;
+    constexpr uint32_t kDecNonUniform       = 5300u;
+    constexpr uint32_t kFnCtrlDontInline    = 2u;
+
+    std::vector<uint8_t> is_3d_img_type(bound, 0u);
+    std::vector<uint8_t> is_nonuniform(bound, 0u);
+    std::vector<uint32_t> id_3d_img_type(bound, 0u);
+    std::unordered_map<uint64_t, uint32_t> existing_fn_types;
+
+    bool has_any_loop = false;
+    size_t last_annot_end = 0u;
+    size_t first_type_off = 0u;
+    size_t first_fn_off = 0u;
+
+    struct Candidate {
+        size_t off;
+        uint32_t res_type;
+        uint32_t res_id;
+        uint32_t img_id;
+        uint32_t img_type;
+        uint8_t  nonuniform;
+    };
+    std::vector<Candidate> cands;
+
+    bool in_fn = false;
+    bool fn_dont_inline = false;
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16;
+        const uint32_t op = spv[p] & 0xFFFFu;
+        if (wc == 0u || p + wc > spv.size()) return false;
+        const uint32_t* w = spv.data() + p;
+
+        if (!in_fn) {
+            if (op == kOpDecorate || op == kOpMemberDecorate || op == kOpDecorationGroup ||
+                op == kOpGroupDecorate || op == kOpGroupMemberDec || op == kOpDecorateId ||
+                op == kOpDecorateString || op == kOpMemberDecString) {
+                last_annot_end = p + wc;
+                if (op == kOpDecorate && wc >= 3u && w[1] < bound && w[2] == kDecNonUniform) {
+                    is_nonuniform[w[1]] = 1u;
+                }
+            } else if (op == kOpFunction) {
+                if (first_fn_off == 0u) first_fn_off = p;
+                in_fn = true;
+                fn_dont_inline = (wc >= 4u) && ((w[3] & kFnCtrlDontInline) != 0u);
+            } else {
+                // First instruction in types/constants/globals section
+                if (first_type_off == 0u &&
+                    ((op >= 19u && op <= 52u) || op == 59u || op == kOpUndef)) {
+                    first_type_off = p;
+                }
+                if (op == kOpTypeImage && wc >= 9u && w[1] < bound) {
+                    if (w[3] == kDim3D) is_3d_img_type[w[1]] = 1u;
+                } else if (op == kOpTypeFunction && wc == 4u && w[1] < bound) {
+                    const uint64_t ftk = ((uint64_t)w[2] << 32) | (uint64_t)w[3];
+                    existing_fn_types.emplace(ftk, w[1]);
+                }
+            }
+        } else {
+            if (op == kOpFunctionEnd) {
+                in_fn = false;
+                fn_dont_inline = false;
+            } else if (op == kOpLoopMerge) {
+                has_any_loop = true;
+            } else if ((op == kOpLoad || op == kOpCopyObject || op == kOpPhi ||
+                        op == kOpFunctionParameter || op == kOpSelect || op == kOpImage ||
+                        op == kOpUndef) &&
+                       wc >= 3u && w[1] < bound && w[2] < bound && is_3d_img_type[w[1]]) {
+                id_3d_img_type[w[2]] = w[1];
+            } else if (!fn_dont_inline && op == kOpImageQueryLevels && wc == 4u &&
+                       w[1] < bound && w[2] < bound && w[3] < bound && id_3d_img_type[w[3]] != 0u) {
+                cands.push_back({p, w[1], w[2], w[3], id_3d_img_type[w[3]], is_nonuniform[w[3]]});
+            }
+        }
+        p += wc;
+    }
+
+    if (!has_any_loop || cands.empty() || first_fn_off == 0u) return false;
+
+    const size_t annot_ins = (last_annot_end != 0u) ? last_annot_end
+                           : ((first_type_off != 0u) ? first_type_off : first_fn_off);
+
+    struct HelperKey {
+        uint32_t res_type;
+        uint32_t img_type;
+        uint8_t  nonuniform;
+        bool operator==(const HelperKey& o) const {
+            return res_type == o.res_type && img_type == o.img_type && nonuniform == o.nonuniform;
+        }
+    };
+    struct HelperKeyHash {
+        size_t operator()(const HelperKey& k) const {
+            uint64_t h = ((uint64_t)k.res_type << 32) ^ (uint64_t)k.img_type ^ ((uint64_t)k.nonuniform << 63);
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+            return (size_t)h;
+        }
+    };
+    struct HelperInfo {
+        uint32_t fn_type_id = 0u;
+        uint32_t fn_id      = 0u;
+        uint32_t param_id   = 0u;
+        uint32_t lbl_id     = 0u;
+        uint32_t ret_id     = 0u;
+        uint32_t res_type   = 0u;
+        uint32_t img_type   = 0u;
+        uint8_t  nonuniform = 0u;
+    };
+
+    uint32_t next_id = bound;
+    std::unordered_map<HelperKey, uint32_t, HelperKeyHash> helper_map;
+    std::vector<HelperInfo> helpers;
+    std::vector<uint32_t> new_annots;
+    std::vector<uint32_t> new_types;
+    std::vector<uint32_t> cand_fn_ids(cands.size(), 0u);
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const auto& c = cands[i];
+        HelperKey hk{c.res_type, c.img_type, c.nonuniform};
+        auto it = helper_map.find(hk);
+        if (it != helper_map.end()) {
+            cand_fn_ids[i] = helpers[it->second].fn_id;
+            continue;
+        }
+        HelperInfo hi{};
+        hi.res_type   = c.res_type;
+        hi.img_type   = c.img_type;
+        hi.nonuniform = c.nonuniform;
+        const uint64_t ftk = ((uint64_t)c.res_type << 32) | (uint64_t)c.img_type;
+        auto ft_it = existing_fn_types.find(ftk);
+        if (ft_it != existing_fn_types.end()) {
+            hi.fn_type_id = ft_it->second;
+        } else {
+            hi.fn_type_id = next_id++;
+            existing_fn_types.emplace(ftk, hi.fn_type_id);
+            new_types.push_back((4u << 16) | kOpTypeFunction);
+            new_types.push_back(hi.fn_type_id);
+            new_types.push_back(c.res_type);
+            new_types.push_back(c.img_type);
+        }
+        hi.fn_id    = next_id++;
+        hi.param_id = next_id++;
+        hi.lbl_id   = next_id++;
+        hi.ret_id   = next_id++;
+        if (c.nonuniform) {
+            new_annots.push_back((3u << 16) | kOpDecorate);
+            new_annots.push_back(hi.param_id);
+            new_annots.push_back(kDecNonUniform);
+        }
+        helper_map.emplace(hk, (uint32_t)helpers.size());
+        helpers.push_back(hi);
+        cand_fn_ids[i] = hi.fn_id;
+    }
+
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + new_annots.size() + new_types.size() + helpers.size() * 18u + cands.size());
+    size_t cand_idx = 0u;
+    for (size_t p = 0u; p < spv.size(); ) {
+        if (p == annot_ins && !new_annots.empty()) {
+            out.insert(out.end(), new_annots.begin(), new_annots.end());
+        }
+        if (p == first_fn_off && !new_types.empty()) {
+            out.insert(out.end(), new_types.begin(), new_types.end());
+        }
+        if (p < 5u) {
+            out.push_back(spv[p++]);
+            continue;
+        }
+        const uint32_t wc = spv[p] >> 16;
+        if (cand_idx < cands.size() && p == cands[cand_idx].off) {
+            const auto& c = cands[cand_idx];
+            out.push_back((5u << 16) | kOpFunctionCall);
+            out.push_back(c.res_type);
+            out.push_back(c.res_id);
+            out.push_back(cand_fn_ids[cand_idx]);
+            out.push_back(c.img_id);
+            cand_idx++;
+            p += wc;
+        } else {
+            out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+            p += wc;
+        }
+    }
+    for (const auto& hi : helpers) {
+        out.push_back((5u << 16) | kOpFunction);
+        out.push_back(hi.res_type);
+        out.push_back(hi.fn_id);
+        out.push_back(kFnCtrlDontInline);
+        out.push_back(hi.fn_type_id);
+        out.push_back((3u << 16) | kOpFunctionParameter);
+        out.push_back(hi.img_type);
+        out.push_back(hi.param_id);
+        out.push_back((2u << 16) | kOpLabel);
+        out.push_back(hi.lbl_id);
+        out.push_back((4u << 16) | kOpImageQueryLevels);
+        out.push_back(hi.res_type);
+        out.push_back(hi.ret_id);
+        out.push_back(hi.param_id);
+        out.push_back((2u << 16) | kOpReturnValue);
+        out.push_back(hi.ret_id);
+        out.push_back((1u << 16) | kOpFunctionEnd);
+    }
+    out[3] = next_id;
+    if (!sm_spirv_validate_stream(out)) return false;
+    spv.swap(out);
+    return true;
+}

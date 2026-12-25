@@ -269,7 +269,7 @@ void DrawCoreCtx::execute_single_draw() {
         sm_advance_rast_slot(scb);
         return;
     }
-    if (use_mode4 || stencil_only_fine || early_stn) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
+    if (use_mode4 || use_mode5_single || (!eff_no_fs && pipe->fs_has_discard) || stencil_only_fine || early_stn) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
     bool need_bpeel_rst = single_compact_stn;
     bool use_single_idx_reuse = sm_idx_reuse_enabled(dev, rslot) && indexed && !is_indirect &&
                                 !pipe->vs_has_side_effects && pipe->bda_write_mode == 0u &&

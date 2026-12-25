@@ -98,9 +98,16 @@ uint float_to_sortable(float f) {
 }
 
 uint load_u16_at(uint64_t base_addr, uint elem_idx) {
-    uint byte_off = elem_idx * 2u;
-    uint word = U32Ref(base_addr + uint64_t(byte_off & ~3u)).d[0];
-    return ((byte_off & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    uint64_t addr = base_addr + uint64_t(elem_idx) * 2ul;
+    uint word = U32Ref(addr & ~3ul).d[0];
+    return ((uint(addr) & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+}
+
+uint load_u32_unaligned2(uint64_t addr) {
+    if ((uint(addr) & 2u) == 0u) return U32Ref(addr).d[0];
+    uint lo = load_u16_at(addr, 0u);
+    uint hi = load_u16_at(addr, 1u);
+    return lo | (hi << 16u);
 }
 
 vec3 load_vertex(uint idx) {
@@ -112,14 +119,12 @@ vec3 load_vertex(uint idx) {
         F32Ref r = F32Ref(addr);
         return vec3(r.d[0], r.d[1], 0.0);
     } else if (vertex_format == 2u) {
-        U32Ref r = U32Ref(addr);
-        vec2 xy = unpackHalf2x16(r.d[0]);
-        vec2 zw = unpackHalf2x16(r.d[1]);
+        vec2 xy = unpackHalf2x16(load_u32_unaligned2(addr));
+        vec2 zw = unpackHalf2x16(load_u32_unaligned2(addr + 4ul));
         return vec3(xy, zw.x);
     } else {
-        U32Ref r = U32Ref(addr);
-        vec2 xy = unpackSnorm2x16(r.d[0]);
-        vec2 zw = unpackSnorm2x16(r.d[1]);
+        vec2 xy = unpackSnorm2x16(load_u32_unaligned2(addr));
+        vec2 zw = unpackSnorm2x16(load_u32_unaligned2(addr + 4ul));
         return vec3(xy, zw.x);
     }
 }

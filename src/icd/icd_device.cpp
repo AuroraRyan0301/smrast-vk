@@ -672,6 +672,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         f12.shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE;
         f12.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_TRUE;
     }
+    if (q12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE) {
+        f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    }
     f12.descriptorBindingPartiallyBound = VK_TRUE;
     f12.runtimeDescriptorArray = VK_TRUE;
     f12.bufferDeviceAddress = VK_TRUE;
@@ -754,6 +757,13 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                 f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
                 f12.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
                 f12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                if (tbuf_bl_ok) {
+                    f12.shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE;
+                    f12.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_TRUE;
+                }
+                if (q12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE) {
+                    f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+                }
                 f12.descriptorBindingPartiallyBound = VK_TRUE;
                 f12.runtimeDescriptorArray = VK_TRUE;
                 f12.bufferDeviceAddress = VK_TRUE;
@@ -1240,6 +1250,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->has_bda_cr = dev->has_bda && (f12.bufferDeviceAddressCaptureReplay == VK_TRUE) &&
                       (dev->fn.GetDeviceMemoryOpaqueCaptureAddress != nullptr);
     dev->has_tbuf_bindless = tbuf_bl_ok && spd->profile.enable_bindless && (dev->fn.CreateBufferView != nullptr);
+    dev->has_bl_update_unused_while_pending = (f12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
 #ifdef VK_EXT_device_fault
     if (want_dev_fault) {
         LOAD_D(GetDeviceFaultInfoEXT);

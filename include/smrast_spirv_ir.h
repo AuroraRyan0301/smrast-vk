@@ -41,6 +41,12 @@ void sm_strip_explicit_lod_bias(std::vector<uint32_t>& spv);
 // branchless GLSL.std.450 NMin/NMax (strictly NaN-preserving per SPIR-V spec).
 bool sm_fold_nan_minmax(std::vector<uint32_t>& spv);
 
+// Outline OpImageQueryLevels on 3D OpTypeImage operands into a DontInline helper
+// function when the module contains loops (OpLoopMerge). Works around NVIDIA
+// NVVM (libnvidia-gpucomp 595.x _nv002nvvm) SIGSEGV on 3D OpImageQueryLevels
+// inside loops while preserving 100% exact SPIR-V semantics.
+bool sm_outline_3d_image_query_levels(std::vector<uint32_t>& spv);
+
 // Promote uniform buffer descriptor arrays to storage buffer arrays for bindless compatibility.
 bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 

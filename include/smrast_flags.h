@@ -47,7 +47,7 @@ constexpr uint32_t SM_RFLAG_DEPTH_BOUNDS_EN   = 1u << 18;  // 262144u
 constexpr uint32_t SM_RFLAG_DBIAS_D32_FLOAT   = 1u << 19;  // 524288u  (D32_SFLOAT bias r = 2^(max_exp-23))
 constexpr uint32_t SM_RFLAG_DBIAS_D16_UNORM   = 1u << 20;  // 1048576u (D16_UNORM bias r = 2^-16)
 constexpr uint32_t SM_RFLAG_DBIAS_REP_FLOAT   = SM_RFLAG_DBIAS_D32_FLOAT | SM_RFLAG_DBIAS_D16_UNORM; // 1572864u (r = 1.0)
-// Note: bits 20..27 carry g_draw_id12 inside Mega-Bin; MSAA occupies top bits 28..29.
+// Note: bits 21..27 + 30..31 carry legacy non-Mega-Bin g_draw_id12 (9 bits); MSAA occupies bits 28..29.
 constexpr uint32_t SM_RFLAG_MSAA_PACKED       = 1u << 28;  // 0x10000000u (spatial-packed 2x/4x MSAA)
 constexpr uint32_t SM_RFLAG_MSAA_2X           = 1u << 29;  // 0x20000000u (2x MSAA sub-mode)
 constexpr uint32_t SM_RFLAG_MSAA_2X_PACKED    = SM_RFLAG_MSAA_PACKED | SM_RFLAG_MSAA_2X; // 0x30000000u
