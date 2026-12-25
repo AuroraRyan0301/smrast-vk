@@ -642,12 +642,20 @@ VKAPI_ATTR void VKAPI_CALL hk_DestroySampler(VkDevice d, VkSampler s, const VkAl
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks* c, VkShaderModule* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateShaderModule(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out && ci)
-        sm_calllog_on_shader_module((uint64_t)(uintptr_t)*out, ci->pCode, ci->codeSize);
+    if (r == VK_SUCCESS && out && *out && ci) {
+        if (g_sm_calllog_enabled)
+            sm_calllog_on_shader_module((uint64_t)(uintptr_t)*out, ci->pCode, ci->codeSize);
+        if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+            smrast::capture::skip_render().on_create_shader_module(d, *out, ci->pCode, ci->codeSize);
+    }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallbacks* c) {
-    if (g_sm_calllog_enabled && m) sm_calllog_on_destroy_obj(SMCL_DESTROY_MOD, (uint64_t)(uintptr_t)m);
+    if (m) {
+        if (g_sm_calllog_enabled) sm_calllog_on_destroy_obj(SMCL_DESTROY_MOD, (uint64_t)(uintptr_t)m);
+        if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+            smrast::capture::skip_render().on_destroy_shader_module(d, m);
+    }
     get_dev(d)->DestroyShaderModule(d, m, c);
 }
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* ci, const VkAllocationCallbacks* c, VkDescriptorSetLayout* out) {
@@ -795,8 +803,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateGraphicsPipelines(
     VkDevice d, VkPipelineCache pc, uint32_t cnt, const VkGraphicsPipelineCreateInfo* cis, const VkAllocationCallbacks* c, VkPipeline* outs) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateGraphicsPipelines(d, pc, cnt, cis, c, outs);
-    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && g_sm_calllog_enabled && cis && outs) {
-        for (uint32_t i = 0; i < cnt; ++i) if (outs[i]) sm_calllog_on_create_gfx_pipe(outs[i], &cis[i]);
+    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && cis && outs) {
+        const bool sr_en = __builtin_expect(smrast::capture::skip_render().is_enabled(), 0);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (!outs[i]) continue;
+            if (g_sm_calllog_enabled) sm_calllog_on_create_gfx_pipe(outs[i], &cis[i]);
+            if (sr_en) smrast::capture::skip_render().on_create_graphics_pipeline(d, outs[i], &cis[i]);
+        }
     }
     return r;
 }
@@ -810,7 +823,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateComputePipelines(
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks* c) {
-    if (g_sm_calllog_enabled && p) sm_calllog_on_destroy_obj(SMCL_DESTROY_PIPE, (uint64_t)(uintptr_t)p);
+    if (p) {
+        if (g_sm_calllog_enabled) sm_calllog_on_destroy_obj(SMCL_DESTROY_PIPE, (uint64_t)(uintptr_t)p);
+        if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+            smrast::capture::skip_render().on_destroy_pipeline(d, p);
+    }
     get_dev(d)->DestroyPipeline(d, p, c);
 }
 VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo* ai, VkDescriptorSet* outs) {
@@ -1100,16 +1117,25 @@ VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSetWithTemplateKHR(
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo* ci, const VkAllocationCallbacks* c, VkQueryPool* out) {
     DevData* dd = get_dev(d);
     VkResult r = dd->CreateQueryPool(d, ci, c, out);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && out && *out) {
-        sm_calllog_on_create_query_pool(*out, ci);
-        if (sm_calllog_is_snapshot_mode() && ci) {
-            smrast::capture::mid_session_tracker().on_create_qpool_meta(*out, ci->queryType, ci->queryCount, ci->pipelineStatistics);
+    if (r == VK_SUCCESS && out && *out) {
+        if (g_sm_calllog_enabled) {
+            sm_calllog_on_create_query_pool(*out, ci);
+            if (sm_calllog_is_snapshot_mode() && ci) {
+                smrast::capture::mid_session_tracker().on_create_qpool_meta(*out, ci->queryType, ci->queryCount, ci->pipelineStatistics);
+            }
+        }
+        if (ci && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+            smrast::capture::skip_render().on_create_query_pool(d, *out, ci->queryType);
         }
     }
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_DestroyQueryPool(VkDevice d, VkQueryPool qp, const VkAllocationCallbacks* c) {
-    if (g_sm_calllog_enabled && qp) sm_calllog_on_destroy_obj(SMCL_DESTROY_QPOOL, (uint64_t)(uintptr_t)qp);
+    if (qp) {
+        if (g_sm_calllog_enabled) sm_calllog_on_destroy_obj(SMCL_DESTROY_QPOOL, (uint64_t)(uintptr_t)qp);
+        if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+            smrast::capture::skip_render().on_destroy_query_pool(d, qp);
+    }
     get_dev(d)->DestroyQueryPool(d, qp, c);
 }
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPool(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc) {
@@ -1117,6 +1143,8 @@ VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPool(VkDevice d, VkQueryPool qp, uint32_
         sm_calllog_on_host_reset_query_pool(qp, fq, qc);
         if (sm_calllog_is_snapshot_mode()) smrast::capture::mid_session_tracker().on_host_reset_qpool(qp, fq, qc);
     }
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+        smrast::capture::skip_render().on_reset_query_pool(d, qp);
     get_dev(d)->ResetQueryPool(d, qp, fq, qc);
 }
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPoolEXT(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc) {
@@ -1124,7 +1152,20 @@ VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPoolEXT(VkDevice d, VkQueryPool qp, uint
         sm_calllog_on_host_reset_query_pool(qp, fq, qc);
         if (sm_calllog_is_snapshot_mode()) smrast::capture::mid_session_tracker().on_host_reset_qpool(qp, fq, qc);
     }
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0))
+        smrast::capture::skip_render().on_reset_query_pool(d, qp);
     get_dev(d)->ResetQueryPoolEXT(d, qp, fq, qc);
+}
+VKAPI_ATTR VkResult VKAPI_CALL hk_GetQueryPoolResults(
+    VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc, size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags fl) {
+    auto& sr = smrast::capture::skip_render();
+    if (__builtin_expect(sr.is_enabled(), 0) && sr.should_spoof_occlusion_pool(d, qp)) {
+        if (smrast::capture::skip_render_fill_spoofed_occlusion_results(qc, dataSize, pData, stride, fl)) {
+            sr.record_occ_spoofed(qc);
+            return VK_SUCCESS;
+        }
+    }
+    return get_dev(d)->GetQueryPoolResults(d, qp, fq, qc, dataSize, pData, stride, fl);
 }
 
 // Ray Tracing & Micromap Object Hooks

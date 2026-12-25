@@ -11,6 +11,10 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBind
     REC_BEGIN(cb)
     SmSecCmd c{}; c.type = SmSecCmd::BIND_PIPE; c.u[0] = (uint32_t)bp; c.h[0] = (uint64_t)(uintptr_t)p;
     rec->cmds.push_back(std::move(c));
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+        __builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        rec->sr_bound_gfx_keep_live = smrast::capture::skip_render().pipeline_keep_live(dd->device, p);
+    }
     REC_END()
     dd->CmdBindPipeline(cb, bp, p);
 }
@@ -355,25 +359,36 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBindIndexBuffer2KHR(VkCommandBuffer cb, VkBuffe
 }
 #endif
 
+static inline bool sr_should_drop_draw_for_cb(const CbRec* rec) {
+    auto& sr = smrast::capture::skip_render();
+    if (__builtin_expect(!sr.is_active(), 1)) return false;
+    return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_live, rec->sr_active_occ_queries);
+}
+
 VKAPI_ATTR void VKAPI_CALL hk_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW; c.u[0] = vc; c.u[1] = ic; c.u[2] = fv; c.u[3] = fi; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDraw(cb, vc, ic, fv, fi);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW; c.u[0] = vc; c.u[1] = ic; c.u[2] = fv; c.u[3] = fi; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDraw(cb, vc, ic, fv, fi);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX; c.u[0] = ic; c.u[1] = inst; c.u[2] = fi; c.i[0] = vo; c.u[3] = finst; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawIndexed(cb, ic, inst, fi, vo, finst);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX; c.u[0] = ic; c.u[1] = inst; c.u[2] = fi; c.i[0] = vo; c.u[3] = finst; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawIndexed(cb, ic, inst, fi, vo, finst);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawIndirect(cb, b, off, dc, st);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawIndirect(cb, b, off, dc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawIndexedIndirect(cb, b, off, dc, st);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_IDX_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawIndexedIndirect(cb, b, off, dc, st);
 }
 static void do_DrawIndCnt(PFN_vkCmdDrawIndirectCount fn, SmSecCmd::Type t, VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cntb, VkDeviceSize cntoff, uint32_t mdc, uint32_t st) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = t; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = cntoff; c.u[0] = mdc; c.u[1] = st; rec->cmds.push_back(std::move(c)); REC_END()
-    fn(cb, b, off, cntb, cntoff, mdc, st);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = t; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = cntoff; c.u[0] = mdc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) fn(cb, b, off, cntb, cntoff, mdc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) { do_DrawIndCnt(get_dev(cb)->CmdDrawIndirectCount, SmSecCmd::DRAW_IND_CNT, cb, b, o, c, co, m, s); }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndirectCountKHR(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) { do_DrawIndCnt(get_dev(cb)->CmdDrawIndirectCountKHR, SmSecCmd::DRAW_IND_CNT, cb, b, o, c, co, m, s); }
@@ -381,16 +396,19 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, Vk
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawIndexedIndirectCountKHR(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) { do_DrawIndCnt(get_dev(cb)->CmdDrawIndexedIndirectCountKHR, SmSecCmd::DRAW_IDX_IND_CNT, cb, b, o, c, co, m, s); }
 
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksEXT(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS; c.u[0] = x; c.u[1] = y; c.u[2] = z; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawMeshTasksEXT(cb, x, y, z);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS; c.u[0] = x; c.u[1] = y; c.u[2] = z; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawMeshTasksEXT(cb, x, y, z);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t dc, uint32_t st) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawMeshTasksIndirectEXT(cb, b, off, dc, st);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = off; c.u[0] = dc; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawMeshTasksIndirectEXT(cb, b, off, dc, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cntb, VkDeviceSize co, uint32_t m, uint32_t st) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND_CNT; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = co; c.u[0] = m; c.u[1] = st; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdDrawMeshTasksIndirectCountEXT(cb, b, o, cntb, co, m, st);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::DRAW_MESH_TASKS_IND_CNT; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.h[1] = (uint64_t)(uintptr_t)cntb; c.off[1] = co; c.u[0] = m; c.u[1] = st; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_draw_for_cb(rec); REC_END()
+    if (!drop) dd->CmdDrawMeshTasksIndirectCountEXT(cb, b, o, cntb, co, m, st);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT* info) {
     REC_BEGIN(cb) if (info) { SmSecCmd c{}; c.type = SmSecCmd::BEGIN_COND_REND; c.h[0] = (uint64_t)(uintptr_t)info->buffer; c.off[0] = info->offset; c.u[0] = (uint32_t)info->flags; rec->cmds.push_back(std::move(c)); } REC_END()
@@ -945,6 +963,9 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdResetQueryPool(VkCommandBuffer cb, VkQueryPool 
         op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = fq; op.u1 = qc;
         rec->snap_ops.push_back(op);
     }
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        smrast::capture::skip_render().on_reset_query_pool(dd->device, qp);
+    }
     REC_END()
     dd->CmdResetQueryPool(cb, qp, fq, qc);
 }
@@ -956,11 +977,23 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, 
         op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
         rec->snap_ops.push_back(op);
     }
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0) &&
+        smrast::capture::skip_render().is_occlusion_query_pool(dd->device, qp)) {
+        ++rec->sr_active_occ_queries;
+        smrast::capture::skip_render().on_begin_occlusion_query(dd->device, qp);
+    }
     REC_END()
     dd->CmdBeginQuery(cb, qp, q, fl);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_Q; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::END_Q; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; rec->cmds.push_back(std::move(c));
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0) &&
+        smrast::capture::skip_render().is_occlusion_query_pool(dd->device, qp) &&
+        rec->sr_active_occ_queries > 0u) {
+        --rec->sr_active_occ_queries;
+    }
+    REC_END()
     dd->CmdEndQuery(cb, qp, q);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags fl, uint32_t idx) {
@@ -971,11 +1004,23 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBeginQueryIndexedEXT(VkCommandBuffer cb, VkQuer
         op.obj_id = (uint64_t)(uintptr_t)qp; op.u0 = q; op.u1 = 1u;
         rec->snap_ops.push_back(op);
     }
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0) &&
+        smrast::capture::skip_render().is_occlusion_query_pool(dd->device, qp)) {
+        ++rec->sr_active_occ_queries;
+        smrast::capture::skip_render().on_begin_occlusion_query(dd->device, qp);
+    }
     REC_END()
     dd->CmdBeginQueryIndexedEXT(cb, qp, q, fl, idx);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, uint32_t idx) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_Q_IDX; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = idx; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb)
+    SmSecCmd c{}; c.type = SmSecCmd::END_Q_IDX; c.h[0] = (uint64_t)(uintptr_t)qp; c.u[0] = q; c.u[1] = idx; rec->cmds.push_back(std::move(c));
+    if (qp && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0) &&
+        smrast::capture::skip_render().is_occlusion_query_pool(dd->device, qp) &&
+        rec->sr_active_occ_queries > 0u) {
+        --rec->sr_active_occ_queries;
+    }
+    REC_END()
     dd->CmdEndQueryIndexedEXT(cb, qp, q, idx);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdCopyQueryPoolResults(
@@ -986,6 +1031,14 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdCopyQueryPoolResults(
     c.off[0] = doff; c.off[1] = stride; c.u[0] = fq; c.u[1] = qc; c.u[2] = (uint32_t)fl;
     rec->cmds.push_back(std::move(c));
     REC_END()
+    auto& sr = smrast::capture::skip_render();
+    if (__builtin_expect(sr.is_enabled(), 0) && sr.should_spoof_occlusion_pool(dd->device, qp)) {
+        if (smrast::capture::skip_render_cmd_spoof_occlusion_copy(
+                dd->CmdUpdateBuffer, cb, qc, dst, doff, stride, fl)) {
+            sr.record_occ_spoofed(qc);
+            return;
+        }
+    }
     dd->CmdCopyQueryPoolResults(cb, qp, fq, qc, dst, doff, stride, fl);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool qp, uint32_t q) {
@@ -1159,9 +1212,15 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdWriteAccelerationStructuresPropertiesKHR(
 #endif
 
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
+static inline bool sr_should_drop_rt_for_cb(const CbRec* rec) {
+    auto& sr = smrast::capture::skip_render();
+    if (__builtin_expect(!sr.is_active(), 1)) return false;
+    return sr.should_drop_raytrace(rec->sr_is_reusable);
+}
 VKAPI_ATTR void VKAPI_CALL hk_CmdTraceRaysKHR(
     VkCommandBuffer cb, const VkStridedDeviceAddressRegionKHR* rgen, const VkStridedDeviceAddressRegionKHR* miss,
     const VkStridedDeviceAddressRegionKHR* hit, const VkStridedDeviceAddressRegionKHR* call, uint32_t w, uint32_t h, uint32_t d) {
+    bool drop = false;
     REC_BEGIN(cb)
     SmSecCmd c{}; c.type = SmSecCmd::TRACE_RAYS; c.u[0] = w; c.u[1] = h; c.u[2] = d;
     VkStridedDeviceAddressRegionKHR zero{};
@@ -1170,12 +1229,14 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdTraceRaysKHR(
     append_bytes(c.blob, hit  ? hit  : &zero, sizeof(zero));
     append_bytes(c.blob, call ? call : &zero, sizeof(zero));
     rec->cmds.push_back(std::move(c));
+    drop = sr_should_drop_rt_for_cb(rec);
     REC_END()
-    dd->CmdTraceRaysKHR(cb, rgen, miss, hit, call, w, h, d);
+    if (!drop) dd->CmdTraceRaysKHR(cb, rgen, miss, hit, call, w, h, d);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdTraceRaysIndirectKHR(
     VkCommandBuffer cb, const VkStridedDeviceAddressRegionKHR* rgen, const VkStridedDeviceAddressRegionKHR* miss,
     const VkStridedDeviceAddressRegionKHR* hit, const VkStridedDeviceAddressRegionKHR* call, VkDeviceAddress ind) {
+    bool drop = false;
     REC_BEGIN(cb)
     SmSecCmd c{}; c.type = SmSecCmd::TRACE_RAYS_IND; c.off[0] = ind;
     VkStridedDeviceAddressRegionKHR zero{};
@@ -1184,13 +1245,15 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdTraceRaysIndirectKHR(
     append_bytes(c.blob, hit  ? hit  : &zero, sizeof(zero));
     append_bytes(c.blob, call ? call : &zero, sizeof(zero));
     rec->cmds.push_back(std::move(c));
+    drop = sr_should_drop_rt_for_cb(rec);
     REC_END()
-    dd->CmdTraceRaysIndirectKHR(cb, rgen, miss, hit, call, ind);
+    if (!drop) dd->CmdTraceRaysIndirectKHR(cb, rgen, miss, hit, call, ind);
 }
 #ifdef VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME
 VKAPI_ATTR void VKAPI_CALL hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer cb, VkDeviceAddress ind) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::TRACE_RAYS_IND2; c.off[0] = ind; rec->cmds.push_back(std::move(c)); REC_END()
-    dd->CmdTraceRaysIndirect2KHR(cb, ind);
+    bool drop = false;
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::TRACE_RAYS_IND2; c.off[0] = ind; rec->cmds.push_back(std::move(c)); drop = sr_should_drop_rt_for_cb(rec); REC_END()
+    if (!drop) dd->CmdTraceRaysIndirect2KHR(cb, ind);
 }
 #endif
 VKAPI_ATTR void VKAPI_CALL hk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer cb, uint32_t sz) {

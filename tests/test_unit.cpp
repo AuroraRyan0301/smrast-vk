@@ -43,6 +43,7 @@
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/backend_cb_filter.h"
 #include "smrast/capture/live_dump_writer.h"
+#include "capture/skip_render.h"
 #include "smrast/capture/serialize_arena.h"
 #include "smrast/shader_telemetry.h"
 #include "smrast/asset/smas02_reader.h"
@@ -10232,4 +10233,530 @@ TEST_CASE("sw5: BarrierTracker preserves chained-visibility compute/transfer haz
     bt.clear_xfer_comp();
     CHECK_FALSE(bt.xfer_for(smrast::icd::kStageCompute));
     CHECK(bt.xfer_for(smrast::icd::kStageIndirect));
+}
+
+
+// ============================================================================
+// Tier-3 Selective Skip-Render (SMRAST_CALLLOG_SKIP_RENDER=1) Unit Tests
+// ============================================================================
+namespace {
+
+struct Tier3SpvBuilder {
+    std::vector<uint32_t> words;
+    explicit Tier3SpvBuilder(uint32_t bound) {
+        words = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, bound, 0u};
+    }
+    void op(uint32_t opcode, std::initializer_list<uint32_t> operands = {}) {
+        const uint32_t wc = static_cast<uint32_t>(1u + operands.size());
+        words.push_back(sm_spv::make_op(wc, opcode));
+        for (uint32_t w : operands) words.push_back(w);
+    }
+    void entry_point(uint32_t exec_model, uint32_t fn_id, uint32_t name_word = 0x006E6961u /*"ain\0"*/) {
+        op(sm_spv::OpEntryPoint, {exec_model, fn_id, name_word});
+    }
+    const uint32_t* data() const { return words.data(); }
+    size_t bytes() const { return words.size() * sizeof(uint32_t); }
+};
+
+struct MockUpdateBufCall {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0u;
+    std::vector<uint8_t> data;
+};
+static std::vector<MockUpdateBufCall>* g_mock_update_calls = nullptr;
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_update_buffer(
+    VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize sz, const void* data) {
+    MockUpdateBufCall c{};
+    c.cb = cb;
+    c.buf = dst;
+    c.off = off;
+    if (data && sz > 0u) {
+        const auto* b = static_cast<const uint8_t*>(data);
+        c.data.assign(b, b + static_cast<size_t>(sz));
+    }
+    if (g_mock_update_calls) g_mock_update_calls->push_back(std::move(c));
+}
+
+} // namespace
+
+TEST_CASE("tier3 skip_render: SPIR-V fragment side-effect analyzer (pure vs SSBO/BDA/ImageWrite/Atomic/malformed)") {
+    using smrast::capture::spirv_module_has_fs_side_effects;
+
+    // (a) Pure color-output fragment shader (writes Output, Private, Function only) -> droppable (false)
+    {
+        Tier3SpvBuilder b(30u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeFloat, {3u, 32u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassOutput, 3u});
+        b.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassPrivate, 3u});
+        b.op(sm_spv::OpTypePointer, {6u, sm_spv::StorageClassFunction, 3u});
+        b.op(sm_spv::OpVariable, {4u, 7u, sm_spv::StorageClassOutput});
+        b.op(sm_spv::OpVariable, {5u, 8u, sm_spv::StorageClassPrivate});
+        b.op(sm_spv::OpConstant, {3u, 9u, 0x3F800000u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpVariable, {6u, 12u, sm_spv::StorageClassFunction});
+        b.op(sm_spv::OpStore, {12u, 9u});
+        b.op(sm_spv::OpStore, {8u, 9u});
+        b.op(sm_spv::OpStore, {7u, 9u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK_FALSE(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (b) Fragment shader with StorageBuffer OpStore via OpAccessChain (UE5 VT feedback) -> kept live (true)
+    {
+        Tier3SpvBuilder b(32u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypeStruct, {4u, 3u});
+        b.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassStorageBuffer, 4u});
+        b.op(sm_spv::OpTypePointer, {6u, sm_spv::StorageClassStorageBuffer, 3u});
+        b.op(sm_spv::OpVariable, {5u, 7u, sm_spv::StorageClassStorageBuffer});
+        b.op(sm_spv::OpConstant, {3u, 8u, 0u});
+        b.op(sm_spv::OpConstant, {3u, 9u, 42u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpAccessChain, {6u, 12u, 7u, 8u});
+        b.op(sm_spv::OpStore, {12u, 9u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (c) Fragment shader with OpImageWrite -> kept live (true)
+    {
+        Tier3SpvBuilder b(24u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpImageWrite, {5u, 6u, 7u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (d) Fragment shader with OpImageTexelPointer + OpAtomicUMax -> kept live (true)
+    {
+        Tier3SpvBuilder b(24u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, 11u /*StorageClassImage*/, 3u});
+        b.op(sm_spv::OpConstant, {3u, 5u, 1u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpImageTexelPointer, {4u, 12u, 6u, 7u, 5u});
+        b.op(239u /*OpAtomicUMax*/, {3u, 13u, 12u, 5u, 5u, 5u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (e) Fragment shader with PhysicalStorageBuffer (BDA) OpStore via OpConvertUToPtr -> kept live (true)
+    {
+        Tier3SpvBuilder b(24u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassPhysicalStorageBuffer, 3u});
+        b.op(sm_spv::OpConstant, {3u, 5u, 7u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpConvertUToPtr, {4u, 12u, 5u});
+        b.op(sm_spv::OpStore, {12u, 5u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (f) Legacy Uniform (BufferBlock) OpAtomicIAdd via helper OpFunctionCall -> kept live (true)
+    {
+        Tier3SpvBuilder b(32u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassUniform, 3u});
+        b.op(sm_spv::OpVariable, {4u, 5u, sm_spv::StorageClassUniform});
+        b.op(sm_spv::OpConstant, {3u, 6u, 1u});
+        // Helper function 20 performs atomic add on Uniform SSBO
+        b.op(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {21u});
+        b.op(234u /*OpAtomicIAdd*/, {3u, 22u, 5u, 6u, 6u, 6u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        // Entry point 10 calls helper 20
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpFunctionCall, {1u, 12u, 20u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (g) Fragment shader with read-only OpAtomicLoad on StorageBuffer -> droppable (false)
+    {
+        Tier3SpvBuilder b(24u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassStorageBuffer, 3u});
+        b.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassOutput, 3u});
+        b.op(sm_spv::OpVariable, {4u, 6u, sm_spv::StorageClassStorageBuffer});
+        b.op(sm_spv::OpVariable, {5u, 7u, sm_spv::StorageClassOutput});
+        b.op(sm_spv::OpConstant, {3u, 8u, 1u});
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpAtomicLoad, {3u, 12u, 6u, 8u, 8u});
+        b.op(sm_spv::OpStore, {7u, 12u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK_FALSE(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (h) Multi-entry module: Vertex writes SSBO, Fragment only writes Output -> droppable (false)
+    {
+        Tier3SpvBuilder b(32u);
+        b.entry_point(0u /*Vertex*/, 20u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassStorageBuffer, 3u});
+        b.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassOutput, 3u});
+        b.op(sm_spv::OpVariable, {4u, 6u, sm_spv::StorageClassStorageBuffer});
+        b.op(sm_spv::OpVariable, {5u, 7u, sm_spv::StorageClassOutput});
+        b.op(sm_spv::OpConstant, {3u, 8u, 1u});
+        b.op(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {21u});
+        b.op(sm_spv::OpStore, {6u, 8u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpStore, {7u, 8u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK_FALSE(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+    }
+
+    // (i) Malformed SPIR-V -> fail-closed (true)
+    {
+        CHECK(spirv_module_has_fs_side_effects(nullptr, 64u));
+        uint32_t bad_magic[5] = {0xDEADBEEFu, sm_spv::kVersion1_3, 0u, 10u, 0u};
+        CHECK(spirv_module_has_fs_side_effects(bad_magic, sizeof(bad_magic)));
+        uint32_t short_hdr[3] = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u};
+        CHECK(spirv_module_has_fs_side_effects(short_hdr, sizeof(short_hdr)));
+        uint32_t unaligned[6] = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, 10u, 0u, 0u};
+        CHECK(spirv_module_has_fs_side_effects(unaligned, 22u));
+        // Zero word count instruction
+        uint32_t zero_wc[6] = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, 10u, 0u, 0u};
+        CHECK(spirv_module_has_fs_side_effects(zero_wc, sizeof(zero_wc)));
+        // Missing OpEntryPoint
+        uint32_t no_ep[5] = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, 10u, 0u};
+        CHECK(spirv_module_has_fs_side_effects(no_ep, sizeof(no_ep)));
+        // Truncated instruction extending past buffer
+        uint32_t trunc_op[6] = {sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, 10u, 0u, sm_spv::make_op(8u, sm_spv::OpEntryPoint)};
+        CHECK(spirv_module_has_fs_side_effects(trunc_op, sizeof(trunc_op)));
+    }
+}
+
+TEST_CASE("tier3 skip_render: occlusion query pool tracking and conservative non-zero spoofing") {
+    using namespace smrast::capture;
+
+    VkDevice dev = reinterpret_cast<VkDevice>(0x1001ull);
+    VkQueryPool qp_occ = reinterpret_cast<VkQueryPool>(0x2001ull);
+    VkQueryPool qp_ts  = reinterpret_cast<VkQueryPool>(0x2002ull);
+
+    SkipRenderController ctrl;
+    SkipRenderConfig cfg{};
+    cfg.enabled = true;
+    cfg.spoof_occlusion = true;
+    cfg.skip_raytrace = true;
+    cfg.log_stats = false;
+    ctrl.configure(cfg);
+
+    ctrl.on_create_query_pool(dev, qp_occ, VK_QUERY_TYPE_OCCLUSION);
+    ctrl.on_create_query_pool(dev, qp_ts, VK_QUERY_TYPE_TIMESTAMP);
+
+    CHECK(ctrl.is_occlusion_query_pool(dev, qp_occ));
+    CHECK_FALSE(ctrl.is_occlusion_query_pool(dev, qp_ts));
+
+    // In standby (!recording): NEVER spoof!
+    CHECK_FALSE(ctrl.should_spoof_occlusion_pool(dev, qp_occ));
+    CHECK_FALSE(ctrl.should_spoof_occlusion_pool(dev, qp_ts));
+
+    // Active recording: spoof occlusion pool, NEVER timestamp pool
+    ctrl.on_recording_start();
+    CHECK(ctrl.should_spoof_occlusion_pool(dev, qp_occ));
+    CHECK_FALSE(ctrl.should_spoof_occlusion_pool(dev, qp_ts));
+    ctrl.on_begin_occlusion_query(dev, qp_occ);
+
+    // After stop: pool touched during skip_render stays spoofed until reset in live mode
+    ctrl.on_recording_stop(10u);
+    CHECK(ctrl.should_spoof_occlusion_pool(dev, qp_occ));
+    ctrl.on_reset_query_pool(dev, qp_occ);
+    CHECK_FALSE(ctrl.should_spoof_occlusion_pool(dev, qp_occ));
+
+    // Host readback spoofing: 32-bit + availability, strided preserving sentinel padding
+    {
+        struct Entry { uint32_t val; uint32_t avail; uint32_t pad0; uint32_t pad1; };
+        Entry buf[3] = {{0, 0, 0xCAFEu, 0xBABEu}, {0, 0, 0x1111u, 0x2222u}, {0, 0, 0x3333u, 0x4444u}};
+        CHECK(skip_render_fill_spoofed_occlusion_results(
+            3u, sizeof(buf), buf, sizeof(Entry), VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+        for (int i = 0; i < 3; ++i) {
+            CHECK_EQ(buf[i].val, 1u);
+            CHECK_EQ(buf[i].avail, 1u);
+        }
+        CHECK_EQ(buf[0].pad0, 0xCAFEu);
+        CHECK_EQ(buf[1].pad1, 0x2222u);
+        CHECK_EQ(buf[2].pad0, 0x3333u);
+    }
+
+    // Host readback spoofing: 64-bit + availability + stride=0 for single query
+    {
+        uint64_t out[2] = {0ull, 0ull};
+        CHECK(skip_render_fill_spoofed_occlusion_results(
+            1u, sizeof(out), out, 0u, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+        CHECK_EQ(out[0], 1ull);
+        CHECK_EQ(out[1], 1ull);
+        // Too-small buffer rejected fail-safe
+        CHECK_FALSE(skip_render_fill_spoofed_occlusion_results(
+            1u, 8u, out, 0u, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+    }
+
+    // GPU CmdCopyQueryPoolResults spoofing via CmdUpdateBuffer (packed chunked + strided)
+    {
+        std::vector<MockUpdateBufCall> calls;
+        g_mock_update_calls = &calls;
+        VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(0x3001ull);
+        VkBuffer dst = reinterpret_cast<VkBuffer>(0x4001ull);
+
+        // Packed > 65536 bytes: 5000 queries * 16 bytes (64-bit + avail) = 80000 bytes -> 2 chunks (<= 65536 each)
+        CHECK(skip_render_cmd_spoof_occlusion_copy(
+            mock_cmd_update_buffer, cb, 5000u, dst, 64u, 16u,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+        CHECK_EQ(calls.size(), 2u);
+        CHECK_EQ(calls[0].off, 64u);
+        CHECK_EQ(calls[0].data.size(), 65536u);
+        CHECK_EQ(calls[1].off, 64u + 65536u);
+        CHECK_EQ(calls[1].data.size(), 80000u - 65536u);
+        uint64_t v0 = 0, a0 = 0;
+        std::memcpy(&v0, calls[0].data.data(), 8u);
+        std::memcpy(&a0, calls[0].data.data() + 8u, 8u);
+        CHECK_EQ(v0, 1ull);
+        CHECK_EQ(a0, 1ull);
+
+        // Strided: 3 queries, stride 24, 32-bit no-avail -> 3 separate 4-byte updates at +0, +24, +48
+        calls.clear();
+        CHECK(skip_render_cmd_spoof_occlusion_copy(
+            mock_cmd_update_buffer, cb, 3u, dst, 128u, 24u, 0u));
+        CHECK_EQ(calls.size(), 3u);
+        CHECK_EQ(calls[0].off, 128u);
+        CHECK_EQ(calls[1].off, 152u);
+        CHECK_EQ(calls[2].off, 176u);
+        for (const auto& c : calls) {
+            CHECK_EQ(c.data.size(), 4u);
+            uint32_t v = 0;
+            std::memcpy(&v, c.data.data(), 4u);
+            CHECK_EQ(v, 1u);
+        }
+        g_mock_update_calls = nullptr;
+    }
+
+    ctrl.on_destroy_query_pool(dev, qp_occ);
+    CHECK_FALSE(ctrl.is_occlusion_query_pool(dev, qp_occ));
+}
+
+TEST_CASE("tier3 skip_render: standby/warmup/snapshot gating, pipeline propagation, reusable CB, and stats") {
+    using namespace smrast::capture;
+
+    VkDevice dev = reinterpret_cast<VkDevice>(0x1002ull);
+    VkShaderModule mod_pure = reinterpret_cast<VkShaderModule>(0x5001ull);
+    VkShaderModule mod_ssbo = reinterpret_cast<VkShaderModule>(0x5002ull);
+    VkPipeline pipe_pure = reinterpret_cast<VkPipeline>(0x6001ull);
+    VkPipeline pipe_ssbo = reinterpret_cast<VkPipeline>(0x6002ull);
+    VkPipeline pipe_inline = reinterpret_cast<VkPipeline>(0x6003ull);
+    VkPipeline pipe_unknown = reinterpret_cast<VkPipeline>(0x6099ull);
+
+    Tier3SpvBuilder pure_spv(20u);
+    pure_spv.entry_point(4u, 10u);
+    pure_spv.op(sm_spv::OpTypeVoid, {1u});
+    pure_spv.op(sm_spv::OpTypeFunction, {2u, 1u});
+    pure_spv.op(sm_spv::OpTypeFloat, {3u, 32u});
+    pure_spv.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassOutput, 3u});
+    pure_spv.op(sm_spv::OpVariable, {4u, 5u, sm_spv::StorageClassOutput});
+    pure_spv.op(sm_spv::OpConstant, {3u, 6u, 0u});
+    pure_spv.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    pure_spv.op(sm_spv::OpLabel, {11u});
+    pure_spv.op(sm_spv::OpStore, {5u, 6u});
+    pure_spv.op(sm_spv::OpReturn);
+    pure_spv.op(sm_spv::OpFunctionEnd);
+
+    Tier3SpvBuilder ssbo_spv(20u);
+    ssbo_spv.entry_point(4u, 10u);
+    ssbo_spv.op(sm_spv::OpTypeVoid, {1u});
+    ssbo_spv.op(sm_spv::OpTypeFunction, {2u, 1u});
+    ssbo_spv.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+    ssbo_spv.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassStorageBuffer, 3u});
+    ssbo_spv.op(sm_spv::OpVariable, {4u, 5u, sm_spv::StorageClassStorageBuffer});
+    ssbo_spv.op(sm_spv::OpConstant, {3u, 6u, 1u});
+    ssbo_spv.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    ssbo_spv.op(sm_spv::OpLabel, {11u});
+    ssbo_spv.op(sm_spv::OpStore, {5u, 6u});
+    ssbo_spv.op(sm_spv::OpReturn);
+    ssbo_spv.op(sm_spv::OpFunctionEnd);
+
+    SkipRenderController ctrl;
+    SkipRenderConfig cfg{};
+    cfg.enabled = true;
+    cfg.warmup_frames = 2u;
+    cfg.spoof_occlusion = false; // keep draws inside occlusion queries live
+    cfg.skip_raytrace = true;
+    cfg.log_stats = false;
+    ctrl.configure(cfg);
+
+    // Track modules and pipelines in standby
+    ctrl.on_create_shader_module(dev, mod_pure, pure_spv.data(), pure_spv.bytes());
+    ctrl.on_create_shader_module(dev, mod_ssbo, ssbo_spv.data(), ssbo_spv.bytes());
+
+    VkPipelineShaderStageCreateInfo st_pure{};
+    st_pure.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_pure.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st_pure.module = mod_pure;
+    VkGraphicsPipelineCreateInfo gp_pure{};
+    gp_pure.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_pure.stageCount = 1u;
+    gp_pure.pStages = &st_pure;
+    ctrl.on_create_graphics_pipeline(dev, pipe_pure, &gp_pure);
+
+    VkPipelineShaderStageCreateInfo st_ssbo{};
+    st_ssbo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_ssbo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st_ssbo.module = mod_ssbo;
+    VkGraphicsPipelineCreateInfo gp_ssbo{};
+    gp_ssbo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_ssbo.stageCount = 1u;
+    gp_ssbo.pStages = &st_ssbo;
+    ctrl.on_create_graphics_pipeline(dev, pipe_ssbo, &gp_ssbo);
+
+    // Inline maintenance5 VkShaderModuleCreateInfo in pNext
+    VkShaderModuleCreateInfo smci_inline{};
+    smci_inline.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci_inline.codeSize = ssbo_spv.bytes();
+    smci_inline.pCode = ssbo_spv.data();
+    VkPipelineShaderStageCreateInfo st_inline{};
+    st_inline.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_inline.pNext = &smci_inline;
+    st_inline.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st_inline.module = VK_NULL_HANDLE;
+    VkGraphicsPipelineCreateInfo gp_inline{};
+    gp_inline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_inline.stageCount = 1u;
+    gp_inline.pStages = &st_inline;
+    ctrl.on_create_graphics_pipeline(dev, pipe_inline, &gp_inline);
+
+    // Destroying shader modules after pipeline creation must NOT lose pipeline classification!
+    ctrl.on_destroy_shader_module(dev, mod_pure);
+    ctrl.on_destroy_shader_module(dev, mod_ssbo);
+    CHECK_FALSE(ctrl.pipeline_keep_live(dev, pipe_pure));
+    CHECK(ctrl.pipeline_keep_live(dev, pipe_ssbo));
+    CHECK(ctrl.pipeline_keep_live(dev, pipe_inline));
+    CHECK(ctrl.pipeline_keep_live(dev, pipe_unknown)); // fail-closed
+
+    // 1. Standby -> inactive
+    CHECK_FALSE(ctrl.is_active());
+    CHECK_FALSE(ctrl.should_drop_draw(false, false, 0u));
+
+    // 2. Recording starts -> warmup frames 0 and 1 stay inactive!
+    ctrl.on_recording_start();
+    CHECK_FALSE(ctrl.is_active());
+    ctrl.on_frame_presented(1u);
+    CHECK_FALSE(ctrl.is_active());
+    ctrl.on_frame_presented(2u);
+    CHECK(ctrl.is_active()); // Warmup complete!
+
+    // 3. SnapshotGuard forces inactive even while recording!
+    {
+        SkipRenderController::SnapshotGuard guard(ctrl);
+        CHECK_FALSE(ctrl.is_active());
+        CHECK_FALSE(ctrl.should_drop_draw(false, false, 0u));
+    }
+    CHECK(ctrl.is_active());
+
+    // 4. Selective draw & raytrace decisions + stats audit
+    CHECK(ctrl.should_drop_draw(/*reusable=*/false, /*keep_live=*/false, /*occ=*/0u));      // dropped
+    CHECK(ctrl.should_drop_draw(/*reusable=*/false, /*keep_live=*/false, /*occ=*/0u));      // dropped
+    CHECK_FALSE(ctrl.should_drop_draw(/*reusable=*/false, /*keep_live=*/true, /*occ=*/0u)); // kept fs_sidefx
+    CHECK_FALSE(ctrl.should_drop_draw(/*reusable=*/false, /*keep_live=*/false, /*occ=*/1u));// kept occlusion (spoof=0)
+    CHECK_FALSE(ctrl.should_drop_draw(/*reusable=*/true,  /*keep_live=*/false, /*occ=*/0u));// kept reusable
+    CHECK(ctrl.should_drop_raytrace(/*reusable=*/false));                                   // rt dropped
+    CHECK_FALSE(ctrl.should_drop_raytrace(/*reusable=*/true));                              // rt reusable kept
+
+    const SkipRenderStats st = ctrl.stats();
+    CHECK_EQ(st.draws_logged, 5u);
+    CHECK_EQ(st.draws_dropped, 2u);
+    CHECK_EQ(st.draws_kept_fs_sidefx, 1u);
+    CHECK_EQ(st.draws_kept_occlusion, 1u);
+    CHECK_EQ(st.draws_kept_reusable, 1u);
+    CHECK_EQ(st.rt_logged, 2u);
+    CHECK_EQ(st.rt_dropped, 1u);
+
+    // 5. Stop recording -> inactive again
+    ctrl.on_recording_stop(3u);
+    CHECK_FALSE(ctrl.is_active());
+    ctrl.on_destroy_device(dev);
+    CHECK(ctrl.pipeline_keep_live(dev, pipe_pure)); // erased -> fail-closed true
+}
+
+TEST_CASE("tier3 skip_render: env defaults (SPOOF_OCCLUSION/SKIP_RAYTRACE/STATS default to SKIP_RENDER, overridable)") {
+    using namespace smrast::capture;
+    auto unset_all = []() {
+        unsetenv("SMRAST_CALLLOG_SKIP_RENDER");
+        unsetenv("SMRAST_CALLLOG_SKIP_RENDER_WARMUP");
+        unsetenv("SMRAST_CALLLOG_SPOOF_OCCLUSION");
+        unsetenv("SMRAST_CALLLOG_SKIP_RAYTRACE");
+        unsetenv("SMRAST_CALLLOG_SKIP_RENDER_STATS");
+    };
+    unset_all();
+    {
+        auto c = parse_skip_render_config_from_env();
+        CHECK_FALSE(c.enabled);
+        CHECK_EQ(c.warmup_frames, 0u);
+        CHECK_FALSE(c.spoof_occlusion);
+        CHECK_FALSE(c.skip_raytrace);
+        CHECK_FALSE(c.log_stats);
+    }
+    setenv("SMRAST_CALLLOG_SKIP_RENDER", "1", 1);
+    setenv("SMRAST_CALLLOG_SKIP_RENDER_WARMUP", "3", 1);
+    {
+        auto c = parse_skip_render_config_from_env();
+        CHECK(c.enabled);
+        CHECK_EQ(c.warmup_frames, 3u);
+        CHECK(c.spoof_occlusion);
+        CHECK(c.skip_raytrace);
+        CHECK(c.log_stats);
+    }
+    setenv("SMRAST_CALLLOG_SPOOF_OCCLUSION", "0", 1);
+    setenv("SMRAST_CALLLOG_SKIP_RAYTRACE", "0", 1);
+    setenv("SMRAST_CALLLOG_SKIP_RENDER_STATS", "0", 1);
+    {
+        auto c = parse_skip_render_config_from_env();
+        CHECK(c.enabled);
+        CHECK_FALSE(c.spoof_occlusion);
+        CHECK_FALSE(c.skip_raytrace);
+        CHECK_FALSE(c.log_stats);
+    }
+    unset_all();
 }

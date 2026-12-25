@@ -34,8 +34,13 @@ SMRAST_CALLLOG_POOL                        capture
 SMRAST_CALLLOG_PROC                        capture
 SMRAST_CALLLOG_PROFILE                     capture
 SMRAST_CALLLOG_SINGLE_QUEUE                capture
+SMRAST_CALLLOG_SKIP_RAYTRACE               capture
 SMRAST_CALLLOG_SKIP_READBACK               capture
+SMRAST_CALLLOG_SKIP_RENDER                 capture
+SMRAST_CALLLOG_SKIP_RENDER_STATS           capture
+SMRAST_CALLLOG_SKIP_RENDER_WARMUP          capture
 SMRAST_CALLLOG_SNAPSHOT_MODE               capture
+SMRAST_CALLLOG_SPOOF_OCCLUSION             capture
 SMRAST_CALLLOG_TOUCHED_BAR1                capture
 SMRAST_CALLLOG_UPGRADE_CACHED              capture
 SMRAST_CALLLOG_WW_GRAN_KB                  capture

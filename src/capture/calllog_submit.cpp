@@ -1,4 +1,5 @@
 #include "smrast/capture/calllog_internal.h"
+#include "skip_render.h"
 #include "smrast/common/host_quota.h"
 #include "smrast/capture/serialize_arena.h"
 
@@ -1088,6 +1089,7 @@ static void mkdir_p_clip(const std::string& path) {
 static void stop_snapshot_clip_locked(uint64_t frame_id) {
     flush_ds_pending_locked();
     g_cl.recording = false;
+    smrast::capture::skip_render().on_recording_stop(frame_id);
     drain_writer();
     {
         std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
@@ -1197,7 +1199,11 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
         return false;
     }
     std::string snap_err;
-    const bool ok = g_cl.mid_snap_hook.on_take_snapshot(snap_path, &snap_err);
+    bool ok = false;
+    {
+        smrast::capture::SkipRenderController::SnapshotGuard snap_guard(smrast::capture::skip_render());
+        ok = g_cl.mid_snap_hook.on_take_snapshot(snap_path, &snap_err);
+    }
     if (!ok) {
         fprintf(stderr, "[SmCallLog] ERROR: Mid-session snapshot export FAILED (%s): %s — fail-closed, staying disarmed\n",
                 snap_path.c_str(), snap_err.c_str());
@@ -1231,6 +1237,7 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
     ww_set_idle_disarmed_locked(false, /*zero_overflow=*/false);
     g_cl.recording = true;
     g_cl.snapshot_auto_pending = false;
+    smrast::capture::skip_render().on_recording_start();
     fprintf(stderr, "[SmCallLog] Mid-session clip #%u STARTED at frame %llu -> %s (snapshot=%s, WRITEWATCH armed zero_overflow=1)\n",
             seq, (unsigned long long)frame_id, clip_dir.c_str(), snap_path.c_str());
     return true;
@@ -1288,6 +1295,7 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
                     enqueue_init_flush_locked();
                 }
                 g_cl.recording = true;
+                smrast::capture::skip_render().on_recording_start();
                 g_cl.cur_stream.clear(); g_cl.cur_cuts.clear(); g_cl.cur_arena.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
                 fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu (init_chunks=%u)\n",
                         (unsigned long long)frame_id, g_cl.init_chunk_seq);
@@ -1300,6 +1308,7 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
                 }
                 flush_ds_pending_locked();
                 g_cl.recording = false;
+                smrast::capture::skip_render().on_recording_stop(frame_id);
                 if (g_cl.present_frames == 0ull) enqueue_init_flush_locked();
                 drain_writer();
                 if (g_cl.index_f) fflush(g_cl.index_f);
@@ -1403,6 +1412,7 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
     flush_ds_pending_locked();
     if (g_cl.cur_stream.empty() && g_cl.cur_cuts.empty()) return;
     uint64_t mono_fid = ++g_cl.present_frames;
+    smrast::capture::skip_render().on_frame_presented(mono_fid);
     if ((mono_fid % 300u) == 0u) {
         uint64_t ww_f = 0;
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) ww_f += g_ww_slabs[i].fault_hits.load(std::memory_order_relaxed);

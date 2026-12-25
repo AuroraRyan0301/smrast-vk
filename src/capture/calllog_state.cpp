@@ -1,4 +1,5 @@
 #include "smrast/capture/calllog_internal.h"
+#include "skip_render.h"
 #include "smrast/common/host_quota.h"
 #include "smrast/capture/serialize_arena.h"
 
@@ -152,6 +153,10 @@ void sm_calllog_init_env() {
         g_cl.recording = false;
         if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.snapshot_auto_pending = true;
     }
+    smrast::capture::skip_render().init_from_env();
+    if (g_cl.recording) {
+        smrast::capture::skip_render().on_recording_start();
+    }
     g_cl.scanner.start();
     g_cl.e_stop = false;
     g_cl.w_stop = false;
@@ -238,6 +243,9 @@ void sm_calllog_shutdown() {
             g_cl.e_cv.notify_one();
             g_cl.cur_stream.clear();
             g_cl.cur_cuts.clear();
+        }
+        if (g_cl.recording) {
+            smrast::capture::skip_render().on_recording_stop(g_cl.present_frames);
         }
         g_sm_calllog_enabled = false;
     }

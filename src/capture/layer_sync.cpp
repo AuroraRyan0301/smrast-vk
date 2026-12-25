@@ -13,6 +13,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateCommandBuffers(VkDevice d, const VkCom
             auto* rec = new CbRec();
             rec->pool = ai->commandPool;
             rec->is_secondary = (ai->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+            rec->sr_is_reusable = rec->is_secondary;
             dd->cb_map[cbs[i]] = rec;
         }
     }
@@ -57,6 +58,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandPool(VkDevice d, VkCommandPool poo
                 kv.second->snap_ops.clear();
                 kv.second->active_rps.clear();
                 kv.second->has_exec_cmds = false;
+                kv.second->sr_is_reusable = kv.second->is_secondary;
+                kv.second->sr_bound_gfx_keep_live = false;
+                kv.second->sr_active_occ_queries = 0u;
                 if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)kv.first);
             }
         }
@@ -70,6 +74,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandBuffer(VkCommandBuffer cb, VkComma
         rec->snap_ops.clear();
         rec->active_rps.clear();
         rec->has_exec_cmds = false;
+        rec->sr_is_reusable = rec->is_secondary;
+        rec->sr_bound_gfx_keep_live = false;
+        rec->sr_active_occ_queries = 0u;
     }
     if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)cb);
     return dd->ResetCommandBuffer(cb, fl);
@@ -81,6 +88,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
         rec->snap_ops.clear();
         rec->active_rps.clear();
         rec->has_exec_cmds = false;
+        rec->sr_is_reusable = rec->is_secondary ||
+            (bi && (bi->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0u);
+        rec->sr_bound_gfx_keep_live = false;
+        rec->sr_active_occ_queries = 0u;
     }
     return dd->BeginCommandBuffer(cb, bi);
 }
