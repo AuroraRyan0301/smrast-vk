@@ -13,11 +13,38 @@ namespace smrast::capture {
 
 namespace {
 
+constexpr uint32_t kSpvExecutionModelVertex            = 0u;
+constexpr uint32_t kSpvExecutionModelTessControl       = 1u;
+constexpr uint32_t kSpvExecutionModelTessEval          = 2u;
+constexpr uint32_t kSpvExecutionModelGeometry          = 3u;
 constexpr uint32_t kSpvExecutionModelFragment          = 4u;
+constexpr uint32_t kSpvExecutionModelTaskNV            = 5267u;
+constexpr uint32_t kSpvExecutionModelMeshNV            = 5268u;
+constexpr uint32_t kSpvExecutionModelTaskEXT           = 5364u;
+constexpr uint32_t kSpvExecutionModelMeshEXT           = 5365u;
+constexpr uint32_t kSpvCapabilityTransformFeedback     = 53u;
 constexpr uint32_t kSpvStorageClassCrossWorkgroup      = 5u;
 constexpr uint32_t kSpvStorageClassGeneric             = 8u;
 constexpr uint32_t kSpvStorageClassImage               = 11u;
+constexpr uint32_t kSpvStorageClassTaskPayloadWorkgroupEXT = 5402u;
 constexpr uint32_t kSpvStorageClassUnknown             = 0xFFFFFFFFu;
+
+static bool is_graphics_execution_model(uint32_t em) noexcept {
+    switch (em) {
+        case kSpvExecutionModelVertex:
+        case kSpvExecutionModelTessControl:
+        case kSpvExecutionModelTessEval:
+        case kSpvExecutionModelGeometry:
+        case kSpvExecutionModelFragment:
+        case kSpvExecutionModelTaskNV:
+        case kSpvExecutionModelMeshNV:
+        case kSpvExecutionModelTaskEXT:
+        case kSpvExecutionModelMeshEXT:
+            return true;
+        default:
+            return false;
+    }
+}
 
 constexpr uint32_t kSpvOpCompositeExtract              = 81u;
 constexpr uint32_t kSpvOpCopyObject                    = 83u;
@@ -50,6 +77,7 @@ static bool is_side_effect_storage_class(uint32_t sc) noexcept {
         case sm_spv::StorageClassWorkgroup:
         case sm_spv::StorageClassPrivate:
         case sm_spv::StorageClassFunction:
+        case kSpvStorageClassTaskPayloadWorkgroupEXT:
             return false;
         default:
             // Fail-closed for any unknown or unrecognized storage class.
@@ -122,7 +150,7 @@ SkipRenderConfig parse_skip_render_config_from_env() {
     return cfg;
 }
 
-bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
+bool spirv_module_has_gfx_side_effects(const uint32_t* code, size_t code_bytes) {
     // Fail-closed on null, unaligned, truncated, or invalid header.
     if (!code || code_bytes < 20u || (code_bytes & 3u) != 0u) return true;
     const size_t word_count = code_bytes / 4u;
@@ -132,10 +160,13 @@ bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
 
     std::vector<uint32_t> type_ptr_sc(bound, kSpvStorageClassUnknown);
     std::vector<uint32_t> id_type(bound, 0u);
-    std::vector<uint32_t> frag_entry_fns;
+    std::vector<uint32_t> gfx_entry_fns;
+    std::vector<uint8_t> fn_has_xfb(bound, 0u);
+    bool cap_transform_feedback = false;
     uint32_t total_entry_points = 0u;
 
-    // Pass 1: Validate instruction framing, collect EntryPoints, pointer types, and value ResultTypes.
+    // Pass 1: Validate instruction framing, collect Graphics EntryPoints, Xfb modes/caps,
+    // pointer types, and value ResultTypes.
     size_t pos = 5u;
     while (pos < word_count) {
         const uint32_t hdr = code[pos];
@@ -143,14 +174,27 @@ bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
         const uint32_t op  = hdr & 0xFFFFu;
         if (wc == 0u || pos + wc > word_count) return true; // Malformed SPIR-V -> fail-closed.
 
-        if (op == sm_spv::OpEntryPoint) {
+        if (op == sm_spv::OpCapability) {
+            if (wc < 2u) return true;
+            if (code[pos + 1u] == kSpvCapabilityTransformFeedback) {
+                cap_transform_feedback = true;
+            }
+        } else if (op == sm_spv::OpExecutionMode) {
+            if (wc < 3u) return true;
+            const uint32_t fn_id = code[pos + 1u];
+            const uint32_t mode  = code[pos + 2u];
+            if (fn_id == 0u || fn_id >= bound) return true;
+            if (mode == sm_spv::ExecutionModeXfb) {
+                fn_has_xfb[fn_id] = 1u;
+            }
+        } else if (op == sm_spv::OpEntryPoint) {
             if (wc < 4u) return true;
             const uint32_t exec_model = code[pos + 1u];
             const uint32_t fn_id = code[pos + 2u];
             if (fn_id == 0u || fn_id >= bound) return true;
             ++total_entry_points;
-            if (exec_model == kSpvExecutionModelFragment) {
-                frag_entry_fns.push_back(fn_id);
+            if (is_graphics_execution_model(exec_model)) {
+                gfx_entry_fns.push_back(fn_id);
             }
         } else if (op == sm_spv::OpTypePointer) {
             if (wc < 4u) return true;
@@ -182,7 +226,8 @@ bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
     }
 
     if (total_entry_points == 0u) return true;   // Missing OpEntryPoint -> malformed -> fail-closed.
-    if (frag_entry_fns.empty())   return false;  // Valid module with no Fragment entry point.
+    if (gfx_entry_fns.empty())    return false;  // Valid non-graphics module (e.g. Compute/RT only).
+    if (cap_transform_feedback)   return true;   // Graphics module with TransformFeedback writes memory.
 
     // Pass 2: Inspect every function body for memory writes & call edges.
     std::vector<uint8_t> fn_defined(bound, 0u);
@@ -241,11 +286,12 @@ bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
         pos += wc;
     }
 
-    // Reachability BFS from all Fragment entry points.
+    // Reachability BFS from all Graphics entry points (Vertex/Tess/Geom/Frag/Task/Mesh).
     std::vector<uint8_t> visited(bound, 0u);
     std::queue<uint32_t> q;
-    for (uint32_t fn : frag_entry_fns) {
+    for (uint32_t fn : gfx_entry_fns) {
         if (!fn_defined[fn]) return true; // Entry point function missing -> fail-closed.
+        if (fn_has_xfb[fn])  return true; // Entry point uses TransformFeedback (Xfb).
         if (!visited[fn]) {
             visited[fn] = 1u;
             q.push(fn);
@@ -447,8 +493,8 @@ void SkipRenderController::on_destroy_device(VkDevice dev) {
     const uint64_t dk = reinterpret_cast<uint64_t>(dev);
     {
         std::unique_lock<std::shared_mutex> lk(obj_mtx_);
-        for (auto it = module_fs_side_effects_.begin(); it != module_fs_side_effects_.end(); ) {
-            if (it->first.dev == dk) it = module_fs_side_effects_.erase(it);
+        for (auto it = module_gfx_side_effects_.begin(); it != module_gfx_side_effects_.end(); ) {
+            if (it->first.dev == dk) it = module_gfx_side_effects_.erase(it);
             else ++it;
         }
         for (auto it = pipeline_keep_live_.begin(); it != pipeline_keep_live_.end(); ) {
@@ -468,22 +514,22 @@ void SkipRenderController::on_destroy_device(VkDevice dev) {
 void SkipRenderController::on_create_shader_module(
     VkDevice dev, VkShaderModule mod, const uint32_t* code, size_t code_bytes) {
     if (mod == VK_NULL_HANDLE) return;
-    const bool has_se = spirv_module_has_fs_side_effects(code, code_bytes);
+    const bool has_se = spirv_module_has_gfx_side_effects(code, code_bytes);
     std::unique_lock<std::shared_mutex> lk(obj_mtx_);
-    module_fs_side_effects_[make_key(dev, reinterpret_cast<uint64_t>(mod))] = has_se;
+    module_gfx_side_effects_[make_key(dev, reinterpret_cast<uint64_t>(mod))] = has_se;
 }
 
 void SkipRenderController::on_destroy_shader_module(VkDevice dev, VkShaderModule mod) {
     if (mod == VK_NULL_HANDLE) return;
     std::unique_lock<std::shared_mutex> lk(obj_mtx_);
-    module_fs_side_effects_.erase(make_key(dev, reinterpret_cast<uint64_t>(mod)));
+    module_gfx_side_effects_.erase(make_key(dev, reinterpret_cast<uint64_t>(mod)));
 }
 
-bool SkipRenderController::module_has_fs_side_effects(VkDevice dev, VkShaderModule mod) const {
+bool SkipRenderController::module_has_gfx_side_effects(VkDevice dev, VkShaderModule mod) const {
     if (mod == VK_NULL_HANDLE) return true; // Fail-closed.
     std::shared_lock<std::shared_mutex> lk(obj_mtx_);
-    auto it = module_fs_side_effects_.find(make_key(dev, reinterpret_cast<uint64_t>(mod)));
-    if (it == module_fs_side_effects_.end()) return true; // Unknown module -> fail-closed.
+    auto it = module_gfx_side_effects_.find(make_key(dev, reinterpret_cast<uint64_t>(mod)));
+    if (it == module_gfx_side_effects_.end()) return true; // Unknown module -> fail-closed.
     return it->second;
 }
 
@@ -495,18 +541,16 @@ void SkipRenderController::on_create_graphics_pipeline(
         keep_live = true; // Fail-closed.
     } else {
         std::shared_lock<std::shared_mutex> rlk(obj_mtx_);
-        bool saw_frag_stage = false;
         if (ci->stageCount > 0u && !ci->pStages) {
             keep_live = true; // Malformed -> fail-closed.
         } else if (ci->pStages) {
-            for (uint32_t i = 0u; i < ci->stageCount; ++i) {
+            // Inspect ALL graphics shader stages (Vertex, Tess, Geom, Frag, Task, Mesh)!
+            for (uint32_t i = 0u; i < ci->stageCount && !keep_live; ++i) {
                 const auto& st = ci->pStages[i];
-                if ((st.stage & VK_SHADER_STAGE_FRAGMENT_BIT) == 0u) continue;
-                saw_frag_stage = true;
                 if (st.module != VK_NULL_HANDLE) {
-                    auto it = module_fs_side_effects_.find(
+                    auto it = module_gfx_side_effects_.find(
                         make_key(dev, reinterpret_cast<uint64_t>(st.module)));
-                    if (it == module_fs_side_effects_.end() || it->second) {
+                    if (it == module_gfx_side_effects_.end() || it->second) {
                         keep_live = true;
                     }
                 } else {
@@ -519,7 +563,7 @@ void SkipRenderController::on_create_graphics_pipeline(
                             break;
                         }
                     }
-                    if (!inline_sm || spirv_module_has_fs_side_effects(inline_sm->pCode, inline_sm->codeSize)) {
+                    if (!inline_sm || spirv_module_has_gfx_side_effects(inline_sm->pCode, inline_sm->codeSize)) {
                         keep_live = true;
                     }
                 }
@@ -549,7 +593,7 @@ void SkipRenderController::on_create_graphics_pipeline(
             }
         }
 #endif
-        if (!keep_live && !saw_frag_stage &&
+        if (!keep_live && ci->stageCount == 0u &&
             (ci->flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0u &&
             ci->basePipelineHandle != VK_NULL_HANDLE) {
             auto bit = pipeline_keep_live_.find(

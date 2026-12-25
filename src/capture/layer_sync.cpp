@@ -88,10 +88,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
         rec->snap_ops.clear();
         rec->active_rps.clear();
         rec->has_exec_cmds = false;
-        rec->sr_is_reusable = rec->is_secondary ||
-            (bi && (bi->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0u);
+        const VkCommandBufferUsageFlags uflags = bi ? bi->flags : 0u;
+        rec->sr_is_reusable = smrast::capture::skip_render_cb_is_reusable(rec->is_secondary, uflags);
         rec->sr_bound_gfx_keep_live = false;
-        rec->sr_active_occ_queries = 0u;
+        rec->sr_active_occ_queries = (rec->is_secondary && bi && bi->pInheritanceInfo &&
+                                      bi->pInheritanceInfo->occlusionQueryEnable == VK_TRUE)
+                                         ? 1u : 0u;
     }
     return dd->BeginCommandBuffer(cb, bi);
 }

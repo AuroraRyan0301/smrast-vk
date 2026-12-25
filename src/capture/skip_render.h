@@ -43,12 +43,28 @@ struct SkipRenderStats {
 // Parse SkipRenderConfig from process environment variables.
 SkipRenderConfig parse_skip_render_config_from_env();
 
-// Pure zero-dependency SPIR-V binary analyzer for Fragment Shader memory side effects.
-// Returns true if any Fragment entry point (or reachable callee) writes to StorageBuffer,
+// Determine whether a command buffer is reusable across submits/frames and must NOT drop draws.
+// A CB is reusable if SIMULTANEOUS_USE_BIT is set, or if it is a secondary CB without ONE_TIME_SUBMIT_BIT.
+// Per-frame multi-threaded ONE_TIME_SUBMIT secondary CBs (without SIMULTANEOUS_USE_BIT) are droppable.
+constexpr bool skip_render_cb_is_reusable(bool is_secondary, VkCommandBufferUsageFlags usage_flags) noexcept {
+    if ((usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0u) return true;
+    if (is_secondary && (usage_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) == 0u) return true;
+    return false;
+}
+
+// Pure zero-dependency SPIR-V binary analyzer for ALL Graphics Shader stages (Vertex, TessControl,
+// TessEval, Geometry, Fragment, TaskNV, MeshNV, TaskEXT, MeshEXT) memory/Xfb side effects.
+// Returns true if any graphics entry point (or reachable callee) writes to StorageBuffer,
 // PhysicalStorageBuffer, Uniform, StorageImage, CrossWorkgroup, Generic, or unknown pointers
-// (via OpStore, OpCopyMemory*, mutating OpAtomic*, or OpImageWrite).
+// (via OpStore, OpCopyMemory*, mutating OpAtomic*, or OpImageWrite), or uses Transform Feedback
+// (OpCapability TransformFeedback / OpExecutionMode Xfb).
 // Fail-closed: returns true on null/malformed/truncated/unparseable SPIR-V.
-bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes);
+bool spirv_module_has_gfx_side_effects(const uint32_t* code, size_t code_bytes);
+
+// Back-compat alias for Fragment/Graphics side-effect check.
+inline bool spirv_module_has_fs_side_effects(const uint32_t* code, size_t code_bytes) {
+    return spirv_module_has_gfx_side_effects(code, code_bytes);
+}
 
 // Fill host buffer for vkGetQueryPoolResults on VK_QUERY_TYPE_OCCLUSION with conservative
 // non-zero visibility (1) and optional availability (1).
@@ -114,7 +130,10 @@ public:
     void on_create_shader_module(VkDevice dev, VkShaderModule mod,
                                  const uint32_t* code, size_t code_bytes);
     void on_destroy_shader_module(VkDevice dev, VkShaderModule mod);
-    bool module_has_fs_side_effects(VkDevice dev, VkShaderModule mod) const;
+    bool module_has_gfx_side_effects(VkDevice dev, VkShaderModule mod) const;
+    bool module_has_fs_side_effects(VkDevice dev, VkShaderModule mod) const {
+        return module_has_gfx_side_effects(dev, mod);
+    }
 
     void on_create_graphics_pipeline(VkDevice dev, VkPipeline pipe,
                                      const VkGraphicsPipelineCreateInfo* ci);
@@ -177,7 +196,7 @@ private:
     std::atomic<bool> log_stats_{false};
 
     mutable std::shared_mutex obj_mtx_;
-    std::unordered_map<DevObjKey, bool, DevObjKeyHash> module_fs_side_effects_;
+    std::unordered_map<DevObjKey, bool, DevObjKeyHash> module_gfx_side_effects_;
     std::unordered_map<DevObjKey, bool, DevObjKeyHash> pipeline_keep_live_;
 
     mutable std::shared_mutex qp_mtx_;

@@ -10425,7 +10425,7 @@ TEST_CASE("tier3 skip_render: SPIR-V fragment side-effect analyzer (pure vs SSBO
         CHECK_FALSE(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
     }
 
-    // (h) Multi-entry module: Vertex writes SSBO, Fragment only writes Output -> droppable (false)
+    // (h) Multi-entry module: Vertex writes SSBO + Fragment writes Output -> kept live (true, all gfx stages scanned!)
     {
         Tier3SpvBuilder b(32u);
         b.entry_point(0u /*Vertex*/, 20u);
@@ -10448,7 +10448,33 @@ TEST_CASE("tier3 skip_render: SPIR-V fragment side-effect analyzer (pure vs SSBO
         b.op(sm_spv::OpStore, {7u, 8u});
         b.op(sm_spv::OpReturn);
         b.op(sm_spv::OpFunctionEnd);
-        CHECK_FALSE(spirv_module_has_fs_side_effects(b.data(), b.bytes()));
+        CHECK(smrast::capture::spirv_module_has_gfx_side_effects(b.data(), b.bytes()));
+    }
+
+    // (h2) Multi-entry module: GLCompute writes SSBO + Fragment writes Output -> droppable (false; compute is not gfx)
+    {
+        Tier3SpvBuilder b(32u);
+        b.entry_point(5u /*GLCompute*/, 20u);
+        b.entry_point(4u /*Fragment*/, 10u);
+        b.op(sm_spv::OpTypeVoid, {1u});
+        b.op(sm_spv::OpTypeFunction, {2u, 1u});
+        b.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassStorageBuffer, 3u});
+        b.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassOutput, 3u});
+        b.op(sm_spv::OpVariable, {4u, 6u, sm_spv::StorageClassStorageBuffer});
+        b.op(sm_spv::OpVariable, {5u, 7u, sm_spv::StorageClassOutput});
+        b.op(sm_spv::OpConstant, {3u, 8u, 1u});
+        b.op(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {21u});
+        b.op(sm_spv::OpStore, {6u, 8u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        b.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.op(sm_spv::OpLabel, {11u});
+        b.op(sm_spv::OpStore, {7u, 8u});
+        b.op(sm_spv::OpReturn);
+        b.op(sm_spv::OpFunctionEnd);
+        CHECK_FALSE(smrast::capture::spirv_module_has_gfx_side_effects(b.data(), b.bytes()));
     }
 
     // (i) Malformed SPIR-V -> fail-closed (true)
@@ -10759,4 +10785,175 @@ TEST_CASE("tier3 skip_render: env defaults (SPOOF_OCCLUSION/SKIP_RAYTRACE/STATS 
         CHECK_FALSE(c.log_stats);
     }
     unset_all();
+}
+
+TEST_CASE("tier3 skip_render: all graphics stages (VS/MeshEXT UAV, TaskEXT payload, Xfb) and ONE_TIME_SUBMIT secondary CBs") {
+    using namespace smrast::capture;
+
+    // 1. Vertex shader writing StorageBuffer UAV -> kept live (true)
+    Tier3SpvBuilder vs_uav(24u);
+    vs_uav.entry_point(0u /*Vertex*/, 10u);
+    vs_uav.op(sm_spv::OpTypeVoid, {1u});
+    vs_uav.op(sm_spv::OpTypeFunction, {2u, 1u});
+    vs_uav.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+    vs_uav.op(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassStorageBuffer, 3u});
+    vs_uav.op(sm_spv::OpVariable, {4u, 5u, sm_spv::StorageClassStorageBuffer});
+    vs_uav.op(sm_spv::OpConstant, {3u, 6u, 7u});
+    vs_uav.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    vs_uav.op(sm_spv::OpLabel, {11u});
+    vs_uav.op(sm_spv::OpStore, {5u, 6u});
+    vs_uav.op(sm_spv::OpReturn);
+    vs_uav.op(sm_spv::OpFunctionEnd);
+    CHECK(spirv_module_has_gfx_side_effects(vs_uav.data(), vs_uav.bytes()));
+
+    // 2. MeshEXT (5365) writing OpImageWrite -> kept live (true)
+    Tier3SpvBuilder mesh_uav(24u);
+    mesh_uav.entry_point(5365u /*MeshEXT*/, 10u);
+    mesh_uav.op(sm_spv::OpTypeVoid, {1u});
+    mesh_uav.op(sm_spv::OpTypeFunction, {2u, 1u});
+    mesh_uav.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    mesh_uav.op(sm_spv::OpLabel, {11u});
+    mesh_uav.op(sm_spv::OpImageWrite, {5u, 6u, 7u});
+    mesh_uav.op(sm_spv::OpReturn);
+    mesh_uav.op(sm_spv::OpFunctionEnd);
+    CHECK(spirv_module_has_gfx_side_effects(mesh_uav.data(), mesh_uav.bytes()));
+
+    // 3. TaskEXT (5364) writing ONLY TaskPayloadWorkgroupEXT (5402) + Workgroup (4) -> droppable (false)
+    Tier3SpvBuilder task_pure(24u);
+    task_pure.entry_point(5364u /*TaskEXT*/, 10u);
+    task_pure.op(sm_spv::OpTypeVoid, {1u});
+    task_pure.op(sm_spv::OpTypeFunction, {2u, 1u});
+    task_pure.op(sm_spv::OpTypeInt, {3u, 32u, 0u});
+    task_pure.op(sm_spv::OpTypePointer, {4u, 5402u /*TaskPayloadWorkgroupEXT*/, 3u});
+    task_pure.op(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassWorkgroup, 3u});
+    task_pure.op(sm_spv::OpVariable, {4u, 6u, 5402u});
+    task_pure.op(sm_spv::OpVariable, {5u, 7u, sm_spv::StorageClassWorkgroup});
+    task_pure.op(sm_spv::OpConstant, {3u, 8u, 1u});
+    task_pure.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    task_pure.op(sm_spv::OpLabel, {11u});
+    task_pure.op(sm_spv::OpStore, {6u, 8u});
+    task_pure.op(sm_spv::OpStore, {7u, 8u});
+    task_pure.op(sm_spv::OpReturn);
+    task_pure.op(sm_spv::OpFunctionEnd);
+    CHECK_FALSE(spirv_module_has_gfx_side_effects(task_pure.data(), task_pure.bytes()));
+
+    // 4. Geometry shader with OpExecutionMode Xfb (11) -> kept live (true)
+    Tier3SpvBuilder geom_xfb(20u);
+    geom_xfb.entry_point(3u /*Geometry*/, 10u);
+    geom_xfb.op(sm_spv::OpExecutionMode, {10u, sm_spv::ExecutionModeXfb});
+    geom_xfb.op(sm_spv::OpTypeVoid, {1u});
+    geom_xfb.op(sm_spv::OpTypeFunction, {2u, 1u});
+    geom_xfb.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    geom_xfb.op(sm_spv::OpLabel, {11u});
+    geom_xfb.op(sm_spv::OpReturn);
+    geom_xfb.op(sm_spv::OpFunctionEnd);
+    CHECK(spirv_module_has_gfx_side_effects(geom_xfb.data(), geom_xfb.bytes()));
+
+    // 5. Vertex shader with OpCapability TransformFeedback (53) -> kept live (true)
+    Tier3SpvBuilder vs_cap_xfb(20u);
+    vs_cap_xfb.op(sm_spv::OpCapability, {53u /*TransformFeedback*/});
+    vs_cap_xfb.entry_point(0u /*Vertex*/, 10u);
+    vs_cap_xfb.op(sm_spv::OpTypeVoid, {1u});
+    vs_cap_xfb.op(sm_spv::OpTypeFunction, {2u, 1u});
+    vs_cap_xfb.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    vs_cap_xfb.op(sm_spv::OpLabel, {11u});
+    vs_cap_xfb.op(sm_spv::OpReturn);
+    vs_cap_xfb.op(sm_spv::OpFunctionEnd);
+    CHECK(spirv_module_has_gfx_side_effects(vs_cap_xfb.data(), vs_cap_xfb.bytes()));
+
+    // 6. Pipeline propagation: pure Fragment + VS with UAV -> pipeline_keep_live == true!
+    Tier3SpvBuilder fs_pure(20u);
+    fs_pure.entry_point(4u /*Fragment*/, 10u);
+    fs_pure.op(sm_spv::OpTypeVoid, {1u});
+    fs_pure.op(sm_spv::OpTypeFunction, {2u, 1u});
+    fs_pure.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    fs_pure.op(sm_spv::OpLabel, {11u});
+    fs_pure.op(sm_spv::OpReturn);
+    fs_pure.op(sm_spv::OpFunctionEnd);
+
+    VkDevice dev = reinterpret_cast<VkDevice>(0x1009ull);
+    VkShaderModule m_vs_uav = reinterpret_cast<VkShaderModule>(0x7001ull);
+    VkShaderModule m_fs_pure = reinterpret_cast<VkShaderModule>(0x7002ull);
+    VkShaderModule m_task_pure = reinterpret_cast<VkShaderModule>(0x7003ull);
+    VkShaderModule m_mesh_uav = reinterpret_cast<VkShaderModule>(0x7004ull);
+    VkPipeline p_vs_uav = reinterpret_cast<VkPipeline>(0x8001ull);
+    VkPipeline p_mesh_uav = reinterpret_cast<VkPipeline>(0x8002ull);
+    VkPipeline p_task_pure = reinterpret_cast<VkPipeline>(0x8003ull);
+
+    SkipRenderController ctrl;
+    SkipRenderConfig cfg{};
+    cfg.enabled = true;
+    cfg.spoof_occlusion = true;
+    cfg.skip_raytrace = true;
+    cfg.log_stats = false;
+    ctrl.configure(cfg);
+
+    ctrl.on_create_shader_module(dev, m_vs_uav, vs_uav.data(), vs_uav.bytes());
+    ctrl.on_create_shader_module(dev, m_fs_pure, fs_pure.data(), fs_pure.bytes());
+    ctrl.on_create_shader_module(dev, m_task_pure, task_pure.data(), task_pure.bytes());
+    ctrl.on_create_shader_module(dev, m_mesh_uav, mesh_uav.data(), mesh_uav.bytes());
+
+    VkPipelineShaderStageCreateInfo st_vs_fs[2]{};
+    st_vs_fs[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_vs_fs[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st_vs_fs[0].module = m_vs_uav;
+    st_vs_fs[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_vs_fs[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st_vs_fs[1].module = m_fs_pure;
+    VkGraphicsPipelineCreateInfo gp1{};
+    gp1.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp1.stageCount = 2u;
+    gp1.pStages = st_vs_fs;
+    ctrl.on_create_graphics_pipeline(dev, p_vs_uav, &gp1);
+    CHECK(ctrl.pipeline_keep_live(dev, p_vs_uav));
+
+    VkPipelineShaderStageCreateInfo st_tm[3]{};
+    st_tm[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_tm[0].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+    st_tm[0].module = m_task_pure;
+    st_tm[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_tm[1].stage = VK_SHADER_STAGE_MESH_BIT_EXT;
+    st_tm[1].module = m_mesh_uav;
+    st_tm[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st_tm[2].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st_tm[2].module = m_fs_pure;
+    VkGraphicsPipelineCreateInfo gp2{};
+    gp2.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp2.stageCount = 3u;
+    gp2.pStages = st_tm;
+    ctrl.on_create_graphics_pipeline(dev, p_mesh_uav, &gp2);
+    CHECK(ctrl.pipeline_keep_live(dev, p_mesh_uav));
+
+    VkPipelineShaderStageCreateInfo st_tf[2] = {st_tm[0], st_tm[2]};
+    VkGraphicsPipelineCreateInfo gp3{};
+    gp3.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp3.stageCount = 2u;
+    gp3.pStages = st_tf;
+    ctrl.on_create_graphics_pipeline(dev, p_task_pure, &gp3);
+    CHECK_FALSE(ctrl.pipeline_keep_live(dev, p_task_pure));
+
+    // 7. ONE_TIME_SUBMIT secondary CB vs reusable secondary/primary CBs
+    CHECK_FALSE(skip_render_cb_is_reusable(/*is_secondary=*/false, 0u));
+    CHECK_FALSE(skip_render_cb_is_reusable(/*is_secondary=*/false, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+    CHECK(skip_render_cb_is_reusable(/*is_secondary=*/false, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+    CHECK_FALSE(skip_render_cb_is_reusable(/*is_secondary=*/true, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+    CHECK(skip_render_cb_is_reusable(/*is_secondary=*/true, 0u));
+    CHECK(skip_render_cb_is_reusable(/*is_secondary=*/true, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+    CHECK(skip_render_cb_is_reusable(
+        /*is_secondary=*/true,
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+
+    ctrl.on_recording_start();
+    // ONE_TIME_SUBMIT secondary CB drops pure draws!
+    CHECK(ctrl.should_drop_draw(
+        skip_render_cb_is_reusable(true, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        ctrl.pipeline_keep_live(dev, p_task_pure), 0u));
+    // Reusable secondary CB (no ONE_TIME_SUBMIT) keeps draws live!
+    CHECK_FALSE(ctrl.should_drop_draw(
+        skip_render_cb_is_reusable(true, 0u),
+        ctrl.pipeline_keep_live(dev, p_task_pure), 0u));
+    // ONE_TIME_SUBMIT secondary CB with VS/Mesh UAV keeps draws live!
+    CHECK_FALSE(ctrl.should_drop_draw(
+        skip_render_cb_is_reusable(true, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        ctrl.pipeline_keep_live(dev, p_vs_uav), 0u));
 }
