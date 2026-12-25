@@ -13208,3 +13208,114 @@ TEST_CASE("snapshot placed-heap VkImage: O(N log N) interval overlap dedup prese
     CHECK_EQ(kept[3], 301ull);
     CHECK_EQ(kept[4], 302ull);
 }
+
+TEST_CASE("vclock SMRAST_CPU_REMAP_RANGE: non-wineserver preserves physical getaffinity (libnvidia-glcore round-trip) & wineserver translates") {
+    const long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc < 4) return;
+    // Choose a disjoint physical slice strictly above 0..1 (e.g. 2-3)
+    const int p0 = (int)(nproc - 2);
+    const int p1 = (int)(nproc - 1);
+    char range_buf[64];
+    snprintf(range_buf, sizeof(range_buf), "%d-%d", p0, p1);
+
+    char tmpdir[] = "/tmp/smrast_ut_cpuremap_XXXXXX";
+    REQUIRE(mkdtemp(tmpdir) != nullptr);
+    std::string src_c = std::string(tmpdir) + "/probe.c";
+    std::string bin_game = std::string(tmpdir) + "/game_proc";
+    std::string bin_ws = std::string(tmpdir) + "/wineserver";
+
+    FILE* f = fopen(src_c.c_str(), "w");
+    REQUIRE(f != nullptr);
+    fputs(R"(
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int read_raw_mask(cpu_set_t* out) {
+    CPU_ZERO(out);
+    long r = syscall(SYS_sched_getaffinity, 0, sizeof(*out), out);
+    return r >= 0 ? 0 : -1;
+}
+
+int main(int argc, char** argv) {
+    int expect_ws = (argc > 1 && strcmp(argv[1], "ws") == 0);
+    int p0 = atoi(argv[2]), p1 = atoi(argv[3]);
+
+    // 1. Check sched_getaffinity() return value
+    cpu_set_t got;
+    CPU_ZERO(&got);
+    if (sched_getaffinity(0, sizeof(got), &got) != 0) return 10;
+    if (expect_ws) {
+        if (!CPU_ISSET(0, &got) || !CPU_ISSET(1, &got) || CPU_ISSET(p0, &got)) return 11;
+    } else {
+        if (!CPU_ISSET(p0, &got) || !CPU_ISSET(p1, &got) || CPU_ISSET(0, &got)) return 12;
+        // 2. Simulate libnvidia-glcore: dlopen(libpthread.so.0) + dlvsym(pthread_setaffinity_np, GLIBC_2.3.4)
+        //    passing the mask just returned by sched_getaffinity() — MUST stay on [p0, p1], NEVER leak to 0..1!
+        void* h = dlopen("libpthread.so.0", RTLD_LAZY);
+        if (!h) return 13;
+        typedef int (*PfnSet)(pthread_t, size_t, const cpu_set_t*);
+        PfnSet raw_set = (PfnSet)dlvsym(h, "pthread_setaffinity_np", "GLIBC_2.3.4");
+        if (!raw_set) raw_set = (PfnSet)dlsym(h, "pthread_setaffinity_np");
+        if (!raw_set) return 14;
+        if (raw_set(pthread_self(), sizeof(got), &got) != 0) return 15;
+        cpu_set_t raw;
+        if (read_raw_mask(&raw) != 0) return 16;
+        if (!CPU_ISSET(p0, &raw) || !CPU_ISSET(p1, &raw) || CPU_ISSET(0, &raw)) return 17;
+    }
+
+    // 3. Logical sched_setaffinity({0}) must remap to {p0} in BOTH game & wineserver
+    cpu_set_t log0;
+    CPU_ZERO(&log0);
+    CPU_SET(0, &log0);
+    if (sched_setaffinity(0, sizeof(log0), &log0) != 0) return 18;
+    cpu_set_t raw2;
+    if (read_raw_mask(&raw2) != 0) return 19;
+    if (!CPU_ISSET(p0, &raw2) || CPU_ISSET(0, &raw2) || CPU_ISSET(p1, &raw2)) return 20;
+
+    // 4. pthread_attr_setaffinity_np({1}) must remap to {p1}
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    cpu_set_t log1;
+    CPU_ZERO(&log1);
+    CPU_SET(1, &log1);
+    if (pthread_attr_setaffinity_np(&attr, sizeof(log1), &log1) != 0) return 21;
+    cpu_set_t attr_got;
+    CPU_ZERO(&attr_got);
+    if (pthread_attr_getaffinity_np(&attr, sizeof(attr_got), &attr_got) != 0) return 22;
+    if (expect_ws) {
+        if (!CPU_ISSET(1, &attr_got) || CPU_ISSET(p1, &attr_got)) return 23;
+    } else {
+        if (!CPU_ISSET(p1, &attr_got) || CPU_ISSET(1, &attr_got)) return 24;
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
+}
+)", f);
+    fclose(f);
+
+    std::string cmd_cc = "gcc -O2 " + src_c + " -o " + bin_game + " -ldl -lpthread && cp " + bin_game + " " + bin_ws;
+    REQUIRE(system(cmd_cc.c_str()) == 0);
+
+    char cwd_buf[1024]{};
+    REQUIRE(getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr);
+    std::string lib_abs = std::string(cwd_buf) + "/build/libsmrast_vclock.so";
+    std::string cmd_game = "LD_PRELOAD=" + lib_abs + " SMRAST_CPU_REMAP_RANGE=" + range_buf +
+                           " " + bin_game + " game " + std::to_string(p0) + " " + std::to_string(p1);
+    int rc_game = system(cmd_game.c_str());
+    CHECK_EQ(WIFEXITED(rc_game) ? WEXITSTATUS(rc_game) : -1, 0);
+
+    std::string cmd_ws = "LD_PRELOAD=" + lib_abs + " SMRAST_CPU_REMAP_RANGE=" + range_buf +
+                         " " + bin_ws + " ws " + std::to_string(p0) + " " + std::to_string(p1);
+    int rc_ws = system(cmd_ws.c_str());
+    CHECK_EQ(WIFEXITED(rc_ws) ? WEXITSTATUS(rc_ws) : -1, 0);
+
+    std::string rm_cmd = "rm -rf " + std::string(tmpdir);
+    int rc_rm = system(rm_cmd.c_str());
+    CHECK_EQ(rc_rm, 0);
+}

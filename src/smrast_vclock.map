@@ -15,16 +15,20 @@ GLIBC_2.3.4 {
         sched_getaffinity;
         pthread_setaffinity_np;
         pthread_getaffinity_np;
+        pthread_attr_setaffinity_np;
+        pthread_attr_getaffinity_np;
 };
 
 GLIBC_2.32 {
     global:
         pthread_getaffinity_np;
+        pthread_attr_setaffinity_np;
 };
 
 GLIBC_2.34 {
     global:
         pthread_setaffinity_np;
+        pthread_attr_getaffinity_np;
 };
 
 PULSE_0 {

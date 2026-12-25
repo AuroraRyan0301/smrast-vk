@@ -70,17 +70,22 @@ using PfnSchedSetAffinity = int(*)(pid_t, size_t, const cpu_set_t*);
 using PfnSchedGetAffinity = int(*)(pid_t, size_t, cpu_set_t*);
 using PfnPthreadSetAffinity = int(*)(pthread_t, size_t, const cpu_set_t*);
 using PfnPthreadGetAffinity = int(*)(pthread_t, size_t, cpu_set_t*);
+using PfnPthreadAttrSetAffinity = int(*)(pthread_attr_t*, size_t, const cpu_set_t*);
+using PfnPthreadAttrGetAffinity = int(*)(const pthread_attr_t*, size_t, cpu_set_t*);
 
 static PfnSchedSetAffinity g_real_sched_setaffinity = nullptr;
 static PfnSchedGetAffinity g_real_sched_getaffinity = nullptr;
 static PfnPthreadSetAffinity g_real_pthread_setaffinity_np = nullptr;
 static PfnPthreadGetAffinity g_real_pthread_getaffinity_np = nullptr;
+static PfnPthreadAttrSetAffinity g_real_pthread_attr_setaffinity_np = nullptr;
+static PfnPthreadAttrGetAffinity g_real_pthread_attr_getaffinity_np = nullptr;
 
 static constexpr size_t kMaxRemapCpus = 4096u;
 // Pure trivial zero-initialized BSS state: immune to C++ static initialization order
 // relative to __attribute__((constructor)) and safe during early LD_PRELOAD & process exit!
 struct CpuRemapState {
     bool active;
+    bool translate_get; // True ONLY in wineserver (64-bit affinity_t); false in game/native procs so libnvidia-glcore sees real physical CPUs!
     size_t n_phys;
     uint32_t max_phys;
     size_t phys_set_cpus;
@@ -171,6 +176,16 @@ static void resolve_real_affinity_fns() noexcept {
         if (!p) p = dlvsym(RTLD_NEXT, "pthread_getaffinity_np", "GLIBC_2.3.4");
         g_real_pthread_getaffinity_np = (PfnPthreadGetAffinity)(p ? p : dlsym(RTLD_NEXT, "pthread_getaffinity_np"));
     }
+    if (!g_real_pthread_attr_setaffinity_np) {
+        void* p = dlvsym(RTLD_NEXT, "pthread_attr_setaffinity_np", "GLIBC_2.32");
+        if (!p) p = dlvsym(RTLD_NEXT, "pthread_attr_setaffinity_np", "GLIBC_2.3.4");
+        g_real_pthread_attr_setaffinity_np = (PfnPthreadAttrSetAffinity)(p ? p : dlsym(RTLD_NEXT, "pthread_attr_setaffinity_np"));
+    }
+    if (!g_real_pthread_attr_getaffinity_np) {
+        void* p = dlvsym(RTLD_NEXT, "pthread_attr_getaffinity_np", "GLIBC_2.34");
+        if (!p) p = dlvsym(RTLD_NEXT, "pthread_attr_getaffinity_np", "GLIBC_2.3.4");
+        g_real_pthread_attr_getaffinity_np = (PfnPthreadAttrGetAffinity)(p ? p : dlsym(RTLD_NEXT, "pthread_attr_getaffinity_np"));
+    }
 }
 
 struct ScopedCpuSet {
@@ -201,6 +216,7 @@ struct ScopedCpuSet {
 static void cpu_remap_do_init() noexcept {
     resolve_real_affinity_fns();
     g_cpu_remap.active = false;
+    g_cpu_remap.translate_get = false;
     g_cpu_remap.n_phys = 0u;
     g_cpu_remap.max_phys = 0u;
     g_cpu_remap.phys_set_cpus = CPU_SETSIZE;
@@ -220,6 +236,21 @@ static void cpu_remap_do_init() noexcept {
     size_t need_cpus = ((size_t)g_cpu_remap.max_phys + 64u) & ~size_t(63u);
     g_cpu_remap.phys_set_cpus = std::max<size_t>(1024u, need_cpus);
     g_cpu_remap.phys_set_bytes = CPU_ALLOC_SIZE(g_cpu_remap.phys_set_cpus);
+    {
+        char exe_buf[512]{};
+        ssize_t nexe = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (nexe > 0) {
+            exe_buf[nexe] = '\0';
+            const char* slash = strrchr(exe_buf, '/');
+            const char* base = slash ? (slash + 1) : exe_buf;
+            // ONLY wineserver packs sched_getaffinity into a 64-bit Win32 affinity_t (bits 0..63).
+            // Native Linux drivers inside the game process (especially libnvidia-glcore.so) read
+            // sched_getaffinity() and pass the result directly into dlvsym(libpthread, "pthread_setaffinity_np")
+            // bypassing LD_PRELOAD; returning logical 0..N-1 to libnvidia-glcore pins GameThread/workers
+            // onto physical CPUs 0..N-1 instead of phys_cpus! Returning real phys_cpus keeps them 100% isolated.
+            g_cpu_remap.translate_get = (strcmp(base, "wineserver") == 0);
+        }
+    }
     g_cpu_remap.active = true;
 
     // Pin process/thread onto phys_cpus immediately so even threads spawned before
@@ -312,7 +343,7 @@ static int cpu_remap_pthread_getaffinity_impl(
     pthread_t thread, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
     cpu_remap_init_once();
     if (!g_real_pthread_getaffinity_np) return ENOSYS;
-    if (g_cpu_remap.active && cpuset && cpusetsize > 0u) {
+    if (g_cpu_remap.active && g_cpu_remap.translate_get && cpuset && cpusetsize > 0u) {
         ScopedCpuSet phys(g_cpu_remap.phys_set_cpus);
         if (phys.ptr) {
             int r = g_real_pthread_getaffinity_np(thread, phys.bytes, phys.ptr);
@@ -322,6 +353,35 @@ static int cpu_remap_pthread_getaffinity_impl(
         }
     }
     return g_real_pthread_getaffinity_np(thread, cpusetsize, cpuset);
+}
+
+static int cpu_remap_pthread_attr_setaffinity_impl(
+    pthread_attr_t* attr, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    cpu_remap_init_once();
+    if (!g_real_pthread_attr_setaffinity_np) return ENOSYS;
+    if (g_cpu_remap.active && cpuset && cpusetsize > 0u) {
+        ScopedCpuSet mapped(g_cpu_remap.phys_set_cpus);
+        if (mapped.ptr && cpu_remap_translate_set_mask(cpusetsize, cpuset, mapped.bytes, mapped.ptr)) {
+            return g_real_pthread_attr_setaffinity_np(attr, mapped.bytes, mapped.ptr);
+        }
+    }
+    return g_real_pthread_attr_setaffinity_np(attr, cpusetsize, cpuset);
+}
+
+static int cpu_remap_pthread_attr_getaffinity_impl(
+    const pthread_attr_t* attr, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    cpu_remap_init_once();
+    if (!g_real_pthread_attr_getaffinity_np) return ENOSYS;
+    if (g_cpu_remap.active && g_cpu_remap.translate_get && cpuset && cpusetsize > 0u) {
+        ScopedCpuSet phys(g_cpu_remap.phys_set_cpus);
+        if (phys.ptr) {
+            int r = g_real_pthread_attr_getaffinity_np(attr, phys.bytes, phys.ptr);
+            if (r != 0) return r;
+            cpu_remap_translate_get_mask(phys.bytes, phys.ptr, cpusetsize, cpuset);
+            return 0;
+        }
+    }
+    return g_real_pthread_attr_getaffinity_np(attr, cpusetsize, cpuset);
 }
 
 static inline uint64_t real_mono_ns() {
@@ -1307,7 +1367,7 @@ int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t* mask) noexc
 
 int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t* mask) noexcept {
     cpu_remap_init_once();
-    if (g_cpu_remap.active && mask && cpusetsize > 0u) {
+    if (g_cpu_remap.active && g_cpu_remap.translate_get && mask && cpusetsize > 0u) {
         ScopedCpuSet phys(g_cpu_remap.phys_set_cpus);
         if (phys.ptr) {
             int r = call_real_sched_getaffinity(pid, phys.bytes, phys.ptr);
@@ -1342,6 +1402,30 @@ int smrast_pthread_getaffinity_np_232(pthread_t thread, size_t cpusetsize, cpu_s
     return cpu_remap_pthread_getaffinity_impl(thread, cpusetsize, cpuset);
 }
 __asm__(".symver smrast_pthread_getaffinity_np_232, pthread_getaffinity_np@@GLIBC_2.32");
+
+__attribute__((visibility("default")))
+int smrast_pthread_attr_setaffinity_np_234(pthread_attr_t* attr, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_attr_setaffinity_impl(attr, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_attr_setaffinity_np_234, pthread_attr_setaffinity_np@GLIBC_2.3.4");
+
+__attribute__((visibility("default")))
+int smrast_pthread_attr_setaffinity_np_232(pthread_attr_t* attr, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_attr_setaffinity_impl(attr, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_attr_setaffinity_np_232, pthread_attr_setaffinity_np@@GLIBC_2.32");
+
+__attribute__((visibility("default")))
+int smrast_pthread_attr_getaffinity_np_234(const pthread_attr_t* attr, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_attr_getaffinity_impl(attr, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_attr_getaffinity_np_234, pthread_attr_getaffinity_np@GLIBC_2.3.4");
+
+__attribute__((visibility("default")))
+int smrast_pthread_attr_getaffinity_np_2340(const pthread_attr_t* attr, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_attr_getaffinity_impl(attr, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_attr_getaffinity_np_2340, pthread_attr_getaffinity_np@@GLIBC_2.34");
 
 // --- PulseAudio Playback Stream Interceptors (active ONLY when g_proc_enabled && g_audio_enabled) ---
 void* pa_stream_new(void* c, const char* name, const PaSampleSpec* ss, const void* map) {
