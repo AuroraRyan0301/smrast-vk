@@ -21,11 +21,18 @@
 
 namespace smrast::capture {
 
+enum class PipelineKeepReason : uint8_t {
+    Drop = 0u,
+    ShaderSideEffect = 1u,
+    DepthPrepass = 2u,
+};
+
 struct SkipRenderConfig {
     bool enabled = false;          // SMRAST_CALLLOG_SKIP_RENDER (default 0)
     uint64_t warmup_frames = 0u;   // SMRAST_CALLLOG_SKIP_RENDER_WARMUP (default 0)
     bool spoof_occlusion = false;  // SMRAST_CALLLOG_SPOOF_OCCLUSION (default 1 when enabled)
     bool skip_raytrace = false;    // SMRAST_CALLLOG_SKIP_RAYTRACE (default 1 when enabled)
+    bool keep_depth_only = false;  // SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH (default 1 when enabled)
     bool log_stats = false;        // SMRAST_CALLLOG_SKIP_RENDER_STATS (default 1 when enabled)
 };
 
@@ -33,12 +40,17 @@ struct SkipRenderStats {
     uint64_t draws_logged = 0u;
     uint64_t draws_dropped = 0u;
     uint64_t draws_kept_fs_sidefx = 0u;
+    uint64_t draws_kept_depth_prepass = 0u;
     uint64_t draws_kept_occlusion = 0u;
     uint64_t draws_kept_reusable = 0u;
     uint64_t rt_logged = 0u;
     uint64_t rt_dropped = 0u;
     uint64_t occ_queries_spoofed = 0u;
 };
+
+// Detect Depth-Only Prepass graphics pipelines (writing depth with zero color writes) so
+// UE4/UE5 HZB and FromSoft Hi-Z occlusion culling stay accurate under SMRAST_CALLLOG_SKIP_RENDER=1.
+bool skip_render_pipeline_is_depth_only(const VkGraphicsPipelineCreateInfo* ci) noexcept;
 
 // Parse SkipRenderConfig from process environment variables.
 SkipRenderConfig parse_skip_render_config_from_env();
@@ -119,6 +131,10 @@ public:
         return skip_raytrace_.load(std::memory_order_relaxed);
     }
 
+    bool keep_depth_only_enabled() const noexcept {
+        return keep_depth_only_.load(std::memory_order_relaxed);
+    }
+
     // Lifecycle transitions (driven by calllog_state / calllog_submit)
     void on_recording_start();
     void on_recording_stop(uint64_t frame_id);
@@ -139,6 +155,7 @@ public:
                                      const VkGraphicsPipelineCreateInfo* ci);
     void on_destroy_pipeline(VkDevice dev, VkPipeline pipe);
     bool pipeline_keep_live(VkDevice dev, VkPipeline pipe) const;
+    PipelineKeepReason pipeline_keep_reason(VkDevice dev, VkPipeline pipe) const;
 
     // Occlusion query pool tracking
     void on_create_query_pool(VkDevice dev, VkQueryPool qp, VkQueryType query_type);
@@ -149,6 +166,7 @@ public:
     bool should_spoof_occlusion_pool(VkDevice dev, VkQueryPool qp) const;
 
     // Lock-free per-draw & per-raytrace drop decisions (updates stats atomically)
+    bool should_drop_draw(bool is_reusable, PipelineKeepReason bound_gfx_keep_reason, uint32_t active_occ_queries);
     bool should_drop_draw(bool is_reusable, bool bound_gfx_keep_live, uint32_t active_occ_queries);
     bool should_drop_raytrace(bool is_reusable);
     void record_occ_spoofed(uint64_t count = 1u);
@@ -193,11 +211,12 @@ private:
     std::atomic<bool> active_{false};
     std::atomic<bool> spoof_occlusion_{false};
     std::atomic<bool> skip_raytrace_{false};
+    std::atomic<bool> keep_depth_only_{false};
     std::atomic<bool> log_stats_{false};
 
     mutable std::shared_mutex obj_mtx_;
     std::unordered_map<DevObjKey, bool, DevObjKeyHash> module_gfx_side_effects_;
-    std::unordered_map<DevObjKey, bool, DevObjKeyHash> pipeline_keep_live_;
+    std::unordered_map<DevObjKey, PipelineKeepReason, DevObjKeyHash> pipeline_keep_live_;
 
     mutable std::shared_mutex qp_mtx_;
     std::unordered_map<DevObjKey, QueryPoolInfo, DevObjKeyHash> query_pools_;
@@ -205,6 +224,7 @@ private:
     std::atomic<uint64_t> draws_logged_{0u};
     std::atomic<uint64_t> draws_dropped_{0u};
     std::atomic<uint64_t> draws_kept_fs_sidefx_{0u};
+    std::atomic<uint64_t> draws_kept_depth_prepass_{0u};
     std::atomic<uint64_t> draws_kept_occlusion_{0u};
     std::atomic<uint64_t> draws_kept_reusable_{0u};
     std::atomic<uint64_t> rt_logged_{0u};

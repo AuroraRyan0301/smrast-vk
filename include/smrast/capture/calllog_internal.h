@@ -451,6 +451,7 @@ struct MappedRegion {
     bool uffd_may_gpu_write = false; // true if STORAGE_BUFFER bound to slab (enables byte-selective writeback)
     uint32_t uffd_cold_streak = 0u;  // consecutive zero-dirty UFFD harvests before parking to 5ns shadowed WW
     std::vector<uint8_t> uffd_submit_shadow; // submit-thread owned shadow for byte-selective writeback (UFFD_WP)
+    std::vector<uint8_t> wb_initialized;     // per-page first-writeback tracker (0 = untouched/needs full-page wb when !may_gpu_write)
     // Adaptive Hot-Page WriteWatch state (owned exclusively under g_cl.mtx; never touched by SIGSEGV handler)
     uint8_t* ww_hot_shadow = nullptr;        // MAP_PRIVATE|MAP_ANONYMOUS demand-paged per-page snapshot shadow
     size_t ww_hot_shadow_len = 0;
@@ -599,6 +600,7 @@ struct CallLogState {
     uint64_t touched_scan_bytes = 0;
     uint32_t hv_img_count = 0;
     std::atomic<uint32_t> hv_img_count_atomic{0};
+    std::atomic<uint32_t> shadowed_slab_count{0};
     std::atomic<bool> ds_tracked_any{false};
     std::atomic<uint32_t> e_inflight_enq{0};
     std::atomic<uint32_t> w_inflight_enq{0};
@@ -1062,11 +1064,13 @@ inline bool pool_has_key(const CallLogState::PoolBlobKey& key) {
 // Cross-TU functions in dirty_backends.cpp
 bool ww_ensure_sig_installed();
 bool ww_hot_enabled_default();
+bool ww_shadow_enabled_for_mode_locked();
 int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi, bool force_armed = false, bool init_overflow = true);
 void ww_unregister_slab(int slot);
 void ww_release_shadow(MappedRegion& r, bool do_munmap);
 void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm);
 void flush_shadow_writebacks_idle_locked();
+void flush_shadow_writebacks_for_ranges_locked(uint32_t range_cnt, const VkMappedMemoryRange* ranges);
 bool vma_supports_softdirty(uintptr_t addr);
 bool uffd_wp_probe_init();
 void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap);

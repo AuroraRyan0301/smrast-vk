@@ -685,6 +685,8 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
 
     auto old_it = g_cl.mapped.find(mem);
     if (old_it != g_cl.mapped.end()) {
+        const bool old_shadowed = (old_it->second.host_ptr && old_it->second.real_ptr &&
+                                   old_it->second.host_ptr != old_it->second.real_ptr);
         if (old_it->second.ww_slot >= 0) {
             ww_unregister_slab(old_it->second.ww_slot);
             old_it->second.ww_slot = -1;
@@ -692,6 +694,9 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
         ww_release_shadow(old_it->second, true);
         if (old_it->second.track_mode == SlabTrackMode::UFFD_WP) {
             uffd_wp_unregister_slab(old_it->second, true);
+        }
+        if (old_shadowed && g_cl.shadowed_slab_count.load(std::memory_order_relaxed) > 0u) {
+            g_cl.shadowed_slab_count.fetch_sub(1u, std::memory_order_release);
         }
         if (old_it->second.track_mode == SlabTrackMode::TOUCHED_RANGE && g_cl.touched_slabs_active > 0) {
             g_cl.touched_slabs_active--;
@@ -737,8 +742,9 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     const bool has_touched_deny = (bound_usage & kTouchedDenyUsage) != 0u;
     bool touched_bar1 = (g_cl.dirty_mode == DirtyMode::TOUCHED);
     if (const char* tb = getenv("SMRAST_CALLLOG_TOUCHED_BAR1"); tb && *tb) touched_bar1 = (atoi(tb) != 0);
-    bool ww_shadow_avail = (!is_cached && out_app_ptr != nullptr && size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
-    if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws && atoi(ws) == 0) ww_shadow_avail = false;
+    const bool ww_shadow_en_mode = ww_shadow_enabled_for_mode_locked();
+    bool ww_shadow_avail = (ww_shadow_en_mode && !is_cached && out_app_ptr != nullptr &&
+                            size >= 65536u && size <= 1024ull * 1024ull * 1024ull);
     // In AUTO mode without UFFD_WP: uncached WC BAR1 uses DDR5 ww_shadow + VecWB (eliminating 237 MB/s PCIe reads),
     // while HOST_CACHED and small non-BDA slabs use zero-SIGSEGV TOUCHED_RANGE (unless TOUCHED_BAR1=1 or DIRTY_MODE=touched).
     const bool defer_bar1_to_ww_shadow = (g_cl.dirty_mode == DirtyMode::AUTO) && ww_shadow_avail && !touched_bar1;
@@ -753,8 +759,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
         void* sh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (sh != MAP_FAILED) {
             // Preserve existing contents (if remapped) AND fault-in PTEs before arming WP
-            if (is_device_local) cl_copy_wc_streaming(reinterpret_cast<uint8_t*>(sh), reinterpret_cast<const uint8_t*>(host_ptr), (size_t)size);
-            else std::memcpy(sh, host_ptr, (size_t)size);
+            cl_snapshot_copy(reinterpret_cast<uint8_t*>(sh), reinterpret_cast<const uint8_t*>(host_ptr), (size_t)size, is_wc_mem);
             struct uffdio_register reg{};
             reg.range.start = (uint64_t)(uintptr_t)sh;
             reg.range.len = (uint64_t)aligned_sz;
@@ -776,8 +781,10 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                     r.uffd_submit_shadow.assign(reinterpret_cast<const uint8_t*>(sh),
                                                 reinterpret_cast<const uint8_t*>(sh) + (size_t)size);
                 }
+                r.wb_initialized.assign(aligned_sz >> pg_geom.shift, 0u);
                 *out_app_ptr = sh;
                 g_cl.uffd_slabs_created++;
+                g_cl.shadowed_slab_count.fetch_add(1u, std::memory_order_release);
             } else {
                 struct uffdio_range urg{(uint64_t)(uintptr_t)sh, (uint64_t)aligned_sz};
                 ioctl(g_cl.uffd_fd, UFFDIO_UNREGISTER, &urg);
@@ -815,15 +822,13 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     } else if (r.track_mode == SlabTrackMode::MEMCMP && (want_ww || (want_sd && !sd_vma_ok))) {
         // Anonymous cached-RAM shadow for uncached WC (!is_cached) non-GPU-write slabs under WRITEWATCH:
         // eliminates slow PCIe BAR1 / WC readbacks AND avoids mprotect on NVIDIA VM_PFNMAP VMAs!
-        bool ww_shadow_en = true;
-        if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws) ww_shadow_en = (atoi(ws) != 0);
-        const bool want_ww_shadow = ww_shadow_en && !is_cached && out_app_ptr != nullptr &&
+        const bool want_ww_shadow = ww_shadow_en_mode && !is_cached && out_app_ptr != nullptr &&
                                     size >= 65536u && size <= 1024ull * 1024ull * 1024ull;
         if (want_ww_shadow) {
             size_t aligned_sz = ((size_t)size + pg_geom.mask) & ~pg_geom.mask;
             void* sh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (sh != MAP_FAILED) {
-                cl_copy_wc_streaming(reinterpret_cast<uint8_t*>(sh), reinterpret_cast<const uint8_t*>(host_ptr), (size_t)size);
+                cl_snapshot_copy(reinterpret_cast<uint8_t*>(sh), reinterpret_cast<const uint8_t*>(host_ptr), (size_t)size, is_wc_mem);
                 void* hsh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 uintptr_t sh_lo = (uintptr_t)sh;
                 uintptr_t sh_hi = sh_lo + aligned_sz;
@@ -841,6 +846,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                     r.head_unaligned = 0u;
                     r.tail_off = aligned_sz;
                     r.tail_unaligned = 0u;
+                    r.wb_initialized.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
                     if (hsh != MAP_FAILED) {
                         std::memcpy(hsh, sh, (size_t)size);
                         r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
@@ -848,6 +854,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                         r.ww_hot_ttl.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
                     }
                     *out_app_ptr = sh;
+                    g_cl.shadowed_slab_count.fetch_add(1u, std::memory_order_release);
                 } else {
                     if (hsh != MAP_FAILED) munmap(hsh, aligned_sz);
                     munmap(sh, aligned_sz);
@@ -869,6 +876,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
                 if (ww_hot_en && hlen > 0u) {
                     void* hsh = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                     if (hsh != MAP_FAILED) {
+                        cl_snapshot_copy(reinterpret_cast<uint8_t*>(hsh), reinterpret_cast<const uint8_t*>(p_lo), hlen, r.is_device_local);
                         r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
                         r.ww_hot_shadow_len = hlen;
                         r.ww_hot_ttl.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
@@ -913,6 +921,8 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
         } else if (it->second.host_ptr && it->second.real_ptr && it->second.host_ptr != it->second.real_ptr) {
             flush_single_shadow_writeback_locked(it->second, /*rearm=*/false);
         }
+        const bool was_shadowed = (it->second.host_ptr && it->second.real_ptr &&
+                                   it->second.host_ptr != it->second.real_ptr);
         if (it->second.ww_slot >= 0) {
             ww_unregister_slab(it->second.ww_slot);
             it->second.ww_slot = -1;
@@ -920,6 +930,9 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
         ww_release_shadow(it->second, true);
         if (it->second.track_mode == SlabTrackMode::UFFD_WP) {
             uffd_wp_unregister_slab(it->second, true);
+        }
+        if (was_shadowed && g_cl.shadowed_slab_count.load(std::memory_order_relaxed) > 0u) {
+            g_cl.shadowed_slab_count.fetch_sub(1u, std::memory_order_release);
         }
         if (it->second.track_mode == SlabTrackMode::TOUCHED_RANGE && g_cl.touched_slabs_active > 0) {
             g_cl.touched_slabs_active--;

@@ -138,6 +138,16 @@ struct MidSnapMappedView {
     VkDeviceSize size = 0ull;
 };
 
+// Validate vkCmdWriteAccelerationStructuresPropertiesKHR(SERIALIZATION_SIZE_KHR) output.
+// Unbuilt AS handles or aliased D3D12/vkd3d-proton placed-heap AS buffers overwritten by
+// non-AS data can return 0 or multi-exabyte garbage (e.g. 0x99f3376900000022 in Silent Hill 2).
+inline bool mid_snap_as_serialization_size_valid(bool built, uint64_t as_size, uint64_t ser_size) noexcept {
+    if (!built || ser_size == 0ull) return false;
+    const uint64_t scaled = (as_size <= (UINT64_MAX / 4ull)) ? (as_size * 4ull) : UINT64_MAX;
+    const uint64_t max_allowed = (scaled > (512ull << 20)) ? scaled : (512ull << 20);
+    return ser_size <= max_allowed;
+}
+
 class MidSessionTracker {
 public:
     void set_active_device(const MidSnapDeviceCtx& ctx);

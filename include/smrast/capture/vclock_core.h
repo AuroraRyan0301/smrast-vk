@@ -13,7 +13,7 @@ struct VClockConfig {
     uint32_t vfps = 0u;
     uint64_t lock_start_frame = 1ull;
     uint64_t stall_unlock_ns = 3000ull * 1000000ull;    // SMRAST_VCLOCK_STALL_MS (default 3000 ms)
-    uint64_t spin_unblock_ns = 50ull * 1000000ull;      // SMRAST_VCLOCK_SPIN_UNBLOCK_MS (default 50 ms; 0 = off)
+    uint64_t spin_unblock_ns = 2ull * 1000000ull;       // SMRAST_VCLOCK_SPIN_UNBLOCK_MS (default 2 ms; 0 = off)
     uint32_t spin_qpc_thresh = 8192u;                   // SMRAST_VCLOCK_SPIN_QPC_THRESH (per-thread calls/frame; 0 = off)
     uint64_t spin_step_ns    = 100000ull;               // SMRAST_VCLOCK_SPIN_STEP_US * 1000 (default 100 us per 64 spin calls)
 };
@@ -31,6 +31,29 @@ public:
 
     bool is_locked() const noexcept {
         return atomic_locked_.load(std::memory_order_acquire);
+    }
+
+    bool is_snapshot_paused() const noexcept {
+        return snapshot_paused_.load(std::memory_order_acquire);
+    }
+
+    // Pause spin-unblock & stall-unlock accumulation during mid-session snapshot export (2-5s),
+    // and reset real-clock anchor on unpause so the first post-snapshot frame starts with 0 stall time.
+    template <typename RealNowFn>
+    void set_snapshot_paused(bool paused, RealNowFn&& real_now_ns) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (paused) {
+            snapshot_paused_.store(true, std::memory_order_release);
+        } else {
+            const uint64_t rnow = real_now_ns();
+            last_present_real_ = rnow;
+            last_real_ns_ = rnow;
+            atomic_last_present_real_.store(rnow, std::memory_order_release);
+            // Advance frame_seq by 2 (even -> odd -> even) so per-thread tl_burst resets cleanly.
+            atomic_frame_seq_.fetch_add(1ull, std::memory_order_acq_rel);
+            atomic_frame_seq_.fetch_add(1ull, std::memory_order_release);
+            snapshot_paused_.store(false, std::memory_order_release);
+        }
     }
 
     uint64_t locked_frame() const noexcept { return locked_frame_.load(std::memory_order_relaxed); }
@@ -70,10 +93,11 @@ public:
                 tl_seq = seq1;
                 tl_burst = 0u;
             }
-            const uint32_t burst = ++tl_burst;
+            const bool snap_paused = snapshot_paused_.load(std::memory_order_acquire);
+            const uint32_t burst = snap_paused ? 0u : ++tl_burst;
 
             // 1. Tight-spin detector: >spin_qpc_thresh QPC calls on one thread in one frame without Present
-            if (cfg_.spin_qpc_thresh > 0u && burst >= cfg_.spin_qpc_thresh && ((burst & 63u) == 0u)) {
+            if (!snap_paused && cfg_.spin_qpc_thresh > 0u && burst >= cfg_.spin_qpc_thresh && ((burst & 63u) == 0u)) {
                 if (burst == cfg_.spin_qpc_thresh) {
                     spin_unblock_count_.fetch_add(1ull, std::memory_order_relaxed);
                 }
@@ -91,7 +115,7 @@ public:
             //    - Sleep/yield polling loops (`while (QPC() < deadline) Sleep(1);`) via spin_unblock_ns
             //    - Long loading screens / shader compiles via stall_unlock_ns
             bool stall_trip = false;
-            if ((intra & 31u) == 0u) {
+            if (!snap_paused && (intra & 31u) == 0u) {
                 const uint64_t rnow = real_now_ns();
                 const uint64_t lp = atomic_last_present_real_.load(std::memory_order_acquire);
                 if (lp > 0ull && rnow > lp) {
@@ -290,8 +314,9 @@ private:
         if (is_rt) rt_intercepts_locked_++;
         else qpc_intercepts_locked_++;
 
+        const bool snap_paused = snapshot_paused_.load(std::memory_order_acquire);
         if (locked_) {
-            if (rnow > last_present_real_ && (rnow - last_present_real_) > cfg_.stall_unlock_ns) {
+            if (!snap_paused && rnow > last_present_real_ && (rnow - last_present_real_) > cfg_.stall_unlock_ns) {
                 atomic_frame_seq_.fetch_add(1ull, std::memory_order_acq_rel);
                 const uint64_t hi = current_locked_hi_locked();
                 if (hi > last_vns_) last_vns_ = hi;
@@ -314,8 +339,8 @@ private:
                 return is_rt ? static_cast<uint64_t>(static_cast<int64_t>(v) + rt_offset_ns_) : v;
             }
         }
-        // FREE state: advance smoothly from last_vns_ by real delta
-        const uint64_t dt = (rnow > last_real_ns_) ? (rnow - last_real_ns_) : 0ull;
+        // FREE state: advance smoothly from last_vns_ by real delta (frozen while snapshot_paused)
+        const uint64_t dt = (!snap_paused && rnow > last_real_ns_) ? (rnow - last_real_ns_) : 0ull;
         last_real_ns_ = rnow;
         last_vns_ += dt;
         const uint64_t v = advance_watermark(last_vns_);
@@ -345,6 +370,7 @@ private:
     uint64_t rt_intercepts_locked_ = 0ull;
 
     std::atomic<bool> atomic_locked_{false};
+    std::atomic<bool> snapshot_paused_{false};
     std::atomic<uint64_t> atomic_frame_seq_{0ull}; // even = stable, odd = Present/disarm updating
     std::atomic<uint64_t> atomic_cur_vns_{0ull};
     std::atomic<uint64_t> atomic_spin_bonus_ns_{0ull};

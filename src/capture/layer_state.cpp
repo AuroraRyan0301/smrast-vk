@@ -28,6 +28,8 @@ static void live_writer_thread_fn(DevData* dd) {
     for (;;) {
         uint32_t sidx = 0u;
         VkFence fence = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        bool coherent = true;
         const uint8_t* ptr = nullptr;
         uint32_t w = 0u, h = 0u;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
@@ -40,6 +42,8 @@ static void live_writer_thread_fn(DevData* dd) {
             dd->live_write_q.pop_front();
             auto& sl = dd->live_slots[sidx];
             fence = sl.fence;
+            mem = sl.mem;
+            coherent = sl.coherent;
             ptr = sl.ptr;
             w = sl.w;
             h = sl.h;
@@ -50,6 +54,10 @@ static void live_writer_thread_fn(DevData* dd) {
         if (fence && ptr && w > 0u && h > 0u) {
             wr = dd->WaitForFences(dd->device, 1u, &fence, VK_TRUE, 5000000000ULL);
             if (wr == VK_SUCCESS) {
+                if (!coherent && mem && dd->InvalidateMappedMemoryRanges) {
+                    VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mem, 0u, VK_WHOLE_SIZE};
+                    (void)dd->InvalidateMappedMemoryRanges(dd->device, 1u, &mr);
+                }
                 smrast::capture::convert_live_pixels_to_rgb24(ptr, w, h, fmt, rgb_scratch);
                 smrast::capture::write_live_ppm_atomic(path, w, h, rgb_scratch.data());
             } else {
@@ -189,16 +197,30 @@ bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, ui
         if (dd->CreateBuffer(dd->device, &bci, nullptr, &sl.buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr{};
         dd->GetBufferMemoryRequirements(dd->device, sl.buf, &mr);
-        uint32_t mti = find_mem_type(dd->mem_props, mr.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if ((dd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
-            mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        constexpr VkMemoryPropertyFlags kWantCachedCoh =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        constexpr VkMemoryPropertyFlags kWantCoh =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr VkMemoryPropertyFlags kWantCached =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        uint32_t mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, kWantCachedCoh);
+        if ((dd->mem_props.memoryTypes[mti].propertyFlags & kWantCoh) != kWantCoh) {
+            mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, kWantCoh);
+        }
+        if ((dd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+            mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, kWantCached);
+        }
+        if ((dd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+            mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        }
+        if ((dd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) return false;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
         if (dd->AllocateMemory(dd->device, &mai, nullptr, &sl.mem) != VK_SUCCESS) return false;
         if (dd->BindBufferMemory(dd->device, sl.buf, sl.mem, 0) != VK_SUCCESS) return false;
         void* mp = nullptr;
-        if (dd->MapMemory(dd->device, sl.mem, 0, bytes, 0, &mp) != VK_SUCCESS || !mp) return false;
+        if (dd->MapMemory(dd->device, sl.mem, 0, VK_WHOLE_SIZE, 0, &mp) != VK_SUCCESS || !mp) return false;
         sl.ptr = reinterpret_cast<uint8_t*>(mp);
+        sl.coherent = (dd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
         sl.cap = bytes;
     }
 
@@ -216,13 +238,17 @@ bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, ui
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     reg.imageExtent = {w, h, 1};
     dd->CmdCopyImageToBuffer(sl.cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sl.buf, 1, &reg);
+    VkBufferMemoryBarrier buf_host_bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sl.buf, 0u, VK_WHOLE_SIZE};
     VkImageMemoryBarrier to_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    dd->CmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                           0, 0, nullptr, 0, nullptr, 1, &to_pres);
+    dd->CmdPipelineBarrier(sl.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                           0, 0, nullptr, 1, &buf_host_bar, 1, &to_pres);
     dd->EndCommandBuffer(sl.cb);
     dd->ResetFences(dd->device, 1u, &sl.fence);
 

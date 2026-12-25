@@ -234,7 +234,7 @@ static void tsc_sync_locked(uint64_t vns, bool entering_lock) {
 static bool g_proc_enabled = false;
 static uint32_t g_vfps = 0;
 static uint64_t g_lock_start_frame = 1;
-static uint64_t g_spin_unblock_ns = 50ULL * 1000000ULL;
+static uint64_t g_spin_unblock_ns = 2ULL * 1000000ULL;
 static uint32_t g_spin_qpc_thresh = 8192u;
 static uint64_t g_spin_step_ns = 100000ULL;
 static bool g_audio_enabled = false;
@@ -949,6 +949,11 @@ void smrast_vclock_set_armed(int armed) {
 
 int smrast_vclock_is_armed(void) {
     return (g_proc_enabled && g_armed) ? 1 : 0;
+}
+
+void smrast_vclock_set_snapshot_paused(int paused) {
+    if (!g_proc_enabled) return;
+    g_vcore.set_snapshot_paused(paused != 0, real_mono_ns);
 }
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {

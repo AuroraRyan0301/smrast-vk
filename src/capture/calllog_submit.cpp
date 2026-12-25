@@ -721,6 +721,8 @@ static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt
             mirror_gpu_buf_writes_locked(cb_keys, cb_cnt, g_cl.init_stream);
             g_cl.init_dirty = true;
             maybe_auto_flush_init_locked(false);
+        } else if (g_cl.shadowed_slab_count.load(std::memory_order_acquire) > 0u) {
+            flush_shadow_writebacks_idle_locked();
         }
         return;
     }
@@ -1079,6 +1081,25 @@ void sm_calllog_harvest_dirty(void* const* cb_keys, uint32_t cb_cnt) {
     harvest_dirty_locked(cb_keys, cb_cnt);
 }
 
+bool sm_calllog_has_shadowed_slabs() {
+    return g_cl.shadowed_slab_count.load(std::memory_order_acquire) > 0u;
+}
+
+void sm_calllog_flush_shadow_writebacks_idle() {
+    if (!g_sm_calllog_enabled || g_cl.shadowed_slab_count.load(std::memory_order_acquire) == 0u) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) {
+        flush_shadow_writebacks_idle_locked();
+    }
+}
+
+void sm_calllog_on_flush_mapped_memory_ranges(uint32_t range_cnt, const VkMappedMemoryRange* ranges) {
+    if (!g_sm_calllog_enabled || !ranges || range_cnt == 0u ||
+        g_cl.shadowed_slab_count.load(std::memory_order_acquire) == 0u) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    flush_shadow_writebacks_for_ranges_locked(range_cnt, ranges);
+}
+
 void sm_calllog_on_submit(void* const* cb_keys, uint32_t count) {
     if (!g_sm_calllog_enabled || !cb_keys || count == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
@@ -1219,6 +1240,19 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
     std::string snap_err;
     bool ok = false;
     {
+        struct VclockSnapshotPauseGuard {
+            using PfnSetPaused = void(*)(int);
+            PfnSetPaused fn = nullptr;
+            VclockSnapshotPauseGuard() {
+                fn = reinterpret_cast<PfnSetPaused>(dlsym(RTLD_DEFAULT, "smrast_vclock_set_snapshot_paused"));
+                if (fn) fn(1);
+            }
+            ~VclockSnapshotPauseGuard() {
+                if (fn) fn(0);
+            }
+            VclockSnapshotPauseGuard(const VclockSnapshotPauseGuard&) = delete;
+            VclockSnapshotPauseGuard& operator=(const VclockSnapshotPauseGuard&) = delete;
+        } vclock_snap_guard;
         smrast::capture::SkipRenderController::SnapshotGuard snap_guard(smrast::capture::skip_render());
         ok = g_cl.mid_snap_hook.on_take_snapshot(snap_path, &snap_err);
     }

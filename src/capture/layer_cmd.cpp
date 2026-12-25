@@ -13,7 +13,7 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBind
     rec->cmds.push_back(std::move(c));
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS &&
         __builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
-        rec->sr_bound_gfx_keep_live = smrast::capture::skip_render().pipeline_keep_live(dd->device, p);
+        rec->sr_bound_gfx_keep_reason = smrast::capture::skip_render().pipeline_keep_reason(dd->device, p);
     }
     REC_END()
     dd->CmdBindPipeline(cb, bp, p);
@@ -362,7 +362,7 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBindIndexBuffer2KHR(VkCommandBuffer cb, VkBuffe
 static inline bool sr_should_drop_draw_for_cb(const CbRec* rec) {
     auto& sr = smrast::capture::skip_render();
     if (__builtin_expect(!sr.is_active(), 1)) return false;
-    return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_live, rec->sr_active_occ_queries);
+    return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_reason, rec->sr_active_occ_queries);
 }
 
 VKAPI_ATTR void VKAPI_CALL hk_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {

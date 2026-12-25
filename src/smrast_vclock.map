@@ -36,4 +36,5 @@ SMVCLOCK_1 {
         smrast_vclock_on_present;
         smrast_vclock_set_armed;
         smrast_vclock_is_armed;
+        smrast_vclock_set_snapshot_paused;
 };

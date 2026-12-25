@@ -218,6 +218,7 @@ void sm_calllog_shutdown() {
                 uffd_wp_unregister_slab(kv.second, false);
             }
         }
+        g_cl.shadowed_slab_count.store(0u, std::memory_order_release);
         fprintf(stderr, "[SmCallLog] DirtyStats: uffd_slabs=%llu uffd_scans=%llu uffd_dirty_pages=%llu ww_faults=%llu touched_slabs=%llu touched_upgraded=%llu touched_submits=%llu touched_mb=%.2f\n",
                 (unsigned long long)g_cl.uffd_slabs_created, (unsigned long long)g_cl.uffd_scans,
                 (unsigned long long)g_cl.uffd_dirty_pages, (unsigned long long)total_ww_faults,
@@ -453,6 +454,8 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto mit = g_cl.mapped.find(mem);
     if (mit != g_cl.mapped.end()) {
+        const bool was_shadowed = (mit->second.host_ptr && mit->second.real_ptr &&
+                                   mit->second.host_ptr != mit->second.real_ptr);
         if (mit->second.ww_slot >= 0) {
             ww_unregister_slab(mit->second.ww_slot);
             mit->second.ww_slot = -1;
@@ -460,6 +463,9 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
         ww_release_shadow(mit->second, true);
         if (mit->second.track_mode == SlabTrackMode::UFFD_WP) {
             uffd_wp_unregister_slab(mit->second, true);
+        }
+        if (was_shadowed && g_cl.shadowed_slab_count.load(std::memory_order_relaxed) > 0u) {
+            g_cl.shadowed_slab_count.fetch_sub(1u, std::memory_order_release);
         }
         if (mit->second.track_mode == SlabTrackMode::TOUCHED_RANGE && g_cl.touched_slabs_active > 0) {
             g_cl.touched_slabs_active--;
@@ -705,6 +711,8 @@ bool upgrade_touched_slab_to_ww_locked(VkDeviceMemory mem) {
             if (ww_hot_enabled_default() && hlen > 0u) {
                 void* hsh = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 if (hsh != MAP_FAILED) {
+                    // Copy current live host_ptr bytes into ww_hot_shadow so memcmp never misses/corrupts dynamic writes!
+                    cl_snapshot_copy(reinterpret_cast<uint8_t*>(hsh), reinterpret_cast<const uint8_t*>(p_lo), hlen, r.is_device_local);
                     r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
                     r.ww_hot_shadow_len = hlen;
                     r.ww_hot_ttl.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
@@ -892,13 +900,28 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
                     auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
                     scan_single_mapped_locked(mem, mit->second, sink, /*is_unmap=*/false);
                     if (!g_cl.recording) g_cl.init_dirty = true;
+                } else {
+                    flush_single_shadow_writeback_locked(mit->second, /*rearm=*/true);
                 }
                 mit->second.uffd_may_gpu_write = true;
                 if (mit->second.uffd_submit_shadow.empty() && mit->second.size > 0 && mit->second.host_ptr) {
                     mit->second.uffd_submit_shadow.assign(mit->second.host_ptr, mit->second.host_ptr + (size_t)mit->second.size);
                 }
             } else {
+                if (g_cl.snapshot_mode && !g_cl.recording) {
+                    flush_single_shadow_writeback_locked(mit->second, /*rearm=*/true);
+                }
                 mit->second.uffd_may_gpu_write = true;
+                if (mit->second.track_mode == SlabTrackMode::WRITEWATCH && !mit->second.ww_hot_shadow &&
+                    mit->second.uffd_len > 0u && mit->second.host_ptr && mit->second.ww_slot >= 0) {
+                    void* hsh = mmap(nullptr, mit->second.uffd_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (hsh != MAP_FAILED) {
+                        std::memcpy(hsh, mit->second.host_ptr, (size_t)mit->second.size);
+                        mit->second.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
+                        mit->second.ww_hot_shadow_len = mit->second.uffd_len;
+                        mit->second.ww_hot_ttl.assign((size_t)g_ww_slabs[mit->second.ww_slot].num_pages, 0u);
+                    }
+                }
             }
         }
     }

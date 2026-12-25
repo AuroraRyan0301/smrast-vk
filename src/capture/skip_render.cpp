@@ -146,8 +146,83 @@ SkipRenderConfig parse_skip_render_config_from_env() {
     }
     cfg.spoof_occlusion = parse_bool_str(std::getenv("SMRAST_CALLLOG_SPOOF_OCCLUSION"), cfg.enabled);
     cfg.skip_raytrace   = parse_bool_str(std::getenv("SMRAST_CALLLOG_SKIP_RAYTRACE"), cfg.enabled);
+    cfg.keep_depth_only = parse_bool_str(std::getenv("SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH"), cfg.enabled);
     cfg.log_stats       = parse_bool_str(std::getenv("SMRAST_CALLLOG_SKIP_RENDER_STATS"), cfg.enabled);
     return cfg;
+}
+
+bool skip_render_pipeline_is_depth_only(const VkGraphicsPipelineCreateInfo* ci) noexcept {
+    if (!ci) return false;
+
+    bool dyn_depth_write = false;
+    bool dyn_raster_discard = false;
+    bool dyn_color_write = false;
+    if (ci->pDynamicState && ci->pDynamicState->pDynamicStates) {
+        for (uint32_t i = 0u; i < ci->pDynamicState->dynamicStateCount; ++i) {
+            const VkDynamicState ds = ci->pDynamicState->pDynamicStates[i];
+#ifdef VK_EXT_extended_dynamic_state
+            if (ds == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT) dyn_depth_write = true;
+#endif
+#ifdef VK_VERSION_1_3
+            if (ds == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE) dyn_depth_write = true;
+            if (ds == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) dyn_raster_discard = true;
+#endif
+#ifdef VK_EXT_extended_dynamic_state2
+            if (ds == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT) dyn_raster_discard = true;
+#endif
+#ifdef VK_EXT_color_write_enable
+            if (ds == VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT) dyn_color_write = true;
+#endif
+#ifdef VK_EXT_extended_dynamic_state3
+            if (ds == VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT) dyn_color_write = true;
+#endif
+        }
+    }
+
+    if (!dyn_raster_discard && ci->pRasterizationState &&
+        ci->pRasterizationState->rasterizerDiscardEnable == VK_TRUE) {
+        return false;
+    }
+
+    const bool writes_depth =
+        (ci->pDepthStencilState != nullptr && ci->pDepthStencilState->depthWriteEnable == VK_TRUE) ||
+        dyn_depth_write;
+    if (!writes_depth) return false;
+
+    // 1. Dynamic rendering (VK_KHR_dynamic_rendering / Vulkan 1.3)
+    const VkPipelineRenderingCreateInfo* ren_ci = nullptr;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext);
+         n != nullptr; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            ren_ci = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(n);
+            break;
+        }
+    }
+    if (ren_ci && ci->renderPass == VK_NULL_HANDLE) {
+        if (ren_ci->colorAttachmentCount == 0u) return true;
+        // If colorAttachmentCount > 0, still allow depth-only when all colorWriteMasks == 0.
+    }
+
+    // 2. Classic render pass (or dynamic rendering with color attachments masked off)
+    if (ci->pColorBlendState == nullptr) {
+        // Per Vulkan spec, pColorBlendState may be NULL for a classic render pass subpass
+        // with zero color attachments (or rasterizerDiscardEnable, already ruled out above).
+        return (ci->renderPass != VK_NULL_HANDLE);
+    }
+    if (ci->pColorBlendState->attachmentCount == 0u) {
+        return true;
+    }
+    if (!dyn_color_write && ci->pColorBlendState->pAttachments != nullptr) {
+        bool all_zero_mask = true;
+        for (uint32_t i = 0u; i < ci->pColorBlendState->attachmentCount; ++i) {
+            if (ci->pColorBlendState->pAttachments[i].colorWriteMask != 0u) {
+                all_zero_mask = false;
+                break;
+            }
+        }
+        if (all_zero_mask) return true;
+    }
+    return false;
 }
 
 bool spirv_module_has_gfx_side_effects(const uint32_t* code, size_t code_bytes) {
@@ -419,9 +494,9 @@ void SkipRenderController::init_from_env() {
     configure(cfg);
     if (cfg.enabled) {
         fprintf(stderr,
-                "[SmCallLog-SkipRender] Configured: enabled=1 warmup=%llu spoof_occlusion=%d skip_raytrace=%d stats=%d\n",
+                "[SmCallLog-SkipRender] Configured: enabled=1 warmup=%llu spoof_occlusion=%d skip_raytrace=%d keep_depth=%d stats=%d\n",
                 (unsigned long long)cfg.warmup_frames,
-                (int)cfg.spoof_occlusion, (int)cfg.skip_raytrace, (int)cfg.log_stats);
+                (int)cfg.spoof_occlusion, (int)cfg.skip_raytrace, (int)cfg.keep_depth_only, (int)cfg.log_stats);
     }
 }
 
@@ -431,6 +506,7 @@ void SkipRenderController::configure(const SkipRenderConfig& cfg) {
     enabled_.store(cfg.enabled, std::memory_order_release);
     spoof_occlusion_.store(cfg.spoof_occlusion, std::memory_order_release);
     skip_raytrace_.store(cfg.skip_raytrace, std::memory_order_release);
+    keep_depth_only_.store(cfg.keep_depth_only, std::memory_order_release);
     log_stats_.store(cfg.log_stats, std::memory_order_release);
     recompute_active_locked();
 }
@@ -536,22 +612,22 @@ bool SkipRenderController::module_has_gfx_side_effects(VkDevice dev, VkShaderMod
 void SkipRenderController::on_create_graphics_pipeline(
     VkDevice dev, VkPipeline pipe, const VkGraphicsPipelineCreateInfo* ci) {
     if (pipe == VK_NULL_HANDLE) return;
-    bool keep_live = false;
+    PipelineKeepReason reason = PipelineKeepReason::Drop;
     if (!ci) {
-        keep_live = true; // Fail-closed.
+        reason = PipelineKeepReason::ShaderSideEffect; // Fail-closed.
     } else {
         std::shared_lock<std::shared_mutex> rlk(obj_mtx_);
         if (ci->stageCount > 0u && !ci->pStages) {
-            keep_live = true; // Malformed -> fail-closed.
+            reason = PipelineKeepReason::ShaderSideEffect; // Malformed -> fail-closed.
         } else if (ci->pStages) {
             // Inspect ALL graphics shader stages (Vertex, Tess, Geom, Frag, Task, Mesh)!
-            for (uint32_t i = 0u; i < ci->stageCount && !keep_live; ++i) {
+            for (uint32_t i = 0u; i < ci->stageCount && reason == PipelineKeepReason::Drop; ++i) {
                 const auto& st = ci->pStages[i];
                 if (st.module != VK_NULL_HANDLE) {
                     auto it = module_gfx_side_effects_.find(
                         make_key(dev, reinterpret_cast<uint64_t>(st.module)));
                     if (it == module_gfx_side_effects_.end() || it->second) {
-                        keep_live = true;
+                        reason = PipelineKeepReason::ShaderSideEffect;
                     }
                 } else {
                     // Check VK_KHR_maintenance5 inline VkShaderModuleCreateInfo in pNext.
@@ -564,28 +640,35 @@ void SkipRenderController::on_create_graphics_pipeline(
                         }
                     }
                     if (!inline_sm || spirv_module_has_gfx_side_effects(inline_sm->pCode, inline_sm->codeSize)) {
-                        keep_live = true;
+                        reason = PipelineKeepReason::ShaderSideEffect;
                     }
                 }
             }
         }
 #ifdef VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME
         // Propagate keep_live from linked graphics pipeline libraries (VK_EXT_graphics_pipeline_library).
-        if (!keep_live) {
+        if (reason == PipelineKeepReason::Drop) {
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext);
                  n != nullptr; n = n->pNext) {
                 if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
                     const auto* lib = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(n);
                     if (lib->libraryCount > 0u && !lib->pLibraries) {
-                        keep_live = true;
+                        reason = PipelineKeepReason::ShaderSideEffect;
                     } else if (lib->pLibraries) {
                         for (uint32_t li = 0u; li < lib->libraryCount; ++li) {
                             if (lib->pLibraries[li] == VK_NULL_HANDLE) continue;
                             auto lit = pipeline_keep_live_.find(
                                 make_key(dev, reinterpret_cast<uint64_t>(lib->pLibraries[li])));
-                            if (lit == pipeline_keep_live_.end() || lit->second) {
-                                keep_live = true;
+                            if (lit == pipeline_keep_live_.end()) {
+                                reason = PipelineKeepReason::ShaderSideEffect;
                                 break;
+                            }
+                            if (lit->second == PipelineKeepReason::ShaderSideEffect) {
+                                reason = PipelineKeepReason::ShaderSideEffect;
+                                break;
+                            }
+                            if (lit->second == PipelineKeepReason::DepthPrepass) {
+                                reason = PipelineKeepReason::DepthPrepass;
                             }
                         }
                     }
@@ -593,19 +676,26 @@ void SkipRenderController::on_create_graphics_pipeline(
             }
         }
 #endif
-        if (!keep_live && ci->stageCount == 0u &&
+        if (reason == PipelineKeepReason::Drop && ci->stageCount == 0u &&
             (ci->flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0u &&
             ci->basePipelineHandle != VK_NULL_HANDLE) {
             auto bit = pipeline_keep_live_.find(
                 make_key(dev, reinterpret_cast<uint64_t>(ci->basePipelineHandle)));
-            if (bit == pipeline_keep_live_.end() || bit->second) {
-                keep_live = true;
+            if (bit == pipeline_keep_live_.end()) {
+                reason = PipelineKeepReason::ShaderSideEffect;
+            } else if (bit->second != PipelineKeepReason::Drop) {
+                reason = bit->second;
             }
+        }
+        if (reason == PipelineKeepReason::Drop &&
+            keep_depth_only_.load(std::memory_order_relaxed) &&
+            skip_render_pipeline_is_depth_only(ci)) {
+            reason = PipelineKeepReason::DepthPrepass;
         }
     }
 
     std::unique_lock<std::shared_mutex> wlk(obj_mtx_);
-    pipeline_keep_live_[make_key(dev, reinterpret_cast<uint64_t>(pipe))] = keep_live;
+    pipeline_keep_live_[make_key(dev, reinterpret_cast<uint64_t>(pipe))] = reason;
 }
 
 void SkipRenderController::on_destroy_pipeline(VkDevice dev, VkPipeline pipe) {
@@ -614,12 +704,16 @@ void SkipRenderController::on_destroy_pipeline(VkDevice dev, VkPipeline pipe) {
     pipeline_keep_live_.erase(make_key(dev, reinterpret_cast<uint64_t>(pipe)));
 }
 
-bool SkipRenderController::pipeline_keep_live(VkDevice dev, VkPipeline pipe) const {
-    if (pipe == VK_NULL_HANDLE) return true; // Fail-closed.
+PipelineKeepReason SkipRenderController::pipeline_keep_reason(VkDevice dev, VkPipeline pipe) const {
+    if (pipe == VK_NULL_HANDLE) return PipelineKeepReason::ShaderSideEffect; // Fail-closed.
     std::shared_lock<std::shared_mutex> lk(obj_mtx_);
     auto it = pipeline_keep_live_.find(make_key(dev, reinterpret_cast<uint64_t>(pipe)));
-    if (it == pipeline_keep_live_.end()) return true; // Unknown pipeline -> fail-closed.
+    if (it == pipeline_keep_live_.end()) return PipelineKeepReason::ShaderSideEffect; // Unknown -> fail-closed.
     return it->second;
+}
+
+bool SkipRenderController::pipeline_keep_live(VkDevice dev, VkPipeline pipe) const {
+    return pipeline_keep_reason(dev, pipe) != PipelineKeepReason::Drop;
 }
 
 void SkipRenderController::on_create_query_pool(VkDevice dev, VkQueryPool qp, VkQueryType query_type) {
@@ -670,15 +764,19 @@ bool SkipRenderController::should_spoof_occlusion_pool(VkDevice dev, VkQueryPool
 }
 
 bool SkipRenderController::should_drop_draw(
-    bool is_reusable, bool bound_gfx_keep_live, uint32_t active_occ_queries) {
+    bool is_reusable, PipelineKeepReason bound_gfx_keep_reason, uint32_t active_occ_queries) {
     if (!is_active()) return false;
     draws_logged_.fetch_add(1u, std::memory_order_relaxed);
     if (is_reusable) {
         draws_kept_reusable_.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
-    if (bound_gfx_keep_live) {
+    if (bound_gfx_keep_reason == PipelineKeepReason::ShaderSideEffect) {
         draws_kept_fs_sidefx_.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if (bound_gfx_keep_reason == PipelineKeepReason::DepthPrepass) {
+        draws_kept_depth_prepass_.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
     if (active_occ_queries > 0u && !spoof_occlusion_enabled()) {
@@ -687,6 +785,14 @@ bool SkipRenderController::should_drop_draw(
     }
     draws_dropped_.fetch_add(1u, std::memory_order_relaxed);
     return true;
+}
+
+bool SkipRenderController::should_drop_draw(
+    bool is_reusable, bool bound_gfx_keep_live, uint32_t active_occ_queries) {
+    return should_drop_draw(
+        is_reusable,
+        bound_gfx_keep_live ? PipelineKeepReason::ShaderSideEffect : PipelineKeepReason::Drop,
+        active_occ_queries);
 }
 
 bool SkipRenderController::should_drop_raytrace(bool is_reusable) {
@@ -705,8 +811,9 @@ SkipRenderStats SkipRenderController::stats() const {
     SkipRenderStats s{};
     s.draws_logged         = draws_logged_.load(std::memory_order_relaxed);
     s.draws_dropped        = draws_dropped_.load(std::memory_order_relaxed);
-    s.draws_kept_fs_sidefx = draws_kept_fs_sidefx_.load(std::memory_order_relaxed);
-    s.draws_kept_occlusion = draws_kept_occlusion_.load(std::memory_order_relaxed);
+    s.draws_kept_fs_sidefx     = draws_kept_fs_sidefx_.load(std::memory_order_relaxed);
+    s.draws_kept_depth_prepass = draws_kept_depth_prepass_.load(std::memory_order_relaxed);
+    s.draws_kept_occlusion     = draws_kept_occlusion_.load(std::memory_order_relaxed);
     s.draws_kept_reusable  = draws_kept_reusable_.load(std::memory_order_relaxed);
     s.rt_logged            = rt_logged_.load(std::memory_order_relaxed);
     s.rt_dropped           = rt_dropped_.load(std::memory_order_relaxed);
@@ -718,6 +825,7 @@ void SkipRenderController::reset_stats() {
     draws_logged_.store(0u, std::memory_order_relaxed);
     draws_dropped_.store(0u, std::memory_order_relaxed);
     draws_kept_fs_sidefx_.store(0u, std::memory_order_relaxed);
+    draws_kept_depth_prepass_.store(0u, std::memory_order_relaxed);
     draws_kept_occlusion_.store(0u, std::memory_order_relaxed);
     draws_kept_reusable_.store(0u, std::memory_order_relaxed);
     rt_logged_.store(0u, std::memory_order_relaxed);
@@ -732,7 +840,7 @@ void SkipRenderController::log_stats_summary(const char* tag, uint64_t frame_id)
                            : 0.0;
     fprintf(stderr,
             "[SmCallLog-SkipRender] %s(f=%llu): draws_logged=%llu draws_dropped=%llu (%.1f%%) "
-            "draws_kept_fs_sidefx=%llu draws_kept_occlusion=%llu draws_kept_reusable=%llu "
+            "draws_kept_fs_sidefx=%llu draws_kept_depth_prepass=%llu draws_kept_occlusion=%llu draws_kept_reusable=%llu "
             "rt_dropped=%llu/%llu occ_spoofed=%llu\n",
             tag ? tag : "Stats",
             (unsigned long long)frame_id,
@@ -740,6 +848,7 @@ void SkipRenderController::log_stats_summary(const char* tag, uint64_t frame_id)
             (unsigned long long)s.draws_dropped,
             pct,
             (unsigned long long)s.draws_kept_fs_sidefx,
+            (unsigned long long)s.draws_kept_depth_prepass,
             (unsigned long long)s.draws_kept_occlusion,
             (unsigned long long)s.draws_kept_reusable,
             (unsigned long long)s.rt_dropped,

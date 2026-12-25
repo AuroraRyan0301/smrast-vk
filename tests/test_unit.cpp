@@ -32,6 +32,7 @@
 #include "smrast_calllog.h"
 #include "smrast/capture/calllog_internal.h"
 #include "smrast/capture/vclock_core.h"
+#include "smrast/capture/mid_session_snapshot.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -11443,4 +11444,479 @@ TEST_CASE("tier3 skip_render: all graphics stages (VS/MeshEXT UAV, TaskEXT paylo
     CHECK_FALSE(ctrl.should_drop_draw(
         skip_render_cb_is_reusable(true, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
         ctrl.pipeline_keep_live(dev, p_vs_uav), 0u));
+}
+
+// ============================================================================
+// Fleet-Bug Polish Regression Tests (Fixes 1, 2, 3, 5)
+// ============================================================================
+
+TEST_CASE("calllog ww_shadow: BAR1 non-zero initial preservation, post-stop idle flush, snapshot default, and upgrade_touched ww_hot_shadow copy") {
+    using namespace smrast::capture;
+
+    auto reset_cl = []() {
+        sm_calllog_shutdown();
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_cl.inited = false;
+        g_cl.recording = false;
+        g_cl.post_stop_idle = false;
+        g_cl.present_frames = 0;
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
+        g_cl.init_arena = DirtyArena{};
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        g_cl.cur_arena = DirtyArena{};
+        g_cl.mapped.clear();
+        g_cl.shadows.clear();
+        g_cl.mem_usage.clear();
+        g_cl.mem_has_any_bind.clear();
+        g_cl.mem_has_image.clear();
+        g_cl.buf_bindings.clear();
+        g_cl.buf_app_usage.clear();
+        g_cl.buf_sizes.clear();
+        g_cl.mem_bda_ranges.clear();
+        g_cl.has_real_bda_shader = false;
+        g_cl.shadowed_slab_count.store(0u, std::memory_order_release);
+        g_cl.mid_snap_hook = {};
+    };
+
+    const size_t sz = 128u * 1024u;
+    const VkMemoryPropertyFlags wc_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    // 1. Default in snapshot_mode=1 (when SMRAST_CALLLOG_WW_SHADOW is unset) MUST keep ww_shadow OFF!
+    {
+        reset_cl();
+        char tmpl[] = "/tmp/smrast_ut_wws_def_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        std::string dir(td);
+        setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+        setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+        setenv("SMRAST_CALLLOG_SNAPSHOT_MODE", "1", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+        setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+        unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+        sm_calllog_set_standalone_layer(true);
+        sm_calllog_init_env();
+        REQUIRE(g_sm_calllog_enabled);
+
+        void* real_buf = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(real_buf != MAP_FAILED);
+        VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)0x91000001ull;
+        sm_calllog_on_alloc_memory(mem, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        void* app_ptr = real_buf;
+        sm_calllog_on_map_memory(mem, real_buf, 0, sz, true, wc_flags, &app_ptr);
+        CHECK(app_ptr == real_buf);
+        CHECK_FALSE(sm_calllog_has_shadowed_slabs());
+        sm_calllog_on_unmap_memory(mem);
+        sm_calllog_shutdown();
+        munmap(real_buf, sz);
+        std::string rm_cmd = "rm -rf " + dir;
+        CHECK(system(rm_cmd.c_str()) == 0);
+    }
+
+    // 2. Explicit SMRAST_CALLLOG_WW_SHADOW=1 in snapshot_mode=1:
+    //    (a) Stale non-zero BAR1 VRAM bytes (0xA5) overwritten with 0x00 MUST flush zeros to real_ptr (never skipped!)
+    //    (b) STORAGE_BUFFER slab (may_gpu_write=true) preserves GPU-written bytes on same 4KB page while flushing CPU zeros
+    //    (c) Post-stop idle / disarmed writes MUST still flush via sm_calllog_flush_shadow_writebacks_idle() and
+    //        sm_calllog_on_flush_mapped_memory_ranges()!
+    {
+        reset_cl();
+        char tmpl[] = "/tmp/smrast_ut_wws_fix_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        std::string dir(td);
+        setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+        setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+        setenv("SMRAST_CALLLOG_SNAPSHOT_MODE", "1", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+        setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+        setenv("SMRAST_CALLLOG_WW_SHADOW", "1", 1);
+        sm_calllog_set_standalone_layer(true);
+        sm_calllog_init_env();
+        REQUIRE(g_sm_calllog_enabled);
+
+        void* real_a = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* real_b = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(real_a != MAP_FAILED);
+        REQUIRE(real_b != MAP_FAILED);
+        // Pre-fill BAR1 VRAM backing with stale non-zero garbage 0xA5
+        std::memset(real_a, 0xA5, sz);
+        std::memset(real_b, 0xA5, sz);
+
+        VkDeviceMemory mem_a = (VkDeviceMemory)(uintptr_t)0x91000010ull;
+        VkDeviceMemory mem_b = (VkDeviceMemory)(uintptr_t)0x91000011ull;
+        VkBuffer ssbo_b = (VkBuffer)(uintptr_t)0x92000011ull;
+        sm_calllog_on_alloc_memory(mem_a, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        sm_calllog_on_alloc_memory(mem_b, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        sm_calllog_on_bind_buffer_mem(ssbo_b, mem_b, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, sz);
+
+        void* app_a = real_a;
+        void* app_b = real_b;
+        sm_calllog_on_map_memory(mem_a, real_a, 0, sz, true, wc_flags, &app_a);
+        sm_calllog_on_map_memory(mem_b, real_b, 0, sz, true, wc_flags, &app_b);
+        REQUIRE(app_a != real_a);
+        REQUIRE(app_b != real_b);
+        CHECK(sm_calllog_has_shadowed_slabs());
+
+        auto* apa = static_cast<uint8_t*>(app_a);
+        auto* rpa = static_cast<uint8_t*>(real_a);
+        auto* apb = static_cast<uint8_t*>(app_b);
+        auto* rpb = static_cast<uint8_t*>(real_b);
+
+        // (a) Non-GPU-write slab: CPU zeros [0..128) in standby -> MUST zero real_a[0..128) (never skipped!)
+        std::memset(apa, 0x00, 128u);
+        std::memset(apa + 4096u, 0x5A, 64u);
+        sm_calllog_flush_shadow_writebacks_idle();
+        for (size_t i = 0; i < 128u; ++i) CHECK_EQ(rpa[i], 0x00u);
+        CHECK_EQ(rpa[128u], 0xA5u);
+        CHECK_EQ(rpa[4096u], 0x5Au);
+        CHECK_EQ(rpa[4096u + 63u], 0x5Au);
+
+        // (b) GPU-writeable SSBO slab: GPU writes 0x77 to real_b[2048..2112); CPU writes 0x00 to app_b[0..64)
+        std::memset(rpb + 2048u, 0x77, 64u);
+        std::memset(apb, 0x00, 64u);
+        sm_calllog_flush_shadow_writebacks_idle();
+        for (size_t i = 0; i < 64u; ++i) CHECK_EQ(rpb[i], 0x00u);
+        for (size_t i = 2048u; i < 2112u; ++i) CHECK_EQ(rpb[i], 0x77u);
+
+        // (c) Simulate stop_snapshot_clip_locked (post-stop idle & ww_set_idle_disarmed_locked(true))
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            g_cl.recording = false;
+            g_cl.post_stop_idle = true;
+            ww_set_idle_disarmed_locked(true, false);
+        }
+        std::memset(apa + 8192u, 0x33, 64u);
+        sm_calllog_flush_shadow_writebacks_idle();
+        CHECK_EQ(rpa[8192u], 0x33u);
+        CHECK_EQ(rpa[8192u + 63u], 0x33u);
+
+        // Explicit vkFlushMappedMemoryRanges path also flushes shadowed writes to real_ptr!
+        std::memset(apa + 12288u, 0xEE, 32u);
+        VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mem_a, 0u, VK_WHOLE_SIZE};
+        sm_calllog_on_flush_mapped_memory_ranges(1u, &rng);
+        CHECK_EQ(rpa[12288u], 0xEEu);
+        CHECK_EQ(rpa[12288u + 31u], 0xEEu);
+
+        sm_calllog_on_unmap_memory(mem_a);
+        sm_calllog_on_unmap_memory(mem_b);
+        CHECK_FALSE(sm_calllog_has_shadowed_slabs());
+        sm_calllog_shutdown();
+        munmap(real_a, sz);
+        munmap(real_b, sz);
+        std::string rm_cmd = "rm -rf " + dir;
+        CHECK(system(rm_cmd.c_str()) == 0);
+    }
+
+    // 3. upgrade_touched_slab_to_ww_locked() MUST initialize ww_hot_shadow with live host_ptr bytes (NEVER zero-filled!)
+    {
+        reset_cl();
+        char tmpl[] = "/tmp/smrast_ut_upghot_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        std::string dir(td);
+        setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+        setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+        setenv("SMRAST_CALLLOG_SNAPSHOT_MODE", "1", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", "touched", 1);
+        setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+        setenv("SMRAST_CALLLOG_WW_HOT", "1", 1);
+        unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+        sm_calllog_set_standalone_layer(true);
+        sm_calllog_init_env();
+        REQUIRE(g_sm_calllog_enabled);
+
+        void* slab = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(slab != MAP_FAILED);
+        std::memset(slab, 0x3C, sz);
+        VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)0x91000020ull;
+        const VkMemoryPropertyFlags cached_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        sm_calllog_on_alloc_memory(mem, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        void* app_ptr = slab;
+        sm_calllog_on_map_memory(mem, slab, 0, sz, false, cached_flags, &app_ptr);
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            auto it = g_cl.mapped.find(mem);
+            REQUIRE(it != g_cl.mapped.end());
+            REQUIRE(it->second.track_mode == SlabTrackMode::TOUCHED_RANGE);
+            REQUIRE(upgrade_touched_slab_to_ww_locked(mem));
+            REQUIRE(it->second.track_mode == SlabTrackMode::WRITEWATCH);
+            REQUIRE(it->second.ww_hot_shadow != nullptr);
+            CHECK_EQ(it->second.ww_hot_shadow[0], 0x3Cu);
+            CHECK_EQ(it->second.ww_hot_shadow[4095], 0x3Cu);
+            CHECK_EQ(it->second.ww_hot_shadow[sz - 1u], 0x3Cu);
+        }
+        sm_calllog_on_unmap_memory(mem);
+        sm_calllog_shutdown();
+        munmap(slab, sz);
+        std::string rm_cmd = "rm -rf " + dir;
+        CHECK(system(rm_cmd.c_str()) == 0);
+    }
+
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+    unsetenv("SMRAST_CALLLOG_SNAPSHOT_MODE");
+    unsetenv("SMRAST_CALLLOG_DIRTY_MODE");
+    unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
+    unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+    unsetenv("SMRAST_CALLLOG_WW_HOT");
+}
+
+TEST_CASE("mid-session snapshot: AS serialization size sanity rejects unbuilt and 11.1 EB aliased handles (silent_hill_2)") {
+    using namespace smrast::capture;
+    // Unbuilt AS -> always rejected regardless of ser_size
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(false, 1ull << 20, 1ull << 20));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(false, 1ull << 20, 0ull));
+
+    // Built AS with 0 bytes -> rejected
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, 0ull));
+
+    // Silent Hill 2 real-hardware 11.1 EB aliased placed-heap garbage (0x99f3376900000022) -> rejected!
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 4ull << 20, 0x99f3376900000022ull));
+
+    // Over max(as_size * 4, 512 MB) -> rejected
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, (512ull << 20) + 1ull));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 256ull << 20, (1024ull << 20) + 1ull));
+
+    // Normal valid built AS -> accepted
+    CHECK(mid_snap_as_serialization_size_valid(true, 1ull << 20, 2ull << 20));
+    CHECK(mid_snap_as_serialization_size_valid(true, 1ull << 20, 512ull << 20));
+    CHECK(mid_snap_as_serialization_size_valid(true, 256ull << 20, 768ull << 20));
+    CHECK(mid_snap_as_serialization_size_valid(true, 256ull << 20, 1024ull << 20));
+
+    // Large as_size multiplication overflow safety
+    CHECK(mid_snap_as_serialization_size_valid(true, (UINT64_MAX / 2ull), 1024ull << 20));
+}
+
+TEST_CASE("vclock: snapshot_paused suppresses +46.6s snapshot jump & default spin_unblock_ns is 2 ms") {
+    using namespace smrast::capture;
+    VClockConfig def_cfg{};
+    CHECK_EQ(def_cfg.spin_unblock_ns, 2ull * 1000000ull);
+
+    VClockCore vc;
+    VClockConfig cfg{};
+    cfg.vfps = 60u;
+    cfg.lock_start_frame = 1ull;
+    cfg.stall_unlock_ns = 3000ull * 1000000ull;
+    cfg.spin_unblock_ns = 2ull * 1000000ull;
+    cfg.spin_qpc_thresh = 8192u;
+    cfg.spin_step_ns    = 100000ull;
+    vc.configure(cfg);
+
+    uint64_t sim_real = 500ull * 1000000000ull;
+    auto real_fn = [&]() noexcept -> uint64_t { return sim_real; };
+    auto rt_fn   = [&]() noexcept -> uint64_t { return sim_real + 100000000000ull; };
+    uint64_t stall_trips = 0ull;
+    auto on_stall = [&](uint64_t, uint64_t, uint64_t) { stall_trips++; };
+    auto on_kusd  = [&](uint64_t) {};
+    auto on_step  = [&](uint64_t, bool, uint64_t) {};
+
+    const uint64_t v1 = vc.step_present(real_fn, rt_fn, on_step);
+    REQUIRE(vc.is_locked());
+    sim_real += 1000000ull; // +1 ms
+    const uint64_t v2 = vc.step_present(real_fn, rt_fn, on_step);
+    CHECK_EQ(v2 - v1, (2ull * 1000000000ull) / 60ull - (1ull * 1000000000ull) / 60ull);
+
+    // Pause for a simulated 4.5s snapshot while background threads hammer QPC 20,000 times (> spin_qpc_thresh)!
+    vc.set_snapshot_paused(true, real_fn);
+    CHECK(vc.is_snapshot_paused());
+    uint64_t last_q = v2;
+    for (int step = 0; step < 90; ++step) {
+        sim_real += 50ull * 1000000ull; // +50 ms each -> 4500 ms total (> 3000 ms stall_unlock_ns!)
+        for (int k = 0; k < 256; ++k) {
+            const uint64_t q = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+            REQUIRE(q >= last_q);
+            last_q = q;
+        }
+    }
+    CHECK(vc.is_locked());
+    CHECK_EQ(stall_trips, 0ull);
+    CHECK_EQ(vc.stall_unlock_count(), 0ull);
+    CHECK_EQ(vc.spin_unblock_count(), 0ull);
+    CHECK(last_q - v2 <= VClockCore::kMaxBaseBumpNs);
+
+    // Unpause -> resets real_present anchor & thread burst; 1 ms later QPC still has 0 stall/spin_unblock!
+    vc.set_snapshot_paused(false, real_fn);
+    CHECK_FALSE(vc.is_snapshot_paused());
+    sim_real += 1000000ull; // +1 ms (< 2 ms spin_unblock)
+    for (int k = 0; k < 64; ++k) {
+        const uint64_t q = vc.query_ns(false, real_fn, rt_fn, on_stall, on_kusd);
+        REQUIRE(q >= last_q);
+        last_q = q;
+    }
+    CHECK(vc.is_locked());
+    CHECK_EQ(stall_trips, 0ull);
+    CHECK_EQ(vc.spin_unblock_count(), 0ull);
+    const uint64_t v3 = vc.step_present(real_fn, rt_fn, on_step);
+    CHECK_EQ(v3 - v2, (3ull * 1000000000ull) / 60ull - (2ull * 1000000000ull) / 60ull);
+}
+
+TEST_CASE("tier3 skip_render: SKIP_RENDER_KEEP_DEPTH preserves Depth-Only Prepasses (classic + dynamic rendering) and tracks draws_kept_depth_prepass") {
+    using namespace smrast::capture;
+
+    // 1. Env defaults for SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH
+    unsetenv("SMRAST_CALLLOG_SKIP_RENDER");
+    unsetenv("SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH");
+    CHECK_FALSE(parse_skip_render_config_from_env().keep_depth_only);
+    setenv("SMRAST_CALLLOG_SKIP_RENDER", "1", 1);
+    CHECK(parse_skip_render_config_from_env().keep_depth_only);
+    setenv("SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH", "0", 1);
+    CHECK_FALSE(parse_skip_render_config_from_env().keep_depth_only);
+    unsetenv("SMRAST_CALLLOG_SKIP_RENDER");
+    unsetenv("SMRAST_CALLLOG_SKIP_RENDER_KEEP_DEPTH");
+
+    // Pure VS & FS shaders (no side effects)
+    Tier3SpvBuilder vs_pure(20u);
+    vs_pure.entry_point(0u /*Vertex*/, 10u);
+    vs_pure.op(sm_spv::OpTypeVoid, {1u});
+    vs_pure.op(sm_spv::OpTypeFunction, {2u, 1u});
+    vs_pure.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    vs_pure.op(sm_spv::OpLabel, {11u});
+    vs_pure.op(sm_spv::OpReturn);
+    vs_pure.op(sm_spv::OpFunctionEnd);
+
+    Tier3SpvBuilder fs_pure(20u);
+    fs_pure.entry_point(4u /*Fragment*/, 10u);
+    fs_pure.op(sm_spv::OpTypeVoid, {1u});
+    fs_pure.op(sm_spv::OpTypeFunction, {2u, 1u});
+    fs_pure.op(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+    fs_pure.op(sm_spv::OpLabel, {11u});
+    fs_pure.op(sm_spv::OpReturn);
+    fs_pure.op(sm_spv::OpFunctionEnd);
+
+    VkDevice dev = reinterpret_cast<VkDevice>(0x1011ull);
+    VkShaderModule m_vs = reinterpret_cast<VkShaderModule>(0x9001ull);
+    VkShaderModule m_fs = reinterpret_cast<VkShaderModule>(0x9002ull);
+    VkRenderPass fake_rp = reinterpret_cast<VkRenderPass>(0xA001ull);
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = m_vs;
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = m_fs;
+
+    VkPipelineDepthStencilStateCreateInfo ds_write{};
+    ds_write.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds_write.depthTestEnable = VK_TRUE;
+    ds_write.depthWriteEnable = VK_TRUE;
+
+    VkPipelineDepthStencilStateCreateInfo ds_readonly{};
+    ds_readonly.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds_readonly.depthTestEnable = VK_TRUE;
+    ds_readonly.depthWriteEnable = VK_FALSE;
+
+    VkPipelineColorBlendStateCreateInfo cb_zero{};
+    cb_zero.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_zero.attachmentCount = 0u;
+
+    VkPipelineColorBlendAttachmentState att_mask0{};
+    att_mask0.colorWriteMask = 0u;
+    VkPipelineColorBlendStateCreateInfo cb_mask0{};
+    cb_mask0.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_mask0.attachmentCount = 1u;
+    cb_mask0.pAttachments = &att_mask0;
+
+    VkPipelineColorBlendAttachmentState att_rgba{};
+    att_rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb_pbr{};
+    cb_pbr.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_pbr.attachmentCount = 1u;
+    cb_pbr.pAttachments = &att_rgba;
+
+    VkPipelineRenderingCreateInfo dyn_depth_only{};
+    dyn_depth_only.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    dyn_depth_only.colorAttachmentCount = 0u;
+    dyn_depth_only.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+    VkFormat rgba_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo dyn_color_pbr{};
+    dyn_color_pbr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    dyn_color_pbr.colorAttachmentCount = 1u;
+    dyn_color_pbr.pColorAttachmentFormats = &rgba_fmt;
+    dyn_color_pbr.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+    SkipRenderController ctrl;
+    SkipRenderConfig cfg{};
+    cfg.enabled = true;
+    cfg.spoof_occlusion = true;
+    cfg.skip_raytrace = true;
+    cfg.keep_depth_only = true;
+    cfg.log_stats = false;
+    ctrl.configure(cfg);
+    ctrl.on_create_shader_module(dev, m_vs, vs_pure.data(), vs_pure.bytes());
+    ctrl.on_create_shader_module(dev, m_fs, fs_pure.data(), fs_pure.bytes());
+
+    auto make_gp = [&](VkRenderPass rp, const void* pnext,
+                       const VkPipelineDepthStencilStateCreateInfo* ds,
+                       const VkPipelineColorBlendStateCreateInfo* cb) {
+        VkGraphicsPipelineCreateInfo gp{};
+        gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gp.pNext = pnext;
+        gp.stageCount = 2u;
+        gp.pStages = stages;
+        gp.pDepthStencilState = ds;
+        gp.pColorBlendState = cb;
+        gp.renderPass = rp;
+        return gp;
+    };
+
+    const VkPipeline p_classic_att0 = reinterpret_cast<VkPipeline>(0xB001ull);
+    const VkPipeline p_classic_mask0 = reinterpret_cast<VkPipeline>(0xB002ull);
+    const VkPipeline p_classic_nullcb = reinterpret_cast<VkPipeline>(0xB003ull);
+    const VkPipeline p_dyn_depth = reinterpret_cast<VkPipeline>(0xB004ull);
+    const VkPipeline p_pbr_classic = reinterpret_cast<VkPipeline>(0xB005ull);
+    const VkPipeline p_pbr_dyn = reinterpret_cast<VkPipeline>(0xB006ull);
+    const VkPipeline p_depth_ro = reinterpret_cast<VkPipeline>(0xB007ull);
+
+    auto gp_classic_att0 = make_gp(fake_rp, nullptr, &ds_write, &cb_zero);
+    auto gp_classic_mask0 = make_gp(fake_rp, nullptr, &ds_write, &cb_mask0);
+    auto gp_classic_nullcb = make_gp(fake_rp, nullptr, &ds_write, nullptr);
+    auto gp_dyn_depth = make_gp(VK_NULL_HANDLE, &dyn_depth_only, &ds_write, &cb_zero);
+    auto gp_pbr_classic = make_gp(fake_rp, nullptr, &ds_write, &cb_pbr);
+    auto gp_pbr_dyn = make_gp(VK_NULL_HANDLE, &dyn_color_pbr, &ds_write, &cb_pbr);
+    auto gp_depth_ro = make_gp(fake_rp, nullptr, &ds_readonly, &cb_zero);
+
+    ctrl.on_create_graphics_pipeline(dev, p_classic_att0, &gp_classic_att0);
+    ctrl.on_create_graphics_pipeline(dev, p_classic_mask0, &gp_classic_mask0);
+    ctrl.on_create_graphics_pipeline(dev, p_classic_nullcb, &gp_classic_nullcb);
+    ctrl.on_create_graphics_pipeline(dev, p_dyn_depth, &gp_dyn_depth);
+    ctrl.on_create_graphics_pipeline(dev, p_pbr_classic, &gp_pbr_classic);
+    ctrl.on_create_graphics_pipeline(dev, p_pbr_dyn, &gp_pbr_dyn);
+    ctrl.on_create_graphics_pipeline(dev, p_depth_ro, &gp_depth_ro);
+
+    CHECK(ctrl.pipeline_keep_reason(dev, p_classic_att0) == PipelineKeepReason::DepthPrepass);
+    CHECK(ctrl.pipeline_keep_live(dev, p_classic_att0));
+    CHECK(ctrl.pipeline_keep_reason(dev, p_classic_mask0) == PipelineKeepReason::DepthPrepass);
+    CHECK(ctrl.pipeline_keep_reason(dev, p_classic_nullcb) == PipelineKeepReason::DepthPrepass);
+    CHECK(ctrl.pipeline_keep_reason(dev, p_dyn_depth) == PipelineKeepReason::DepthPrepass);
+
+    CHECK(ctrl.pipeline_keep_reason(dev, p_pbr_classic) == PipelineKeepReason::Drop);
+    CHECK_FALSE(ctrl.pipeline_keep_live(dev, p_pbr_classic));
+    CHECK(ctrl.pipeline_keep_reason(dev, p_pbr_dyn) == PipelineKeepReason::Drop);
+    CHECK(ctrl.pipeline_keep_reason(dev, p_depth_ro) == PipelineKeepReason::Drop);
+
+    ctrl.on_recording_start();
+    CHECK_FALSE(ctrl.should_drop_draw(false, ctrl.pipeline_keep_reason(dev, p_classic_att0), 0u));
+    CHECK_FALSE(ctrl.should_drop_draw(false, ctrl.pipeline_keep_reason(dev, p_dyn_depth), 0u));
+    CHECK(ctrl.should_drop_draw(false, ctrl.pipeline_keep_reason(dev, p_pbr_classic), 0u));
+    CHECK(ctrl.should_drop_draw(false, ctrl.pipeline_keep_reason(dev, p_pbr_dyn), 0u));
+
+    const SkipRenderStats st = ctrl.stats();
+    CHECK_EQ(st.draws_logged, 4u);
+    CHECK_EQ(st.draws_kept_depth_prepass, 2u);
+    CHECK_EQ(st.draws_kept_fs_sidefx, 0u);
+    CHECK_EQ(st.draws_dropped, 2u);
+
+    // When keep_depth_only=false, depth-only pipelines become droppable
+    cfg.keep_depth_only = false;
+    ctrl.configure(cfg);
+    const VkPipeline p_depth_off = reinterpret_cast<VkPipeline>(0xB008ull);
+    ctrl.on_create_graphics_pipeline(dev, p_depth_off, &gp_dyn_depth);
+    CHECK(ctrl.pipeline_keep_reason(dev, p_depth_off) == PipelineKeepReason::Drop);
 }

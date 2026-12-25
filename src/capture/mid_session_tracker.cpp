@@ -2292,8 +2292,16 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         }
         struct QpGuard { const MidSnapDeviceCtx* d; VkQueryPool qp; ~QpGuard() { if (qp && d->DestroyQueryPool) d->DestroyQueryPool(d->device, qp, nullptr); } } qp_guard{&d, as_qp};
 
+        uint64_t skipped_as = 0ull;
         for (uint64_t asid : live_built_as) {
-            VkAccelerationStructureKHR las = asses_[asid].handle;
+            const auto& as_meta = asses_[asid];
+            if (!as_meta.built || as_meta.handle == VK_NULL_HANDLE) {
+                fprintf(stderr, "[MidSnap] skipping unbuilt AS id=0x%llx as_size=%llu\n",
+                        (unsigned long long)asid, (unsigned long long)as_meta.size);
+                ++skipped_as;
+                continue;
+            }
+            VkAccelerationStructureKHR las = as_meta.handle;
             if (!run_aux_cb([&](VkCommandBuffer cb) {
                 d.CmdResetQueryPool(cb, as_qp, 0u, 1u);
                 d.CmdWriteAccelerationStructuresPropertiesKHR(cb, 1u, &las,
@@ -2304,9 +2312,15 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             }
             uint64_t ser_sz = 0ull;
             if (d.GetQueryPoolResults(d.device, as_qp, 0u, 1u, sizeof(ser_sz), &ser_sz, sizeof(ser_sz),
-                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS || ser_sz == 0ull) {
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
                 if (err_out) *err_out = "failed reading AS serialization size for as_id=" + std::to_string(asid);
                 return false;
+            }
+            if (!mid_snap_as_serialization_size_valid(as_meta.built, as_meta.size, ser_sz)) {
+                fprintf(stderr, "[MidSnap] skipping aliased/corrupt AS id=0x%llx ser_size=%llu as_size=%llu\n",
+                        (unsigned long long)asid, (unsigned long long)ser_sz, (unsigned long long)as_meta.size);
+                ++skipped_as;
+                continue;
             }
             MidStagingBuf big_as_buf;
             MidStagingBuf* use_buf = &stg;
@@ -2340,6 +2354,10 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
                                       use_buf->ptr, static_cast<size_t>(ser_sz), false, err_out)) {
                 return false;
             }
+        }
+        if (skipped_as > 0ull) {
+            fprintf(stderr, "[MidSnap] skipped %llu unbuilt/aliased AS handle(s) during Section 12 export\n",
+                    (unsigned long long)skipped_as);
         }
     }
 #endif

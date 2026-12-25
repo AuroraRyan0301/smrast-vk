@@ -245,6 +245,7 @@ void ww_release_shadow(MappedRegion& r, bool do_munmap) {
     }
     r.ww_hot_ttl.clear();
     r.ww_hot_pages.clear();
+    r.wb_initialized.clear();
     r.ww_last_decay_frame = ~0ull;
     r.ww_harvest_seq = 0u;
     if (r.track_mode == SlabTrackMode::WRITEWATCH && r.host_ptr && r.host_ptr != r.real_ptr && r.uffd_len > 0) {
@@ -588,6 +589,15 @@ void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
 // comparing against `prev` and updating `prev` in-place. Eliminates 2-byte unaligned PCIe BAR1
 // fragmentation on float/zero-heavy constant buffers while staying 100% safe for any distinct
 // Vulkan STORAGE_BUFFER (minStorageBufferOffsetAlignment >= 16B) sharing the same 4KB page!
+bool ww_shadow_enabled_for_mode_locked() {
+    if (const char* ws = getenv("SMRAST_CALLLOG_WW_SHADOW"); ws && *ws) {
+        return atoi(ws) != 0;
+    }
+    // Default OFF in snapshot_mode (Linux 5.4 / !uffd_wp_ready safety) unless explicitly requested;
+    // UFFD_WP remains unlocked in snapshot_mode on Linux 6.7+/7.0!
+    return !g_cl.snapshot_mode;
+}
+
 static inline void writeback_diff_bytes(uint8_t* real_dst, uint8_t* prev, const uint8_t* cur_s, size_t rlen) {
     size_t p = 0u;
     const size_t n8 = rlen & ~size_t(7u);
@@ -632,6 +642,25 @@ static inline void writeback_diff_bytes(uint8_t* real_dst, uint8_t* prev, const 
             ++p;
         }
     }
+}
+
+// Write back a single shadowed page [p_lo_off, p_lo_off + p_len) to r.real_ptr.
+// - When !r.uffd_may_gpu_write: GPU never writes to this slab, so ALWAYS write the full page
+//   (never skipping zero bytes even if BAR1 VRAM had stale non-zero bytes!).
+// - When r.uffd_may_gpu_write: use byte-selective diff against hprev (which was initialized from
+//   real_ptr at vkMapMemory time so CPU zero-writes over stale VRAM still differ from hprev, while
+//   untouched GPU-written bytes on the same 4 KB page stay intact!).
+static inline void writeback_shadow_page_locked(
+    MappedRegion& r, uint32_t pg, size_t p_lo_off, const uint8_t* cur, size_t p_len, uint8_t* hprev) {
+    if (!r.uffd_may_gpu_write) {
+        std::memcpy(r.real_ptr + p_lo_off, cur, p_len);
+        if (hprev) std::memcpy(hprev, cur, p_len);
+    } else if (hprev) {
+        writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, cur, p_len);
+    } else {
+        std::memcpy(r.real_ptr + p_lo_off, cur, p_len);
+    }
+    if (pg < r.wb_initialized.size()) r.wb_initialized[pg] = 1u;
 }
 
 void ww_set_idle_disarmed_locked(bool disarm, bool zero_overflow) {
@@ -928,7 +957,7 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         auto record_hot_dirty_page = [&](uint32_t pg, size_t p_lo_off, size_t p_len, uint8_t* hprev) {
             uint64_t wt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
             if (shadowed) {
-                writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, pg_tmp.data(), p_len);
+                writeback_shadow_page_locked(r, pg, p_lo_off, pg_tmp.data(), p_len, hprev);
             } else {
                 std::memcpy(hprev, pg_tmp.data(), p_len);
             }
@@ -938,7 +967,6 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
             size_t soff = hot_snap_buf.size();
             hot_snap_buf.insert(hot_snap_buf.end(), pg_tmp.data(), pg_tmp.data() + p_len);
             hot_snap_ranges.push_back({p_lo_off, p_len, soff});
-            (void)pg;
         };
 
         uint64_t ht0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
@@ -1094,7 +1122,36 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
                     uint64_t ct1 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
                     const bool in_aligned = (rg.first >= base_delta && (rg.first - base_delta) + rlen <= r.ww_hot_shadow_len);
                     if (need_wb) {
-                        if (r.ww_hot_shadow && in_aligned) {
+                        if (!r.uffd_may_gpu_write) {
+                            if (ovf == 0u || full_rescan_triggered || !r.ww_hot_shadow || !in_aligned) {
+                                // Touched range on non-GPU-written slab: write ALL bytes (never skip zeros).
+                                std::memcpy(r.real_ptr + rg.first, snap_base + soff, rlen);
+                                if (r.ww_hot_shadow && in_aligned) {
+                                    std::memcpy(r.ww_hot_shadow + (rg.first - base_delta), snap_base + soff, rlen);
+                                }
+                                if (in_aligned && !r.wb_initialized.empty()) {
+                                    const uint32_t pg0 = (uint32_t)((rg.first - base_delta) >> pg_geom.shift);
+                                    const uint32_t pg1 = (uint32_t)(((rg.first - base_delta) + rlen + pg_geom.mask) >> pg_geom.shift);
+                                    for (uint32_t pg = pg0; pg < pg1 && pg < r.wb_initialized.size(); ++pg) {
+                                        r.wb_initialized[pg] = 1u;
+                                    }
+                                }
+                            } else {
+                                // Initial N04 full-slab scan: full-page writeback for every page modified since map!
+                                size_t sub = 0u;
+                                while (sub < rlen) {
+                                    const size_t off_in_aligned = (rg.first - base_delta) + sub;
+                                    const uint32_t pg = (uint32_t)(off_in_aligned >> pg_geom.shift);
+                                    const size_t chunk = std::min<size_t>(pg_geom.size - (off_in_aligned & pg_geom.mask), rlen - sub);
+                                    uint8_t* hprev = r.ww_hot_shadow + off_in_aligned;
+                                    const uint8_t* curp = snap_base + soff + sub;
+                                    if (std::memcmp(curp, hprev, chunk) != 0) {
+                                        writeback_shadow_page_locked(r, pg, rg.first + sub, curp, chunk, hprev);
+                                    }
+                                    sub += chunk;
+                                }
+                            }
+                        } else if (r.ww_hot_shadow && in_aligned) {
                             writeback_diff_bytes(r.real_ptr + rg.first,
                                                  r.ww_hot_shadow + (rg.first - base_delta),
                                                  snap_base + soff, rlen);
@@ -1454,7 +1511,7 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
                 r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr && r.uffd_len > 0u) {
                 uintptr_t sh_lo = (uintptr_t)r.host_ptr;
                 uintptr_t sh_hi = sh_lo + r.uffd_len;
-                int slot = ww_register_slab(sh_lo, sh_hi);
+                int slot = ww_register_slab(sh_lo, sh_hi, /*force_armed=*/true, /*init_overflow=*/false);
                 if (slot >= 0) {
                     // Race-free check: now that PROT_READ is armed, no new CPU write can bypass ww_sigsegv_handler.
                     // Verify no write slipped in between the earlier PAGEMAP_SCAN and mprotect(PROT_READ).
@@ -1506,6 +1563,7 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
                     r.tail_off = r.uffd_len;
                     r.tail_unaligned = 0u;
                     r.is_device_local = false; // shadow is cached DDR5!
+                    r.wb_initialized.assign((size_t)g_ww_slabs[slot].num_pages, 1u);
                     r.uffd_cold_streak = 0u;
                 }
             }
@@ -1898,6 +1956,11 @@ void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
         if (ovf != 0u) {
             pages.reserve(s.num_pages);
             for (uint32_t pg = 0u; pg < s.num_pages; ++pg) pages.push_back(pg);
+            // Reset hot state cleanly since all pages will be re-armed to PROT_READ below.
+            for (uint32_t pg : r.ww_hot_pages) {
+                if (pg < r.ww_hot_ttl.size()) r.ww_hot_ttl[pg] = 0u;
+            }
+            r.ww_hot_pages.clear();
         } else if (bscan != 0u) {
             for (uint32_t pg = 0u; pg < s.num_pages; ++pg) {
                 if (s.dirty_bytes[pg] || s.overflow_bytes[pg]) pages.push_back(pg);
@@ -1947,7 +2010,7 @@ void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
                 uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
                 const uint8_t* cur = r.host_ptr + p_lo_off;
                 if (std::memcmp(cur, hprev, p_len) != 0) {
-                    writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, cur, p_len);
+                    writeback_shadow_page_locked(r, pg, p_lo_off, cur, p_len, hprev);
                     r.ww_hot_ttl[pg] = s_hot_ttl;
                     next_hot.push_back(pg);
                 } else if (!rearm) {
@@ -1979,7 +2042,7 @@ void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
                     uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
                     const uint8_t* cur = r.host_ptr + p_lo_off;
                     if (std::memcmp(cur, hprev, p_len) != 0) {
-                        writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, cur, p_len);
+                        writeback_shadow_page_locked(r, pg, p_lo_off, cur, p_len, hprev);
                     }
                 }
             }
@@ -1991,15 +2054,15 @@ void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
             const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
             if (p_lo_off >= (size_t)r.size) continue;
             const size_t p_len = std::min<size_t>(psz, (size_t)r.size - p_lo_off);
-            if (hot_capable) {
-                uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
-                writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, r.host_ptr + p_lo_off, p_len);
-                if (promote_new && r.ww_hot_ttl[pg] == 0u) {
-                    r.ww_hot_ttl[pg] = s_hot_ttl;
-                    r.ww_hot_pages.push_back(pg);
-                }
-            } else {
-                std::memcpy(r.real_ptr + p_lo_off, r.host_ptr + p_lo_off, p_len);
+            uint8_t* hprev = hot_capable ? (r.ww_hot_shadow + ((size_t)pg << pg_geom.shift)) : nullptr;
+            const uint8_t* cur = r.host_ptr + p_lo_off;
+            if (ovf != 0u && hprev && std::memcmp(cur, hprev, p_len) == 0) {
+                continue; // Initial full-slab overflow scan: skip untouched pages
+            }
+            writeback_shadow_page_locked(r, pg, p_lo_off, cur, p_len, hprev);
+            if (hot_capable && promote_new && r.ww_hot_ttl[pg] == 0u) {
+                r.ww_hot_ttl[pg] = s_hot_ttl;
+                r.ww_hot_pages.push_back(pg);
             }
         }
         if (!rearm) {
@@ -2017,6 +2080,20 @@ void flush_single_shadow_writeback_locked(MappedRegion& r, bool rearm) {
 void flush_shadow_writebacks_idle_locked() {
     for (auto& kv : g_cl.mapped) {
         MappedRegion& r = kv.second;
+        if (r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr) {
+            flush_single_shadow_writeback_locked(r, /*rearm=*/true);
+        }
+    }
+}
+
+void flush_shadow_writebacks_for_ranges_locked(uint32_t range_cnt, const VkMappedMemoryRange* ranges) {
+    if (!ranges || range_cnt == 0u) return;
+    for (uint32_t i = 0u; i < range_cnt; ++i) {
+        VkDeviceMemory mem = ranges[i].memory;
+        if (!mem) continue;
+        auto it = g_cl.mapped.find(mem);
+        if (it == g_cl.mapped.end()) continue;
+        MappedRegion& r = it->second;
         if (r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr) {
             flush_single_shadow_writeback_locked(r, /*rearm=*/true);
         }

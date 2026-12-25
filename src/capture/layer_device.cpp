@@ -243,6 +243,15 @@ VKAPI_ATTR void VKAPI_CALL hk_UnmapMemory(VkDevice d, VkDeviceMemory m) {
     dd->UnmapMemory(d, m);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL hk_FlushMappedMemoryRanges(
+    VkDevice d, uint32_t cnt, const VkMappedMemoryRange* ranges) {
+    DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && cnt > 0u && ranges && sm_calllog_has_shadowed_slabs()) {
+        sm_calllog_on_flush_mapped_memory_ranges(cnt, ranges);
+    }
+    return dd->FlushMappedMemoryRanges(d, cnt, ranges);
+}
+
 #ifdef VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
 VKAPI_ATTR VkResult VKAPI_CALL hk_MapMemory2KHR(VkDevice d, const VkMemoryMapInfoKHR* info, void** pp) {
     DevData* dd = get_dev(d);

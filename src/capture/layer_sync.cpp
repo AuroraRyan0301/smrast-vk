@@ -59,7 +59,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandPool(VkDevice d, VkCommandPool poo
                 kv.second->active_rps.clear();
                 kv.second->has_exec_cmds = false;
                 kv.second->sr_is_reusable = kv.second->is_secondary;
-                kv.second->sr_bound_gfx_keep_live = false;
+                kv.second->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
                 kv.second->sr_active_occ_queries = 0u;
                 if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)kv.first);
             }
@@ -75,7 +75,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandBuffer(VkCommandBuffer cb, VkComma
         rec->active_rps.clear();
         rec->has_exec_cmds = false;
         rec->sr_is_reusable = rec->is_secondary;
-        rec->sr_bound_gfx_keep_live = false;
+        rec->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
         rec->sr_active_occ_queries = 0u;
     }
     if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)cb);
@@ -90,7 +90,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
         rec->has_exec_cmds = false;
         const VkCommandBufferUsageFlags uflags = bi ? bi->flags : 0u;
         rec->sr_is_reusable = smrast::capture::skip_render_cb_is_reusable(rec->is_secondary, uflags);
-        rec->sr_bound_gfx_keep_live = false;
+        rec->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
         rec->sr_active_occ_queries = (rec->is_secondary && bi && bi->pInheritanceInfo &&
                                       bi->pInheritanceInfo->occlusionQueryEnable == VK_TRUE)
                                          ? 1u : 0u;
@@ -406,6 +406,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
                         }
                     }
                     if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
+                    else if (sm_calllog_has_shadowed_slabs()) sm_calllog_harvest_dirty();
+                } else if (sm_calllog_has_shadowed_slabs()) {
+                    sm_calllog_flush_shadow_writebacks_idle();
                 }
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
@@ -509,6 +512,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkS
             }
         }
         if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
+        else if (sm_calllog_has_shadowed_slabs()) sm_calllog_harvest_dirty();
         for (uint32_t i = 0; i < cnt; ++i) {
             const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ps[i].pNext); n; n = n->pNext) {
@@ -588,6 +592,9 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
                         }
                     }
                     if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
+                    else if (sm_calllog_has_shadowed_slabs()) sm_calllog_harvest_dirty();
+                } else if (sm_calllog_has_shadowed_slabs()) {
+                    sm_calllog_flush_shadow_writebacks_idle();
                 }
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
@@ -682,6 +689,7 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
             }
         }
         if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
+        else if (sm_calllog_has_shadowed_slabs()) sm_calllog_harvest_dirty();
         for (uint32_t i = 0; i < cnt; ++i) {
             DevData::PendingSubmit entry;
             entry.cbs.reserve(ps[i].commandBufferInfoCount);

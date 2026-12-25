@@ -135,7 +135,7 @@ struct CbRec {
     bool is_secondary = false;
     bool has_exec_cmds = false;
     bool sr_is_reusable = false;
-    bool sr_bound_gfx_keep_live = false;
+    smrast::capture::PipelineKeepReason sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
     uint32_t sr_active_occ_queries = 0u;
     std::vector<SmSecCmd> cmds;
     std::vector<smrast::capture::CbSnapOp> snap_ops;
@@ -260,6 +260,7 @@ struct DevData {
         smrast::capture::LiveDumpSlotBookkeeping state{};
         uint32_t w = 0, h = 0;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
+        bool coherent = false;
         std::string path;
     };
     std::mutex live_mtx;
@@ -681,6 +682,8 @@ VKAPI_ATTR void VKAPI_CALL hk_FreeMemory(VkDevice d, VkDeviceMemory m, const VkA
 VKAPI_ATTR VkResult VKAPI_CALL hk_MapMemory(
     VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize sz, VkMemoryMapFlags fl, void** pp);
 VKAPI_ATTR void VKAPI_CALL hk_UnmapMemory(VkDevice d, VkDeviceMemory m);
+VKAPI_ATTR VkResult VKAPI_CALL hk_FlushMappedMemoryRanges(
+    VkDevice d, uint32_t cnt, const VkMappedMemoryRange* ranges);
 #ifdef VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
 VKAPI_ATTR VkResult VKAPI_CALL hk_MapMemory2KHR(VkDevice d, const VkMemoryMapInfoKHR* info, void** pp);
 #endif

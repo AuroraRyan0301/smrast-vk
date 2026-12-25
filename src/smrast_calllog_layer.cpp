@@ -922,7 +922,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     // Spec-compliant: ONLY return hook if the underlying device/ICD actually exposes the command!
     #define HK(fn) if (!strcmp(n, "vk" #fn)) return dd->fn ? (PFN_vkVoidFunction)hk_##fn : nullptr
     HK(DestroyDevice); HK(GetDeviceQueue); HK(GetDeviceQueue2);
-    HK(AllocateMemory); HK(FreeMemory); HK(MapMemory); HK(UnmapMemory);
+    HK(AllocateMemory); HK(FreeMemory); HK(MapMemory); HK(UnmapMemory); HK(FlushMappedMemoryRanges);
 #ifdef VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
     HK(MapMemory2KHR); HK(UnmapMemory2KHR);
 #endif
