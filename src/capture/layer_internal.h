@@ -4,6 +4,7 @@
 #include "smrast_calllog.h"
 #include "smrast_seccmd.h"
 #include "smrast/capture/mid_session_snapshot.h"
+#include "skip_render.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,9 @@ struct CbRec {
     VkCommandPool pool = VK_NULL_HANDLE;
     bool is_secondary = false;
     bool has_exec_cmds = false;
+    bool sr_is_reusable = false;
+    bool sr_bound_gfx_keep_live = false;
+    uint32_t sr_active_occ_queries = 0u;
     std::vector<SmSecCmd> cmds;
     std::vector<smrast::capture::CbSnapOp> snap_ops;
     struct ActiveRp {
@@ -747,6 +751,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateQueryPool(VkDevice d, const VkQueryPoolC
 VKAPI_ATTR void VKAPI_CALL hk_DestroyQueryPool(VkDevice d, VkQueryPool qp, const VkAllocationCallbacks* c);
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPool(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc);
 VKAPI_ATTR void VKAPI_CALL hk_ResetQueryPoolEXT(VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc);
+VKAPI_ATTR VkResult VKAPI_CALL hk_GetQueryPoolResults(
+    VkDevice d, VkQueryPool qp, uint32_t fq, uint32_t qc, size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags fl);
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateAccelerationStructureKHR(
     VkDevice d, const VkAccelerationStructureCreateInfoKHR* ci, const VkAllocationCallbacks* c, VkAccelerationStructureKHR* out);

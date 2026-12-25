@@ -448,6 +448,9 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyDevice(VkDevice d, const VkAllocatio
     if (sm_calllog_is_snapshot_mode()) {
         smrast::capture::mid_session_tracker().on_device_destroyed(d, no_devs_left);
     }
+    if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        smrast::capture::skip_render().on_destroy_device(d);
+    }
     if (dd) {
         dd->cb_epoch.fetch_add(1u, std::memory_order_seq_cst);
         // Do NOT call sm_calllog_shutdown() here: DX12/vkd3d-proton creates & destroys temporary probe VkDevices
@@ -940,7 +943,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(CreateDescriptorUpdateTemplate); HK(CreateDescriptorUpdateTemplateKHR);
     HK(DestroyDescriptorUpdateTemplate); HK(DestroyDescriptorUpdateTemplateKHR);
     HK(UpdateDescriptorSetWithTemplate); HK(UpdateDescriptorSetWithTemplateKHR);
-    HK(CreateQueryPool); HK(DestroyQueryPool); HK(ResetQueryPool); HK(ResetQueryPoolEXT);
+    HK(CreateQueryPool); HK(DestroyQueryPool); HK(ResetQueryPool); HK(ResetQueryPoolEXT); HK(GetQueryPoolResults);
     HK(CreateSwapchainKHR); HK(DestroySwapchainKHR); HK(GetSwapchainImagesKHR);
     HK(AcquireNextImageKHR); HK(AcquireNextImage2KHR); HK(QueuePresentKHR);
 #ifdef VK_KHR_present_wait
