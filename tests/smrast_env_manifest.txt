@@ -56,6 +56,7 @@ SMRAST_CAP_QUIET                           script
 SMRAST_CAP_SINGLE_QF                       script
 SMRAST_COMMIT_SHA                          script
 SMRAST_CPU_PROF                            internal_knob
+SMRAST_CPU_REMAP_RANGE                     capture
 SMRAST_CTS_GPU_NAME                script         Override GPU display name recorded in docs/CTS_DASHBOARD.md
 SMRAST_CURAST_DEP_MAX_PX                   internal_knob
 SMRAST_CURAST_MAX_PX                       internal_knob

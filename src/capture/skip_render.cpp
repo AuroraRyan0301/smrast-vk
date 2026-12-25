@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <mutex>
 #include <queue>
 #include <vector>
@@ -585,6 +586,30 @@ void SkipRenderController::on_destroy_device(VkDevice dev) {
             else ++it;
         }
     }
+    {
+        std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+        for (auto it = mem_host_visible_.begin(); it != mem_host_visible_.end(); ) {
+            if (it->first.dev == dk) it = mem_host_visible_.erase(it);
+            else ++it;
+        }
+        for (auto it = buf_host_visible_.begin(); it != buf_host_visible_.end(); ) {
+            if (it->first.dev == dk) it = buf_host_visible_.erase(it);
+            else ++it;
+        }
+        for (auto it = iview_to_img_.begin(); it != iview_to_img_.end(); ) {
+            if (it->first.dev == dk) it = iview_to_img_.erase(it);
+            else ++it;
+        }
+        for (auto it = fb_images_.begin(); it != fb_images_.end(); ) {
+            if (it->first.dev == dk) it = fb_images_.erase(it);
+            else ++it;
+        }
+        for (auto it = readback_rt_imgs_.begin(); it != readback_rt_imgs_.end(); ) {
+            if (it->dev == dk) it = readback_rt_imgs_.erase(it);
+            else ++it;
+        }
+        readback_rt_count_.store(static_cast<uint32_t>(readback_rt_imgs_.size()), std::memory_order_release);
+    }
 }
 
 void SkipRenderController::on_create_shader_module(
@@ -763,8 +788,194 @@ bool SkipRenderController::should_spoof_occlusion_pool(VkDevice dev, VkQueryPool
     return is_active() || it->second.touched_while_skipping;
 }
 
+void SkipRenderController::on_allocate_memory(VkDevice dev, VkDeviceMemory mem, bool is_host_visible) {
+    if (mem == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    mem_host_visible_[make_key(dev, reinterpret_cast<uint64_t>(mem))] = is_host_visible;
+}
+
+void SkipRenderController::on_free_memory(VkDevice dev, VkDeviceMemory mem) {
+    if (mem == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    mem_host_visible_.erase(make_key(dev, reinterpret_cast<uint64_t>(mem)));
+}
+
+void SkipRenderController::on_bind_buffer_memory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem) {
+    if (buf == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    auto it = mem_host_visible_.find(make_key(dev, reinterpret_cast<uint64_t>(mem)));
+    const bool is_hv = (it != mem_host_visible_.end()) ? it->second : false;
+    buf_host_visible_[make_key(dev, reinterpret_cast<uint64_t>(buf))] = is_hv;
+}
+
+void SkipRenderController::on_destroy_buffer(VkDevice dev, VkBuffer buf) {
+    if (buf == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    buf_host_visible_.erase(make_key(dev, reinterpret_cast<uint64_t>(buf)));
+}
+
+void SkipRenderController::on_create_image_view(VkDevice dev, VkImageView view, VkImage img) {
+    if (view == VK_NULL_HANDLE || img == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    iview_to_img_[make_key(dev, reinterpret_cast<uint64_t>(view))] = img;
+}
+
+void SkipRenderController::on_destroy_image_view(VkDevice dev, VkImageView view) {
+    if (view == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    iview_to_img_.erase(make_key(dev, reinterpret_cast<uint64_t>(view)));
+}
+
+void SkipRenderController::on_create_framebuffer(
+    VkDevice dev, VkFramebuffer fb, const VkFramebufferCreateInfo* ci) {
+    if (fb == VK_NULL_HANDLE || !ci) return;
+    if ((ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0u || !ci->pAttachments || ci->attachmentCount == 0u) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    std::vector<VkImage> imgs;
+    imgs.reserve(ci->attachmentCount);
+    for (uint32_t i = 0u; i < ci->attachmentCount; ++i) {
+        const VkImageView v = ci->pAttachments[i];
+        if (v == VK_NULL_HANDLE) continue;
+        auto it = iview_to_img_.find(make_key(dev, reinterpret_cast<uint64_t>(v)));
+        if (it != iview_to_img_.end() && it->second != VK_NULL_HANDLE) {
+            if (std::find(imgs.begin(), imgs.end(), it->second) == imgs.end()) {
+                imgs.push_back(it->second);
+            }
+        }
+    }
+    if (!imgs.empty()) {
+        fb_images_[make_key(dev, reinterpret_cast<uint64_t>(fb))] = std::move(imgs);
+    } else {
+        fb_images_.erase(make_key(dev, reinterpret_cast<uint64_t>(fb)));
+    }
+}
+
+void SkipRenderController::on_destroy_framebuffer(VkDevice dev, VkFramebuffer fb) {
+    if (fb == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    fb_images_.erase(make_key(dev, reinterpret_cast<uint64_t>(fb)));
+}
+
+void SkipRenderController::on_destroy_image(VkDevice dev, VkImage img) {
+    if (img == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    if (readback_rt_imgs_.erase(make_key(dev, reinterpret_cast<uint64_t>(img))) > 0u) {
+        readback_rt_count_.store(static_cast<uint32_t>(readback_rt_imgs_.size()), std::memory_order_release);
+    }
+}
+
+void SkipRenderController::mark_image_readback_rt(VkDevice dev, VkImage img) {
+    if (img == VK_NULL_HANDLE) return;
+    std::unique_lock<std::shared_mutex> lk(rt_mtx_);
+    if (readback_rt_imgs_.insert(make_key(dev, reinterpret_cast<uint64_t>(img))).second) {
+        readback_rt_count_.store(static_cast<uint32_t>(readback_rt_imgs_.size()), std::memory_order_release);
+    }
+}
+
+bool SkipRenderController::is_image_readback_rt(VkDevice dev, VkImage img) const {
+    if (img == VK_NULL_HANDLE || readback_rt_count_.load(std::memory_order_acquire) == 0u) return false;
+    std::shared_lock<std::shared_mutex> lk(rt_mtx_);
+    return readback_rt_imgs_.find(make_key(dev, reinterpret_cast<uint64_t>(img))) != readback_rt_imgs_.end();
+}
+
+void SkipRenderController::on_copy_image_to_buffer(VkDevice dev, VkImage src_img, VkBuffer dst_buf) {
+    if (src_img == VK_NULL_HANDLE || dst_buf == VK_NULL_HANDLE) return;
+    bool is_hv = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(rt_mtx_);
+        auto it = buf_host_visible_.find(make_key(dev, reinterpret_cast<uint64_t>(dst_buf)));
+        if (it != buf_host_visible_.end()) is_hv = it->second;
+    }
+    if (is_hv) {
+        mark_image_readback_rt(dev, src_img);
+    }
+}
+
+bool SkipRenderController::framebuffer_targets_readback_rt(VkDevice dev, VkFramebuffer fb) const {
+    if (fb == VK_NULL_HANDLE || readback_rt_count_.load(std::memory_order_acquire) == 0u) return false;
+    std::shared_lock<std::shared_mutex> lk(rt_mtx_);
+    auto it = fb_images_.find(make_key(dev, reinterpret_cast<uint64_t>(fb)));
+    if (it == fb_images_.end()) return false;
+    for (VkImage img : it->second) {
+        if (readback_rt_imgs_.find(make_key(dev, reinterpret_cast<uint64_t>(img))) != readback_rt_imgs_.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SkipRenderController::render_pass_targets_readback_rt(
+    VkDevice dev, const VkRenderPassBeginInfo* rbi) const {
+    if (!rbi || readback_rt_count_.load(std::memory_order_acquire) == 0u) return false;
+    std::shared_lock<std::shared_mutex> lk(rt_mtx_);
+    if (readback_rt_imgs_.empty()) return false;
+    // Check imageless framebuffer attachment views first (if present)
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(rbi->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+            const auto* abi = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(n);
+            if (abi->pAttachments) {
+                for (uint32_t i = 0u; i < abi->attachmentCount; ++i) {
+                    const VkImageView v = abi->pAttachments[i];
+                    if (v == VK_NULL_HANDLE) continue;
+                    auto vit = iview_to_img_.find(make_key(dev, reinterpret_cast<uint64_t>(v)));
+                    if (vit != iview_to_img_.end() &&
+                        readback_rt_imgs_.find(make_key(dev, reinterpret_cast<uint64_t>(vit->second))) !=
+                            readback_rt_imgs_.end()) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    // Check standard framebuffer attachments
+    if (rbi->framebuffer != VK_NULL_HANDLE) {
+        auto it = fb_images_.find(make_key(dev, reinterpret_cast<uint64_t>(rbi->framebuffer)));
+        if (it != fb_images_.end()) {
+            for (VkImage img : it->second) {
+                if (readback_rt_imgs_.find(make_key(dev, reinterpret_cast<uint64_t>(img))) !=
+                    readback_rt_imgs_.end()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool SkipRenderController::rendering_targets_readback_rt(
+    VkDevice dev, const VkRenderingInfo* ri) const {
+    if (!ri || readback_rt_count_.load(std::memory_order_acquire) == 0u) return false;
+    std::shared_lock<std::shared_mutex> lk(rt_mtx_);
+    if (readback_rt_imgs_.empty()) return false;
+    auto view_is_readback = [&](VkImageView v) -> bool {
+        if (v == VK_NULL_HANDLE) return false;
+        auto vit = iview_to_img_.find(make_key(dev, reinterpret_cast<uint64_t>(v)));
+        if (vit == iview_to_img_.end()) return false;
+        return readback_rt_imgs_.find(make_key(dev, reinterpret_cast<uint64_t>(vit->second))) !=
+               readback_rt_imgs_.end();
+    };
+    if (ri->pColorAttachments) {
+        for (uint32_t i = 0u; i < ri->colorAttachmentCount; ++i) {
+            if (view_is_readback(ri->pColorAttachments[i].imageView) ||
+                view_is_readback(ri->pColorAttachments[i].resolveImageView)) {
+                return true;
+            }
+        }
+    }
+    if (ri->pDepthAttachment &&
+        (view_is_readback(ri->pDepthAttachment->imageView) ||
+         view_is_readback(ri->pDepthAttachment->resolveImageView))) {
+        return true;
+    }
+    return false;
+}
+
 bool SkipRenderController::should_drop_draw(
-    bool is_reusable, PipelineKeepReason bound_gfx_keep_reason, uint32_t active_occ_queries) {
+    bool is_reusable, PipelineKeepReason bound_gfx_keep_reason,
+    uint32_t active_occ_queries, bool rp_keep_live) {
     if (!is_active()) return false;
     draws_logged_.fetch_add(1u, std::memory_order_relaxed);
     if (is_reusable) {
@@ -779,6 +990,10 @@ bool SkipRenderController::should_drop_draw(
         draws_kept_depth_prepass_.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
+    if (rp_keep_live) {
+        draws_kept_readback_rt_.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
     if (active_occ_queries > 0u && !spoof_occlusion_enabled()) {
         draws_kept_occlusion_.fetch_add(1u, std::memory_order_relaxed);
         return false;
@@ -788,11 +1003,13 @@ bool SkipRenderController::should_drop_draw(
 }
 
 bool SkipRenderController::should_drop_draw(
-    bool is_reusable, bool bound_gfx_keep_live, uint32_t active_occ_queries) {
+    bool is_reusable, bool bound_gfx_keep_live,
+    uint32_t active_occ_queries, bool rp_keep_live) {
     return should_drop_draw(
         is_reusable,
         bound_gfx_keep_live ? PipelineKeepReason::ShaderSideEffect : PipelineKeepReason::Drop,
-        active_occ_queries);
+        active_occ_queries,
+        rp_keep_live);
 }
 
 bool SkipRenderController::should_drop_raytrace(bool is_reusable) {
@@ -813,6 +1030,7 @@ SkipRenderStats SkipRenderController::stats() const {
     s.draws_dropped        = draws_dropped_.load(std::memory_order_relaxed);
     s.draws_kept_fs_sidefx     = draws_kept_fs_sidefx_.load(std::memory_order_relaxed);
     s.draws_kept_depth_prepass = draws_kept_depth_prepass_.load(std::memory_order_relaxed);
+    s.draws_kept_readback_rt   = draws_kept_readback_rt_.load(std::memory_order_relaxed);
     s.draws_kept_occlusion     = draws_kept_occlusion_.load(std::memory_order_relaxed);
     s.draws_kept_reusable  = draws_kept_reusable_.load(std::memory_order_relaxed);
     s.rt_logged            = rt_logged_.load(std::memory_order_relaxed);
@@ -826,6 +1044,7 @@ void SkipRenderController::reset_stats() {
     draws_dropped_.store(0u, std::memory_order_relaxed);
     draws_kept_fs_sidefx_.store(0u, std::memory_order_relaxed);
     draws_kept_depth_prepass_.store(0u, std::memory_order_relaxed);
+    draws_kept_readback_rt_.store(0u, std::memory_order_relaxed);
     draws_kept_occlusion_.store(0u, std::memory_order_relaxed);
     draws_kept_reusable_.store(0u, std::memory_order_relaxed);
     rt_logged_.store(0u, std::memory_order_relaxed);
@@ -840,7 +1059,7 @@ void SkipRenderController::log_stats_summary(const char* tag, uint64_t frame_id)
                            : 0.0;
     fprintf(stderr,
             "[SmCallLog-SkipRender] %s(f=%llu): draws_logged=%llu draws_dropped=%llu (%.1f%%) "
-            "draws_kept_fs_sidefx=%llu draws_kept_depth_prepass=%llu draws_kept_occlusion=%llu draws_kept_reusable=%llu "
+            "draws_kept_fs_sidefx=%llu draws_kept_depth_prepass=%llu draws_kept_readback_rt=%llu draws_kept_occlusion=%llu draws_kept_reusable=%llu "
             "rt_dropped=%llu/%llu occ_spoofed=%llu\n",
             tag ? tag : "Stats",
             (unsigned long long)frame_id,
@@ -849,6 +1068,7 @@ void SkipRenderController::log_stats_summary(const char* tag, uint64_t frame_id)
             pct,
             (unsigned long long)s.draws_kept_fs_sidefx,
             (unsigned long long)s.draws_kept_depth_prepass,
+            (unsigned long long)s.draws_kept_readback_rt,
             (unsigned long long)s.draws_kept_occlusion,
             (unsigned long long)s.draws_kept_reusable,
             (unsigned long long)s.rt_dropped,

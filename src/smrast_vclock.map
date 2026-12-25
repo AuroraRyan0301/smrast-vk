@@ -9,6 +9,24 @@ GLIBC_2.2.5 {
         sigaction;
 };
 
+GLIBC_2.3.4 {
+    global:
+        sched_setaffinity;
+        sched_getaffinity;
+        pthread_setaffinity_np;
+        pthread_getaffinity_np;
+};
+
+GLIBC_2.32 {
+    global:
+        pthread_getaffinity_np;
+};
+
+GLIBC_2.34 {
+    global:
+        pthread_setaffinity_np;
+};
+
 PULSE_0 {
     global:
         pa_stream_new;

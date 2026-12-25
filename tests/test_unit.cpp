@@ -11920,3 +11920,225 @@ TEST_CASE("tier3 skip_render: SKIP_RENDER_KEEP_DEPTH preserves Depth-Only Prepas
     ctrl.on_create_graphics_pipeline(dev, p_depth_off, &gp_dyn_depth);
     CHECK(ctrl.pipeline_keep_reason(dev, p_depth_off) == PipelineKeepReason::Drop);
 }
+
+TEST_CASE("snapshot recompress & CAS: multi-AS ASBL (all-zero, small <4KiB, large >64KiB) round-trips bit-exactly") {
+    using namespace smrast::replay;
+    const std::string tmp_dir = "/tmp/smrast_test_asbl_recomp_" + std::to_string((unsigned long long)getpid());
+    mkdir(tmp_dir.c_str(), 0755);
+    const std::string src_snap  = tmp_dir + "/src.smsn";
+    const std::string rec_snap  = tmp_dir + "/recomp.smsn";
+    const std::string cas_snap  = tmp_dir + "/cas.smsn";
+    const std::string cas_dir   = tmp_dir + "/cas";
+
+    auto make_asbl_prefix = [](uint64_t asid, uint64_t ser_sz) {
+        std::vector<uint8_t> pref(16u, 0u);
+        std::memcpy(pref.data() + 0u, &asid, 8u);
+        std::memcpy(pref.data() + 8u, &ser_sz, 8u);
+        return pref;
+    };
+
+    // 3 realistic ASBL sections matching silent_hill_2 / DXR titles:
+    //  1) All-zero serialized AS blob (previously triggered kSnapCodecAllZero -> sec.data.size()==0 -> "malformed ASBL prefix"!)
+    //  2) Small non-zero serialized AS blob (<4 KiB, stays inline under CAS & recompress)
+    //  3) Large non-zero serialized AS blob (>64 KiB, chunked into CAS under CAS mode)
+    const uint64_t as1_id = 0x1001ull;
+    const std::vector<uint8_t> as1_data(256u, 0u);
+    const std::vector<uint8_t> as1_pref = make_asbl_prefix(as1_id, as1_data.size());
+
+    const uint64_t as2_id = 0x1002ull;
+    std::vector<uint8_t> as2_data(1536u);
+    for (size_t i = 0; i < as2_data.size(); ++i) as2_data[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    const std::vector<uint8_t> as2_pref = make_asbl_prefix(as2_id, as2_data.size());
+
+    const uint64_t as3_id = 0x1003ull;
+    std::vector<uint8_t> as3_data(96u * 1024u);
+    for (size_t i = 0; i < as3_data.size(); ++i) as3_data[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    const std::vector<uint8_t> as3_pref = make_asbl_prefix(as3_id, as3_data.size());
+
+    SnapshotHeader hdr{};
+    hdr.trace_digest_sha256 = "ASBL_RECOMPRESS_TEST";
+    hdr.frame_id = 42ull;
+    hdr.icd_kind = "hw";
+    hdr.counts.asses = 3u;
+
+    std::string err, sha_hex;
+    {
+        SnapshotWriter w;
+        REQUIRE(w.open(src_snap, hdr, 1, 2, &err));
+        REQUIRE(w.write_section(kSnapSecAsBlob, as1_pref.data(), as1_pref.size(), as1_data.data(), as1_data.size(), false, &err));
+        REQUIRE(w.write_section(kSnapSecAsBlob, as2_pref.data(), as2_pref.size(), as2_data.data(), as2_data.size(), false, &err));
+        REQUIRE(w.write_section(kSnapSecAsBlob, as3_pref.data(), as3_pref.size(), as3_data.data(), as3_data.size(), false, &err));
+        REQUIRE(w.finish(sha_hex, &err));
+    }
+
+    // Mode 1: --snapshot-recompress (cas_dir == "")
+    SnapCasStats st_rec{};
+    REQUIRE(snap_compress_to_cas(src_snap, rec_snap, "", 6, 2, st_rec, &err));
+    // Mode 2: CAS compression (cas_dir non-empty)
+    SnapCasStats st_cas{};
+    REQUIRE(snap_compress_to_cas(src_snap, cas_snap, cas_dir, 6, 2, st_cas, &err));
+
+    ZstdDec dec;
+    REQUIRE(dec.init());
+    auto verify_snap = [&](const std::string& path, bool with_cas) {
+        SnapshotHeader vh{};
+        REQUIRE(verify_replay_snapshot_file(path, vh, &err));
+        SnapshotReader r;
+        if (with_cas) r.add_cas_dir(cas_dir);
+        SnapshotHeader rh{};
+        REQUIRE(r.open(path, dec, rh, &err));
+
+        struct Expect { uint64_t id; const std::vector<uint8_t>* data; };
+        const Expect exp[] = {{as1_id, &as1_data}, {as2_id, &as2_data}, {as3_id, &as3_data}};
+        for (const auto& e : exp) {
+            SnapshotSectionView sec{};
+            bool eof = false;
+            REQUIRE(r.next_section(sec, eof, &err));
+            CHECK_FALSE(eof);
+            CHECK_EQ(sec.tag, kSnapSecAsBlob);
+            CHECK_FALSE(sec.is_all_zero());
+            REQUIRE(sec.prefix.size() == 16u);
+            uint64_t got_id = 0ull, got_sz = 0ull;
+            std::memcpy(&got_id, sec.prefix.data() + 0u, 8u);
+            std::memcpy(&got_sz, sec.prefix.data() + 8u, 8u);
+            CHECK_EQ(got_id, e.id);
+            CHECK_EQ(got_sz, e.data->size());
+            CHECK_EQ(sec.data_raw_len, e.data->size());
+            CHECK_EQ(sec.data.size(), e.data->size());
+            CHECK(sec.data == *e.data);
+        }
+        SnapshotSectionView end_sec{};
+        bool eof = false;
+        REQUIRE(r.next_section(end_sec, eof, &err));
+        CHECK(eof);
+    };
+
+    verify_snap(rec_snap, false);
+    verify_snap(cas_snap, true);
+
+    // Cleanup temp files
+    unlink(src_snap.c_str());
+    unlink(rec_snap.c_str());
+    unlink(cas_snap.c_str());
+    if (DIR* cd = opendir(cas_dir.c_str())) {
+        while (auto* de = readdir(cd)) {
+            if (de->d_name[0] == '.') continue;
+            std::string p = cas_dir + "/" + de->d_name;
+            unlink(p.c_str());
+        }
+        closedir(cd);
+    }
+    rmdir(cas_dir.c_str());
+    rmdir(tmp_dir.c_str());
+}
+
+TEST_CASE("tier3 skip_render: causal color-RT readback tracker keeps readback RTs live (classic, imageless, dynamic) and tracks draws_kept_readback_rt") {
+    using namespace smrast::capture;
+
+    SkipRenderController ctrl;
+    SkipRenderConfig cfg{};
+    cfg.enabled = true;
+    cfg.warmup_frames = 0u;
+    cfg.spoof_occlusion = true;
+    cfg.skip_raytrace = true;
+    cfg.keep_depth_only = true;
+    ctrl.configure(cfg);
+    ctrl.on_recording_start();
+
+    const VkDevice dev = reinterpret_cast<VkDevice>(0xD100ull);
+    const VkDeviceMemory mem_hv  = reinterpret_cast<VkDeviceMemory>(0x2101ull);
+    const VkDeviceMemory mem_dev = reinterpret_cast<VkDeviceMemory>(0x2102ull);
+    const VkBuffer buf_hv  = reinterpret_cast<VkBuffer>(0x3101ull);
+    const VkBuffer buf_dev = reinterpret_cast<VkBuffer>(0x3102ull);
+    const VkImage img_hzb  = reinterpret_cast<VkImage>(0x4101ull);
+    const VkImage img_pbr  = reinterpret_cast<VkImage>(0x4102ull);
+    const VkImageView view_hzb = reinterpret_cast<VkImageView>(0x5101ull);
+    const VkImageView view_pbr = reinterpret_cast<VkImageView>(0x5102ull);
+    const VkFramebuffer fb_hzb = reinterpret_cast<VkFramebuffer>(0x6101ull);
+    const VkFramebuffer fb_pbr = reinterpret_cast<VkFramebuffer>(0x6102ull);
+    const VkFramebuffer fb_imageless = reinterpret_cast<VkFramebuffer>(0x6103ull);
+
+    ctrl.on_allocate_memory(dev, mem_hv, /*is_host_visible=*/true);
+    ctrl.on_allocate_memory(dev, mem_dev, /*is_host_visible=*/false);
+    ctrl.on_bind_buffer_memory(dev, buf_hv, mem_hv);
+    ctrl.on_bind_buffer_memory(dev, buf_dev, mem_dev);
+    ctrl.on_create_image_view(dev, view_hzb, img_hzb);
+    ctrl.on_create_image_view(dev, view_pbr, img_pbr);
+
+    VkFramebufferCreateInfo fbci_hzb{};
+    fbci_hzb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbci_hzb.attachmentCount = 1u;
+    fbci_hzb.pAttachments = &view_hzb;
+    ctrl.on_create_framebuffer(dev, fb_hzb, &fbci_hzb);
+
+    VkFramebufferCreateInfo fbci_pbr{};
+    fbci_pbr.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbci_pbr.attachmentCount = 1u;
+    fbci_pbr.pAttachments = &view_pbr;
+    ctrl.on_create_framebuffer(dev, fb_pbr, &fbci_pbr);
+
+    VkRenderPassBeginInfo rbi_hzb{};
+    rbi_hzb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi_hzb.framebuffer = fb_hzb;
+
+    VkRenderPassBeginInfo rbi_pbr{};
+    rbi_pbr.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi_pbr.framebuffer = fb_pbr;
+
+    VkRenderingAttachmentInfo dyn_att_hzb{};
+    dyn_att_hzb.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    dyn_att_hzb.imageView = view_hzb;
+    VkRenderingInfo ri_hzb{};
+    ri_hzb.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri_hzb.colorAttachmentCount = 1u;
+    ri_hzb.pColorAttachments = &dyn_att_hzb;
+
+    VkRenderPassAttachmentBeginInfo imgless_abi{};
+    imgless_abi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO;
+    imgless_abi.attachmentCount = 1u;
+    imgless_abi.pAttachments = &view_hzb;
+    VkRenderPassBeginInfo rbi_imgless{};
+    rbi_imgless.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi_imgless.pNext = &imgless_abi;
+    rbi_imgless.framebuffer = fb_imageless;
+
+    // 1. Before any HOST_VISIBLE readback copy, normal color RT is dropped.
+    CHECK_FALSE(ctrl.is_image_readback_rt(dev, img_hzb));
+    CHECK_FALSE(ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb));
+    CHECK_FALSE(ctrl.rendering_targets_readback_rt(dev, &ri_hzb));
+    CHECK(ctrl.should_drop_draw(false, PipelineKeepReason::Drop, 0u,
+                                ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb)));
+
+    // 2. CopyImageToBuffer into a DEVICE_LOCAL (non-HOST_VISIBLE) buffer does NOT mark readback RT.
+    ctrl.on_copy_image_to_buffer(dev, img_hzb, buf_dev);
+    CHECK_FALSE(ctrl.is_image_readback_rt(dev, img_hzb));
+    CHECK_FALSE(ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb));
+
+    // 3. CopyImageToBuffer into a HOST_VISIBLE buffer marks img_hzb as readback RT!
+    ctrl.on_copy_image_to_buffer(dev, img_hzb, buf_hv);
+    CHECK(ctrl.is_image_readback_rt(dev, img_hzb));
+    CHECK_FALSE(ctrl.is_image_readback_rt(dev, img_pbr));
+
+    // Classic RenderPass, Imageless Framebuffer, and Dynamic Rendering targeting img_hzb all keep live!
+    CHECK(ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb));
+    CHECK(ctrl.render_pass_targets_readback_rt(dev, &rbi_imgless));
+    CHECK(ctrl.rendering_targets_readback_rt(dev, &ri_hzb));
+    CHECK_FALSE(ctrl.render_pass_targets_readback_rt(dev, &rbi_pbr));
+
+    CHECK_FALSE(ctrl.should_drop_draw(false, PipelineKeepReason::Drop, 0u,
+                                      ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb)));
+    CHECK_FALSE(ctrl.should_drop_draw(false, PipelineKeepReason::Drop, 0u,
+                                      ctrl.rendering_targets_readback_rt(dev, &ri_hzb)));
+    CHECK(ctrl.should_drop_draw(false, PipelineKeepReason::Drop, 0u,
+                                ctrl.render_pass_targets_readback_rt(dev, &rbi_pbr)));
+
+    const SkipRenderStats st = ctrl.stats();
+    CHECK_EQ(st.draws_logged, 4u);
+    CHECK_EQ(st.draws_dropped, 2u);
+    CHECK_EQ(st.draws_kept_readback_rt, 2u);
+
+    // 4. Destroying img_hzb clears its readback-RT flag so recycled handles don't leak.
+    ctrl.on_destroy_image(dev, img_hzb);
+    CHECK_FALSE(ctrl.is_image_readback_rt(dev, img_hzb));
+    CHECK_FALSE(ctrl.render_pass_targets_readback_rt(dev, &rbi_hzb));
+}

@@ -1915,6 +1915,10 @@ bool snap_compress_to_cas(const std::string& src_path, const std::string& dst_pa
                               sec.tag == kSnapSecImgSubres ||
                               sec.tag == kSnapSecImgBatch ||
                               sec.tag == kSnapSecAsBlob);
+        // Only MEMC and IMSR natively emit kSnapCodecAllZero; IMSB and ASBL expect
+        // their raw payload buffer intact (matching mid_session_tracker & engine_snapshot).
+        const bool allow_zero_opt = (sec.tag == kSnapSecMemChunk ||
+                                     sec.tag == kSnapSecImgSubres);
         if (use_cas && is_bulk && !sec.is_all_zero() && sec.data.size() >= 4u * 1024u) {
             out_stats.raw_bulk_bytes += sec.data.size();
             cas_table.clear();
@@ -2034,7 +2038,7 @@ bool snap_compress_to_cas(const std::string& src_path, const std::string& dst_pa
             if (!writer.write_section(sec.tag,
                                       sec.prefix.empty() ? nullptr : sec.prefix.data(), sec.prefix.size(),
                                       sec.data.empty() ? nullptr : sec.data.data(), sec.data.size(),
-                                      is_bulk, err_out)) {
+                                      allow_zero_opt, err_out)) {
                 writer.abort();
                 return false;
             }

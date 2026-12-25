@@ -137,6 +137,7 @@ struct CbRec {
     bool sr_is_reusable = false;
     smrast::capture::PipelineKeepReason sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
     uint32_t sr_active_occ_queries = 0u;
+    bool sr_rp_keep_live = false;
     std::vector<SmSecCmd> cmds;
     std::vector<smrast::capture::CbSnapOp> snap_ops;
     struct ActiveRp {

@@ -362,7 +362,7 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdBindIndexBuffer2KHR(VkCommandBuffer cb, VkBuffe
 static inline bool sr_should_drop_draw_for_cb(const CbRec* rec) {
     auto& sr = smrast::capture::skip_render();
     if (__builtin_expect(!sr.is_active(), 1)) return false;
-    return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_reason, rec->sr_active_occ_queries);
+    return sr.should_drop_draw(rec->sr_is_reusable, rec->sr_bound_gfx_keep_reason, rec->sr_active_occ_queries, rec->sr_rp_keep_live);
 }
 
 VKAPI_ATTR void VKAPI_CALL hk_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
@@ -427,7 +427,7 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b
     dd->CmdDispatchIndirect(cb, b, off);
 }
 
-static void rec_begin_rp(CbRec* rec, const VkRenderPassBeginInfo* rbi) {
+static void rec_begin_rp(DevData* dd, CbRec* rec, const VkRenderPassBeginInfo* rbi) {
     if (!rbi) return;
     SmSecCmd c{}; c.type = SmSecCmd::BEGIN_RP;
     c.h[0] = (uint64_t)(uintptr_t)rbi->renderPass; c.h[1] = (uint64_t)(uintptr_t)rbi->framebuffer;
@@ -437,6 +437,9 @@ static void rec_begin_rp(CbRec* rec, const VkRenderPassBeginInfo* rbi) {
     if (rbi->clearValueCount && rbi->pClearValues)
         append_bytes(c.blob, rbi->pClearValues, rbi->clearValueCount * sizeof(VkClearValue));
     rec->cmds.push_back(std::move(c));
+    if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        rec->sr_rp_keep_live = smrast::capture::skip_render().render_pass_targets_readback_rt(dd->device, rbi);
+    }
     if (sm_calllog_is_snapshot_mode()) {
         CbRec::ActiveRp arp{};
         arp.rp = rbi->renderPass;
@@ -455,6 +458,7 @@ static void rec_begin_rp(CbRec* rec, const VkRenderPassBeginInfo* rbi) {
 }
 static void rec_end_rp(CbRec* rec) {
     SmSecCmd c{}; c.type = SmSecCmd::END_RP; rec->cmds.push_back(std::move(c));
+    rec->sr_rp_keep_live = false;
     if (sm_calllog_is_snapshot_mode() && !rec->active_rps.empty()) {
         CbRec::ActiveRp arp = std::move(rec->active_rps.back());
         rec->active_rps.pop_back();
@@ -466,15 +470,15 @@ static void rec_end_rp(CbRec* rec) {
     }
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* rbi, VkSubpassContents sc) {
-    REC_BEGIN(cb) rec_begin_rp(rec, rbi); REC_END()
+    REC_BEGIN(cb) rec_begin_rp(dd, rec, rbi); REC_END()
     dd->CmdBeginRenderPass(cb, rbi, sc);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* rbi, const VkSubpassBeginInfo* sbi) {
-    REC_BEGIN(cb) rec_begin_rp(rec, rbi); REC_END()
+    REC_BEGIN(cb) rec_begin_rp(dd, rec, rbi); REC_END()
     dd->CmdBeginRenderPass2(cb, rbi, sbi);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderPass2KHR(VkCommandBuffer cb, const VkRenderPassBeginInfo* rbi, const VkSubpassBeginInfo* sbi) {
-    REC_BEGIN(cb) rec_begin_rp(rec, rbi); REC_END()
+    REC_BEGIN(cb) rec_begin_rp(dd, rec, rbi); REC_END()
     dd->CmdBeginRenderPass2KHR(cb, rbi, sbi);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderPass(VkCommandBuffer cb) {
@@ -531,6 +535,9 @@ static void do_BeginRendering(PFN_vkCmdBeginRendering fn, VkCommandBuffer cb, co
             append_bytes(c.blob, &f, sizeof(f));
         }
         rec->cmds.push_back(std::move(c));
+        if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+            rec->sr_rp_keep_live = smrast::capture::skip_render().rendering_targets_readback_rt(dd->device, ri);
+        }
     }
     REC_END()
     fn(cb, ri);
@@ -538,11 +545,11 @@ static void do_BeginRendering(PFN_vkCmdBeginRendering fn, VkCommandBuffer cb, co
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) { do_BeginRendering(get_dev(cb)->CmdBeginRendering, cb, ri); }
 VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfo* ri) { do_BeginRendering(get_dev(cb)->CmdBeginRenderingKHR, cb, ri); }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRendering(VkCommandBuffer cb) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; REC_END()
     dd->CmdEndRendering(cb);
 }
 VKAPI_ATTR void VKAPI_CALL hk_CmdEndRenderingKHR(VkCommandBuffer cb) {
-    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); REC_END()
+    REC_BEGIN(cb) SmSecCmd c{}; c.type = SmSecCmd::END_REND; rec->cmds.push_back(std::move(c)); rec->sr_rp_keep_live = false; REC_END()
     dd->CmdEndRenderingKHR(cb);
 }
 
@@ -592,7 +599,16 @@ VKAPI_ATTR void VKAPI_CALL hk_CmdCopyBufferToImage2(VkCommandBuffer cb, const Vk
 VKAPI_ATTR void VKAPI_CALL hk_CmdCopyBufferToImage2KHR(VkCommandBuffer cb, const VkCopyBufferToImageInfo2* i) { do_CopyB2I2(get_dev(cb)->CmdCopyBufferToImage2KHR, cb, i); }
 
 VKAPI_ATTR void VKAPI_CALL hk_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t rc, const VkBufferImageCopy* r) {
-    REC_BEGIN(cb) if (rc && r) { SmSecCmd c{}; c.type = SmSecCmd::COPY_IMG_TO_BUF; c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d; c.u[0] = (uint32_t)sl; c.u[1] = rc; append_bytes(c.blob, r, rc * sizeof(VkBufferImageCopy)); rec->cmds.push_back(std::move(c)); } REC_END()
+    REC_BEGIN(cb)
+    if (rc && r) {
+        SmSecCmd c{}; c.type = SmSecCmd::COPY_IMG_TO_BUF; c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d; c.u[0] = (uint32_t)sl; c.u[1] = rc;
+        append_bytes(c.blob, r, rc * sizeof(VkBufferImageCopy));
+        rec->cmds.push_back(std::move(c));
+    }
+    if (__builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        smrast::capture::skip_render().on_copy_image_to_buffer(dd->device, s, d);
+    }
+    REC_END()
     dd->CmdCopyImageToBuffer(cb, s, sl, d, rc, r);
 }
 static void do_CopyI2B2(PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2* info) {
@@ -607,6 +623,9 @@ static void do_CopyI2B2(PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, cons
             append_bytes(c.blob, &r, sizeof(r));
         }
         rec->cmds.push_back(std::move(c));
+    }
+    if (info && __builtin_expect(smrast::capture::skip_render().is_enabled(), 0)) {
+        smrast::capture::skip_render().on_copy_image_to_buffer(dd->device, info->srcImage, info->dstBuffer);
     }
     REC_END()
     fn(cb, info);

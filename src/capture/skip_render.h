@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace smrast::capture {
 
@@ -41,6 +43,7 @@ struct SkipRenderStats {
     uint64_t draws_dropped = 0u;
     uint64_t draws_kept_fs_sidefx = 0u;
     uint64_t draws_kept_depth_prepass = 0u;
+    uint64_t draws_kept_readback_rt = 0u;
     uint64_t draws_kept_occlusion = 0u;
     uint64_t draws_kept_reusable = 0u;
     uint64_t rt_logged = 0u;
@@ -165,9 +168,28 @@ public:
     void on_reset_query_pool(VkDevice dev, VkQueryPool qp);
     bool should_spoof_occlusion_pool(VkDevice dev, VkQueryPool qp) const;
 
+    // Causal Color-RT Readback tracker (preserves GPU->CPU readback RTs such as UE4 FHZBOcclusionTester)
+    void on_allocate_memory(VkDevice dev, VkDeviceMemory mem, bool is_host_visible);
+    void on_free_memory(VkDevice dev, VkDeviceMemory mem);
+    void on_bind_buffer_memory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem);
+    void on_destroy_buffer(VkDevice dev, VkBuffer buf);
+    void on_create_image_view(VkDevice dev, VkImageView view, VkImage img);
+    void on_destroy_image_view(VkDevice dev, VkImageView view);
+    void on_create_framebuffer(VkDevice dev, VkFramebuffer fb, const VkFramebufferCreateInfo* ci);
+    void on_destroy_framebuffer(VkDevice dev, VkFramebuffer fb);
+    void on_destroy_image(VkDevice dev, VkImage img);
+    void mark_image_readback_rt(VkDevice dev, VkImage img);
+    bool is_image_readback_rt(VkDevice dev, VkImage img) const;
+    void on_copy_image_to_buffer(VkDevice dev, VkImage src_img, VkBuffer dst_buf);
+    bool framebuffer_targets_readback_rt(VkDevice dev, VkFramebuffer fb) const;
+    bool render_pass_targets_readback_rt(VkDevice dev, const VkRenderPassBeginInfo* rbi) const;
+    bool rendering_targets_readback_rt(VkDevice dev, const VkRenderingInfo* ri) const;
+
     // Lock-free per-draw & per-raytrace drop decisions (updates stats atomically)
-    bool should_drop_draw(bool is_reusable, PipelineKeepReason bound_gfx_keep_reason, uint32_t active_occ_queries);
-    bool should_drop_draw(bool is_reusable, bool bound_gfx_keep_live, uint32_t active_occ_queries);
+    bool should_drop_draw(bool is_reusable, PipelineKeepReason bound_gfx_keep_reason,
+                          uint32_t active_occ_queries, bool rp_keep_live = false);
+    bool should_drop_draw(bool is_reusable, bool bound_gfx_keep_live,
+                          uint32_t active_occ_queries, bool rp_keep_live = false);
     bool should_drop_raytrace(bool is_reusable);
     void record_occ_spoofed(uint64_t count = 1u);
 
@@ -221,10 +243,19 @@ private:
     mutable std::shared_mutex qp_mtx_;
     std::unordered_map<DevObjKey, QueryPoolInfo, DevObjKeyHash> query_pools_;
 
+    mutable std::shared_mutex rt_mtx_;
+    std::unordered_map<DevObjKey, bool, DevObjKeyHash> mem_host_visible_;
+    std::unordered_map<DevObjKey, bool, DevObjKeyHash> buf_host_visible_;
+    std::unordered_map<DevObjKey, VkImage, DevObjKeyHash> iview_to_img_;
+    std::unordered_map<DevObjKey, std::vector<VkImage>, DevObjKeyHash> fb_images_;
+    std::unordered_set<DevObjKey, DevObjKeyHash> readback_rt_imgs_;
+    std::atomic<uint32_t> readback_rt_count_{0u};
+
     std::atomic<uint64_t> draws_logged_{0u};
     std::atomic<uint64_t> draws_dropped_{0u};
     std::atomic<uint64_t> draws_kept_fs_sidefx_{0u};
     std::atomic<uint64_t> draws_kept_depth_prepass_{0u};
+    std::atomic<uint64_t> draws_kept_readback_rt_{0u};
     std::atomic<uint64_t> draws_kept_occlusion_{0u};
     std::atomic<uint64_t> draws_kept_reusable_{0u};
     std::atomic<uint64_t> rt_logged_{0u};

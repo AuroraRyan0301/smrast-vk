@@ -2805,6 +2805,8 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                     return false;
                 }
                 if (!ensure_stg(false)) return false;
+                const bool batch_all_zero = sec.is_all_zero();
+                const size_t batch_payload_len = batch_all_zero ? static_cast<size_t>(sec.data_raw_len) : sec.data.size();
                 size_t data_off = 0u;
                 for (uint32_t bi = 0u; bi < bcnt; ++bi) {
                     uint64_t iid = 0ull, rbytes = 0ull;
@@ -2826,7 +2828,7 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                         return false;
                     }
                     if (!is_z) {
-                        if (rbytes > sec.data.size() - data_off) {
+                        if (rbytes > batch_payload_len - data_off) {
                             if (err_out) *err_out = "snapshot IMSB payload truncated";
                             return false;
                         }
@@ -2836,8 +2838,9 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                         if (!flush_img_up_batch()) return false;
                         aligned = 0ull;
                     }
-                    if (is_z) {
+                    if (is_z || batch_all_zero) {
                         std::memset(stg.ptr + aligned, 0, static_cast<size_t>(rbytes));
+                        if (!is_z) data_off += static_cast<size_t>(rbytes);
                     } else if (rbytes > 0ull) {
                         std::memcpy(stg.ptr + aligned, sec.data.data() + data_off, static_cast<size_t>(rbytes));
                         data_off += static_cast<size_t>(rbytes);
@@ -2862,7 +2865,7 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                     img_up_cursor = aligned + rbytes;
                     restored_img_subres++;
                 }
-                if (data_off != sec.data.size()) {
+                if (data_off != batch_payload_len) {
                     if (err_out) *err_out = "snapshot IMSB payload length mismatch";
                     return false;
                 }
@@ -2926,7 +2929,8 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                 if (!finalize_image_layouts()) return false;
                 PodRd pr{sec.prefix.data(), sec.prefix.size(), 0u};
                 uint64_t asid = 0ull, ser_sz = 0ull;
-                if (!pr.u64(asid) || !pr.u64(ser_sz) || ser_sz != sec.data.size()) {
+                if (!pr.u64(asid) || !pr.u64(ser_sz) || ser_sz != sec.data_raw_len ||
+                    (!sec.is_all_zero() && ser_sz != sec.data.size())) {
                     if (err_out) *err_out = "malformed ASBL prefix";
                     return false;
                 }
@@ -2947,7 +2951,11 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                     if (err_out) *err_out = "failed obtaining BDA for AS deserialize staging buffer";
                     return false;
                 }
-                std::memcpy(use_b->ptr, sec.data.data(), static_cast<size_t>(ser_sz));
+                if (sec.is_all_zero()) {
+                    if (ser_sz > 0ull) std::memset(use_b->ptr, 0, static_cast<size_t>(ser_sz));
+                } else if (ser_sz > 0ull) {
+                    std::memcpy(use_b->ptr, sec.data.data(), static_cast<size_t>(ser_sz));
+                }
                 use_b->flush(0ull, ser_sz);
                 if (!run_aux_cb([&](VkCommandBuffer cb) {
                     VkCopyMemoryToAccelerationStructureInfoKHR ci{

@@ -61,6 +61,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandPool(VkDevice d, VkCommandPool poo
                 kv.second->sr_is_reusable = kv.second->is_secondary;
                 kv.second->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
                 kv.second->sr_active_occ_queries = 0u;
+                kv.second->sr_rp_keep_live = false;
                 if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)kv.first);
             }
         }
@@ -77,6 +78,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_ResetCommandBuffer(VkCommandBuffer cb, VkComma
         rec->sr_is_reusable = rec->is_secondary;
         rec->sr_bound_gfx_keep_reason = smrast::capture::PipelineKeepReason::Drop;
         rec->sr_active_occ_queries = 0u;
+        rec->sr_rp_keep_live = false;
     }
     if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)cb);
     return dd->ResetCommandBuffer(cb, fl);
@@ -94,6 +96,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_BeginCommandBuffer(VkCommandBuffer cb, const V
         rec->sr_active_occ_queries = (rec->is_secondary && bi && bi->pInheritanceInfo &&
                                       bi->pInheritanceInfo->occlusionQueryEnable == VK_TRUE)
                                          ? 1u : 0u;
+        rec->sr_rp_keep_live = (rec->is_secondary && bi && bi->pInheritanceInfo &&
+                                bi->pInheritanceInfo->framebuffer != VK_NULL_HANDLE &&
+                                smrast::capture::skip_render().is_enabled())
+                                   ? smrast::capture::skip_render().framebuffer_targets_readback_rt(
+                                         dd->device, bi->pInheritanceInfo->framebuffer)
+                                   : false;
     }
     return dd->BeginCommandBuffer(cb, bi);
 }

@@ -24,6 +24,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <cerrno>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include "smrast/capture/vclock_core.h"
 
@@ -55,6 +58,271 @@ using PfnSigaction = int(*)(int, const struct sigaction*, struct sigaction*);
 static PfnClockGettime g_real_clock_gettime = nullptr;
 static PfnGettimeofday g_real_gettimeofday = nullptr;
 static PfnSigaction g_real_sigaction = nullptr;
+
+// --- Transparent 384-Core Wine Affinity Interposer (SMRAST_CPU_REMAP_RANGE) ---
+// Wine/Proton requires WINE_CPU_TOPOLOGY=<N>:0..N-1 (<64 logical cores) on 384-core hosts,
+// otherwise Win32 games crash (>64 logical CPUs) or wineserver resets threads to 0..63.
+// When SMRAST_CPU_REMAP_RANGE (e.g. "240-263" or "48-71,240-263") is set, this interposer:
+//   - Translates sched_setaffinity / pthread_setaffinity_np masks onto physical phys_cpus[k % N]
+//   - Translates sched_getaffinity / pthread_getaffinity_np masks back to logical 0..N-1
+//   - Pins the process onto phys_cpus once in the library constructor (runs for wineserver too!).
+using PfnSchedSetAffinity = int(*)(pid_t, size_t, const cpu_set_t*);
+using PfnSchedGetAffinity = int(*)(pid_t, size_t, cpu_set_t*);
+using PfnPthreadSetAffinity = int(*)(pthread_t, size_t, const cpu_set_t*);
+using PfnPthreadGetAffinity = int(*)(pthread_t, size_t, cpu_set_t*);
+
+static PfnSchedSetAffinity g_real_sched_setaffinity = nullptr;
+static PfnSchedGetAffinity g_real_sched_getaffinity = nullptr;
+static PfnPthreadSetAffinity g_real_pthread_setaffinity_np = nullptr;
+static PfnPthreadGetAffinity g_real_pthread_getaffinity_np = nullptr;
+
+static constexpr size_t kMaxRemapCpus = 4096u;
+// Pure trivial zero-initialized BSS state: immune to C++ static initialization order
+// relative to __attribute__((constructor)) and safe during early LD_PRELOAD & process exit!
+struct CpuRemapState {
+    bool active;
+    size_t n_phys;
+    uint32_t max_phys;
+    size_t phys_set_cpus;
+    size_t phys_set_bytes;
+    uint32_t phys_cpus[kMaxRemapCpus];
+    int32_t phys_to_log[kMaxRemapCpus];
+};
+
+static CpuRemapState g_cpu_remap;
+static pthread_once_t g_cpu_remap_once = PTHREAD_ONCE_INIT;
+
+static inline int call_real_sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t* mask) noexcept {
+    if (g_real_sched_setaffinity) {
+        return g_real_sched_setaffinity(pid, cpusetsize, mask);
+    }
+    return (int)syscall(SYS_sched_setaffinity, pid, cpusetsize, mask);
+}
+
+static inline int call_real_sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t* mask) noexcept {
+    if (g_real_sched_getaffinity) {
+        return g_real_sched_getaffinity(pid, cpusetsize, mask);
+    }
+    long r = syscall(SYS_sched_getaffinity, pid, cpusetsize, mask);
+    if (r < 0) return -1;
+    if ((size_t)r < cpusetsize && mask) {
+        memset((uint8_t*)mask + (size_t)r, 0, cpusetsize - (size_t)r);
+    }
+    return 0;
+}
+
+static size_t parse_cpu_remap_range_str(const char* s, uint32_t* out, size_t cap) noexcept {
+    if (!s || !*s || !out || cap == 0u) return 0u;
+    bool seen[kMaxRemapCpus]{};
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        char* end1 = nullptr;
+        unsigned long a = strtoul(p, &end1, 10);
+        if (end1 == p) {
+            while (*p && *p != ',') ++p;
+            continue;
+        }
+        p = end1;
+        while (*p == ' ' || *p == '\t') ++p;
+        unsigned long b = a;
+        if (*p == '-') {
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            char* end2 = nullptr;
+            unsigned long v = strtoul(p, &end2, 10);
+            if (end2 != p) {
+                b = v;
+                p = end2;
+            }
+        }
+        if (a <= b && a < kMaxRemapCpus) {
+            unsigned long hi = std::min<unsigned long>(b, kMaxRemapCpus - 1u);
+            for (unsigned long c = a; c <= hi; ++c) {
+                seen[c] = true;
+            }
+        }
+        while (*p && *p != ',') ++p;
+    }
+    size_t cnt = 0u;
+    for (size_t c = 0u; c < kMaxRemapCpus && cnt < cap; ++c) {
+        if (seen[c]) out[cnt++] = (uint32_t)c;
+    }
+    return cnt;
+}
+
+static void resolve_real_affinity_fns() noexcept {
+    if (!g_real_sched_setaffinity) {
+        void* p = dlvsym(RTLD_NEXT, "sched_setaffinity", "GLIBC_2.3.4");
+        g_real_sched_setaffinity = (PfnSchedSetAffinity)(p ? p : dlsym(RTLD_NEXT, "sched_setaffinity"));
+    }
+    if (!g_real_sched_getaffinity) {
+        void* p = dlvsym(RTLD_NEXT, "sched_getaffinity", "GLIBC_2.3.4");
+        g_real_sched_getaffinity = (PfnSchedGetAffinity)(p ? p : dlsym(RTLD_NEXT, "sched_getaffinity"));
+    }
+    if (!g_real_pthread_setaffinity_np) {
+        void* p = dlvsym(RTLD_NEXT, "pthread_setaffinity_np", "GLIBC_2.34");
+        if (!p) p = dlvsym(RTLD_NEXT, "pthread_setaffinity_np", "GLIBC_2.3.4");
+        g_real_pthread_setaffinity_np = (PfnPthreadSetAffinity)(p ? p : dlsym(RTLD_NEXT, "pthread_setaffinity_np"));
+    }
+    if (!g_real_pthread_getaffinity_np) {
+        void* p = dlvsym(RTLD_NEXT, "pthread_getaffinity_np", "GLIBC_2.32");
+        if (!p) p = dlvsym(RTLD_NEXT, "pthread_getaffinity_np", "GLIBC_2.3.4");
+        g_real_pthread_getaffinity_np = (PfnPthreadGetAffinity)(p ? p : dlsym(RTLD_NEXT, "pthread_getaffinity_np"));
+    }
+}
+
+struct ScopedCpuSet {
+    cpu_set_t stack_buf{};
+    cpu_set_t* ptr = nullptr;
+    size_t bytes = 0u;
+    bool heap = false;
+
+    explicit ScopedCpuSet(size_t ncpus) noexcept {
+        if (ncpus <= CPU_SETSIZE) {
+            ptr = &stack_buf;
+            bytes = sizeof(stack_buf);
+            CPU_ZERO_S(bytes, ptr);
+        } else {
+            ptr = CPU_ALLOC(ncpus);
+            bytes = CPU_ALLOC_SIZE(ncpus);
+            heap = true;
+            if (ptr) CPU_ZERO_S(bytes, ptr);
+        }
+    }
+    ~ScopedCpuSet() {
+        if (heap && ptr) CPU_FREE(ptr);
+    }
+    ScopedCpuSet(const ScopedCpuSet&) = delete;
+    ScopedCpuSet& operator=(const ScopedCpuSet&) = delete;
+};
+
+static void cpu_remap_do_init() noexcept {
+    resolve_real_affinity_fns();
+    g_cpu_remap.active = false;
+    g_cpu_remap.n_phys = 0u;
+    g_cpu_remap.max_phys = 0u;
+    g_cpu_remap.phys_set_cpus = CPU_SETSIZE;
+    g_cpu_remap.phys_set_bytes = sizeof(cpu_set_t);
+    for (size_t i = 0u; i < kMaxRemapCpus; ++i) g_cpu_remap.phys_to_log[i] = -1;
+
+    const char* env = getenv("SMRAST_CPU_REMAP_RANGE");
+    if (!env || !*env) return;
+    size_t cnt = parse_cpu_remap_range_str(env, g_cpu_remap.phys_cpus, kMaxRemapCpus);
+    if (cnt == 0u) return;
+
+    g_cpu_remap.n_phys = cnt;
+    g_cpu_remap.max_phys = g_cpu_remap.phys_cpus[cnt - 1u];
+    for (size_t i = 0u; i < cnt; ++i) {
+        g_cpu_remap.phys_to_log[g_cpu_remap.phys_cpus[i]] = (int32_t)i;
+    }
+    size_t need_cpus = ((size_t)g_cpu_remap.max_phys + 64u) & ~size_t(63u);
+    g_cpu_remap.phys_set_cpus = std::max<size_t>(1024u, need_cpus);
+    g_cpu_remap.phys_set_bytes = CPU_ALLOC_SIZE(g_cpu_remap.phys_set_cpus);
+    g_cpu_remap.active = true;
+
+    // Pin process/thread onto phys_cpus immediately so even threads spawned before
+    // Wine invokes sched_setaffinity stay strictly on the assigned physical slice.
+    ScopedCpuSet init_mask(g_cpu_remap.phys_set_cpus);
+    if (init_mask.ptr) {
+        for (size_t i = 0u; i < cnt; ++i) {
+            CPU_SET_S((size_t)g_cpu_remap.phys_cpus[i], init_mask.bytes, init_mask.ptr);
+        }
+        (void)call_real_sched_setaffinity(0, init_mask.bytes, init_mask.ptr);
+    }
+}
+
+static void cpu_remap_init_once() noexcept {
+    pthread_once(&g_cpu_remap_once, cpu_remap_do_init);
+}
+
+static bool cpu_remap_translate_set_mask(
+    size_t in_bytes, const cpu_set_t* in_mask, size_t out_bytes, cpu_set_t* out_mask) noexcept {
+    if (!in_mask || in_bytes == 0u || !out_mask || g_cpu_remap.n_phys == 0u) return false;
+    const size_t n = g_cpu_remap.n_phys;
+    const size_t in_bits = in_bytes * 8u;
+    bool has_any = false;
+    bool all_logical = true;
+    bool all_in_phys = true;
+    for (size_t k = 0; k < in_bits; ++k) {
+        if (!CPU_ISSET_S(k, in_bytes, in_mask)) continue;
+        has_any = true;
+        if (k >= n) all_logical = false;
+        if (k >= kMaxRemapCpus || g_cpu_remap.phys_to_log[k] < 0) {
+            all_in_phys = false;
+        }
+    }
+    if (!has_any) return false;
+    CPU_ZERO_S(out_bytes, out_mask);
+    if (!all_logical && all_in_phys) {
+        // Caller already supplied a physical mask strictly within phys_cpus (e.g. 240-263).
+        for (size_t k = 0; k < in_bits; ++k) {
+            if (CPU_ISSET_S(k, in_bytes, in_mask) && k < out_bytes * 8u) {
+                CPU_SET_S(k, out_bytes, out_mask);
+            }
+        }
+        return true;
+    }
+    // Logical mask (0..N-1) or wide mask (0..63): map each bit k -> phys_cpus[k % N].
+    for (size_t k = 0; k < in_bits; ++k) {
+        if (CPU_ISSET_S(k, in_bytes, in_mask)) {
+            uint32_t pc = g_cpu_remap.phys_cpus[k % n];
+            if ((size_t)pc < out_bytes * 8u) {
+                CPU_SET_S((size_t)pc, out_bytes, out_mask);
+            }
+        }
+    }
+    return true;
+}
+
+static void cpu_remap_translate_get_mask(
+    size_t phys_bytes, const cpu_set_t* phys_mask, size_t out_bytes, cpu_set_t* out_mask) noexcept {
+    memset(out_mask, 0, out_bytes);
+    const size_t n = g_cpu_remap.n_phys;
+    const size_t out_bits = out_bytes * 8u;
+    bool any_mapped = false;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t pc = g_cpu_remap.phys_cpus[i];
+        if ((size_t)pc < phys_bytes * 8u && CPU_ISSET_S((size_t)pc, phys_bytes, phys_mask)) {
+            if (i < out_bits) CPU_SET_S(i, out_bytes, out_mask);
+            any_mapped = true;
+        }
+    }
+    if (!any_mapped) {
+        size_t copy_bytes = std::min(phys_bytes, out_bytes);
+        memcpy(out_mask, phys_mask, copy_bytes);
+    }
+}
+
+static int cpu_remap_pthread_setaffinity_impl(
+    pthread_t thread, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    cpu_remap_init_once();
+    if (!g_real_pthread_setaffinity_np) return ENOSYS;
+    if (g_cpu_remap.active && cpuset && cpusetsize > 0u) {
+        ScopedCpuSet mapped(g_cpu_remap.phys_set_cpus);
+        if (mapped.ptr && cpu_remap_translate_set_mask(cpusetsize, cpuset, mapped.bytes, mapped.ptr)) {
+            return g_real_pthread_setaffinity_np(thread, mapped.bytes, mapped.ptr);
+        }
+    }
+    return g_real_pthread_setaffinity_np(thread, cpusetsize, cpuset);
+}
+
+static int cpu_remap_pthread_getaffinity_impl(
+    pthread_t thread, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    cpu_remap_init_once();
+    if (!g_real_pthread_getaffinity_np) return ENOSYS;
+    if (g_cpu_remap.active && cpuset && cpusetsize > 0u) {
+        ScopedCpuSet phys(g_cpu_remap.phys_set_cpus);
+        if (phys.ptr) {
+            int r = g_real_pthread_getaffinity_np(thread, phys.bytes, phys.ptr);
+            if (r != 0) return r;
+            cpu_remap_translate_get_mask(phys.bytes, phys.ptr, cpusetsize, cpuset);
+            return 0;
+        }
+    }
+    return g_real_pthread_getaffinity_np(thread, cpusetsize, cpuset);
+}
 
 static inline uint64_t real_mono_ns() {
     struct timespec ts{};
@@ -793,6 +1061,7 @@ extern "C" void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, 
 
 __attribute__((constructor))
 static void smrast_vclock_ctor() {
+    cpu_remap_init_once();
     void* p_cg = dlvsym(RTLD_NEXT, "clock_gettime", "GLIBC_2.17");
     g_real_clock_gettime = (PfnClockGettime)(p_cg ? p_cg : dlsym(RTLD_NEXT, "clock_gettime"));
     void* p_gt = dlvsym(RTLD_NEXT, "gettimeofday", "GLIBC_2.2.5");
@@ -1023,6 +1292,56 @@ int sigaction(int signum, const struct sigaction* act, struct sigaction* oldact)
     }
     return g_real_sigaction(signum, act, oldact);
 }
+
+// --- Transparent CPU Affinity Interceptors (active whenever SMRAST_CPU_REMAP_RANGE is set) ---
+int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t* mask) noexcept {
+    cpu_remap_init_once();
+    if (g_cpu_remap.active && mask && cpusetsize > 0u) {
+        ScopedCpuSet mapped(g_cpu_remap.phys_set_cpus);
+        if (mapped.ptr && cpu_remap_translate_set_mask(cpusetsize, mask, mapped.bytes, mapped.ptr)) {
+            return call_real_sched_setaffinity(pid, mapped.bytes, mapped.ptr);
+        }
+    }
+    return call_real_sched_setaffinity(pid, cpusetsize, mask);
+}
+
+int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t* mask) noexcept {
+    cpu_remap_init_once();
+    if (g_cpu_remap.active && mask && cpusetsize > 0u) {
+        ScopedCpuSet phys(g_cpu_remap.phys_set_cpus);
+        if (phys.ptr) {
+            int r = call_real_sched_getaffinity(pid, phys.bytes, phys.ptr);
+            if (r != 0) return r;
+            cpu_remap_translate_get_mask(phys.bytes, phys.ptr, cpusetsize, mask);
+            return 0;
+        }
+    }
+    return call_real_sched_getaffinity(pid, cpusetsize, mask);
+}
+
+__attribute__((visibility("default")))
+int smrast_pthread_setaffinity_np_234(pthread_t thread, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_setaffinity_impl(thread, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_setaffinity_np_234, pthread_setaffinity_np@GLIBC_2.3.4");
+
+__attribute__((visibility("default")))
+int smrast_pthread_setaffinity_np_2340(pthread_t thread, size_t cpusetsize, const cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_setaffinity_impl(thread, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_setaffinity_np_2340, pthread_setaffinity_np@@GLIBC_2.34");
+
+__attribute__((visibility("default")))
+int smrast_pthread_getaffinity_np_234(pthread_t thread, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_getaffinity_impl(thread, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_getaffinity_np_234, pthread_getaffinity_np@GLIBC_2.3.4");
+
+__attribute__((visibility("default")))
+int smrast_pthread_getaffinity_np_232(pthread_t thread, size_t cpusetsize, cpu_set_t* cpuset) noexcept {
+    return cpu_remap_pthread_getaffinity_impl(thread, cpusetsize, cpuset);
+}
+__asm__(".symver smrast_pthread_getaffinity_np_232, pthread_getaffinity_np@@GLIBC_2.32");
 
 // --- PulseAudio Playback Stream Interceptors (active ONLY when g_proc_enabled && g_audio_enabled) ---
 void* pa_stream_new(void* c, const char* name, const PaSampleSpec* ss, const void* map) {
