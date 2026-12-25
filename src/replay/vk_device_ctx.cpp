@@ -172,6 +172,14 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
                 if (id_props.deviceUUID[ui] != 0u) { got_dev_uuid = true; break; }
             }
             if (got_dev_uuid) std::memcpy(uuid_bytes, id_props.deviceUUID, VK_UUID_SIZE);
+            bool got_drv_uuid = false;
+            for (size_t ui = 0; ui < VK_UUID_SIZE; ++ui) {
+                if (id_props.driverUUID[ui] != 0u) { got_drv_uuid = true; break; }
+            }
+            if (got_drv_uuid) {
+                std::memcpy(driver_uuid, id_props.driverUUID, VK_UUID_SIZE);
+                has_driver_uuid = true;
+            }
         }
         if (!got_dev_uuid) std::memcpy(uuid_bytes, props.pipelineCacheUUID, VK_UUID_SIZE);
         char ubuf[40]{};
@@ -740,6 +748,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     LOAD_D(CmdBuildAccelerationStructuresKHR); LOAD_D(CmdBuildAccelerationStructuresIndirectKHR);
     LOAD_D(CmdCopyAccelerationStructureKHR); LOAD_D(CmdWriteAccelerationStructuresPropertiesKHR);
     LOAD_D(CmdCopyAccelerationStructureToMemoryKHR); LOAD_D(CmdCopyMemoryToAccelerationStructureKHR);
+    LOAD_D(GetDeviceAccelerationStructureCompatibilityKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     LOAD_D(CreateRayTracingPipelinesKHR); LOAD_D(GetRayTracingShaderGroupHandlesKHR);

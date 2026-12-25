@@ -624,21 +624,51 @@ static void harvest_touched_range_locked(void* const* cb_keys, uint32_t cb_cnt, 
                     add_buf_range(bvit->second.buf, bvit->second.off, bvit->second.range, bvit->second.range != VK_WHOLE_SIZE);
             }
             for (const auto& db : m.ds_binds) {
-                size_t dyn_i = 0;
+                size_t dyn_base = 0;
                 const bool has_dyn = !db.dyn_offs.empty();
+                bool dyn_corrupt = false;
                 for (VkDescriptorSet ds : db.sets) {
                     if (!ds) continue;
-                    if (!has_dyn && !scanned_static_ds.insert(ds).second) continue;
+                    std::shared_ptr<const CallLogState::DslDynLayout> dlay;
+                    if (has_dyn) {
+                        auto lit = g_cl.ds_dyn_layouts.find(ds);
+                        if (lit != g_cl.ds_dyn_layouts.end()) dlay = lit->second;
+                    }
+                    const bool ds_has_dyn = has_dyn && (dyn_corrupt || !dlay || dlay->total_dyn > 0u);
+                    if (!ds_has_dyn && !scanned_static_ds.insert(ds).second) continue;
                     auto dit = g_cl.ds_bufs.find(ds);
                     if (dit != g_cl.ds_bufs.end()) {
-                        if (has_dyn) {
-                            std::vector<std::pair<uint64_t, CallLogState::DsBufEntry>> sorted_ds(dit->second.begin(), dit->second.end());
-                            std::sort(sorted_ds.begin(), sorted_ds.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-                            for (const auto& kv : sorted_ds) {
+                        if (has_dyn && !dyn_corrupt && dlay && dyn_base + dlay->total_dyn <= db.dyn_offs.size()) {
+                            for (const auto& kv : dit->second) {
                                 const auto& e = kv.second;
+                                if (!e.buf) continue;
                                 VkDeviceSize off = e.off;
-                                if (e.is_dyn && dyn_i < db.dyn_offs.size()) off += db.dyn_offs[dyn_i++];
-                                if (e.buf) add_buf_range(e.buf, off, e.range, e.range != VK_WHOLE_SIZE);
+                                bool bounded = (e.range != VK_WHOLE_SIZE);
+                                if (e.is_dyn) {
+                                    const uint32_t b = (uint32_t)(kv.first >> 32);
+                                    const uint32_t elem = (uint32_t)(kv.first & 0xFFFFFFFFu);
+                                    bool matched = false;
+                                    for (const auto& dbind : dlay->bindings) {
+                                        if (dbind.binding == b && elem < dbind.count) {
+                                            off += db.dyn_offs[dyn_base + dbind.dyn_base + elem];
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!matched) {
+                                        off = 0ull;
+                                        bounded = false;
+                                    }
+                                }
+                                add_buf_range(e.buf, off, e.range, bounded);
+                            }
+                        } else if (has_dyn) {
+                            // Fail-closed: missing DSL layout or dynamic offset count mismatch -> scan whole dynamic buffers.
+                            for (const auto& kv : dit->second) {
+                                const auto& e = kv.second;
+                                if (!e.buf) continue;
+                                if (e.is_dyn) add_buf_range(e.buf, 0ull, 0ull, false);
+                                else add_buf_range(e.buf, e.off, e.range, e.range != VK_WHOLE_SIZE);
                             }
                         } else {
                             for (const auto& kv : dit->second) {
@@ -646,6 +676,10 @@ static void harvest_touched_range_locked(void* const* cb_keys, uint32_t cb_cnt, 
                                 if (e.buf) add_buf_range(e.buf, e.off, e.range, e.range != VK_WHOLE_SIZE);
                             }
                         }
+                    }
+                    if (has_dyn) {
+                        if (dlay) dyn_base += dlay->total_dyn;
+                        else dyn_corrupt = true;
                     }
                     if (!g_cl.ds_imgs.empty()) {
                         auto iit = g_cl.ds_imgs.find(ds);

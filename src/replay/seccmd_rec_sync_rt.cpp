@@ -755,7 +755,10 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                         uint64_t r_src = bc.u64(), r_dst = bc.u64(), r_scr = bc.u64();
                         bi.srcAccelerationStructure = r_src ? lookup(asses, r_src) : VK_NULL_HANDLE;
                         bi.dstAccelerationStructure = r_dst ? lookup(asses, r_dst) : VK_NULL_HANDLE;
-                        if (__builtin_expect(snapshot_recording && r_dst != 0ull && bi.dstAccelerationStructure != VK_NULL_HANDLE, 0)) snap_as_built_ids.insert(r_dst);
+                        if (__builtin_expect(snapshot_recording && r_dst != 0ull && bi.dstAccelerationStructure != VK_NULL_HANDLE, 0)) {
+                            snap_as_built_ids.insert(r_dst);
+                            snap_as_build_seq[r_dst] = ++snap_as_build_seq_cur;
+                        }
                         bi.scratchData.deviceAddress = reloc_bda(r_scr);
                         uint32_t gc = bc.u32();
                         b_geoms[i].resize(gc);
@@ -879,7 +882,10 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     if (s && d) {
                         VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR, nullptr, s, d, (VkCopyAccelerationStructureModeKHR)cmd.u[0]};
                         CmdCopyAccelerationStructureKHR(cb, &ci);
-                        if (__builtin_expect(snapshot_recording && cmd.h[1] != 0ull, 0)) snap_as_built_ids.insert(cmd.h[1]);
+                        if (__builtin_expect(snapshot_recording && cmd.h[1] != 0ull, 0)) {
+                            snap_as_built_ids.insert(cmd.h[1]);
+                            snap_as_build_seq[cmd.h[1]] = ++snap_as_build_seq_cur;
+                        }
                     }
                 }
                 break;

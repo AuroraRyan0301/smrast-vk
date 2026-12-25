@@ -927,7 +927,7 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
     std::unordered_set<uint64_t> sparse_img_mems;
     for (const auto& kv : sio_map) {
         if (!imgs.count(kv.first)) continue;
-        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+        for (const auto& ekv : kv.second) if (ekv.second.mem_id != 0ull) sparse_img_mems.insert(ekv.second.mem_id);
     }
     for (const auto& kv : sit_map) {
         if (!imgs.count(kv.first)) continue;
@@ -967,7 +967,8 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
             }
             auto oit = sio_map.find(iid);
             if (oit != sio_map.end()) {
-                for (const auto& e : oit->second) {
+                for (const auto& ekv : oit->second) {
+                    const auto& e = ekv.second;
                     if (e.mem_id != 0ull && e.size > 0ull) { has_sparse_backing = true; break; }
                 }
             }
@@ -1058,13 +1059,36 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
         if (plan.has_any_data) img_plans.push_back(plan);
     }
 
-    // Check AS serialization capability if any live built AS exists
+    // Check AS serialization capability + O(N log N) per-mem_id interval dedup & BLAS->GENERIC->TLAS ordering
     std::vector<uint64_t> live_built_as;
+    uint64_t dedup_dropped_as = 0ull;
+    uint64_t saved_as_cnt = 0ull;
+    uint64_t skipped_as_cnt = 0ull;
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-    for (uint64_t asid : snap_as_built_ids) {
-        if (asses.count(asid) && asses[asid] != VK_NULL_HANDLE) live_built_as.push_back(asid);
+    {
+        std::vector<SnapAsIntervalCandidate> as_cands;
+        as_cands.reserve(snap_as_built_ids.size());
+        for (uint64_t asid : snap_as_built_ids) {
+            auto ait = asses.find(asid);
+            if (ait == asses.end() || ait->second == VK_NULL_HANDLE) continue;
+            const uint64_t sz = as_sizes.count(asid) ? as_sizes[asid] : 0ull;
+            if (sz == 0ull) continue;
+            const uint32_t ty = as_types.count(asid) ? as_types[asid] : kSnapAsTypeGeneric;
+            const uint64_t bseq = snap_as_build_seq.count(asid) ? snap_as_build_seq[asid] : 0ull;
+            uint64_t mid = 0ull;
+            uint64_t moff = as_buf_offs.count(asid) ? as_buf_offs[asid] : 0ull;
+            auto bid_it = as_buf_ids.find(asid);
+            if (bid_it != as_buf_ids.end() && bid_it->second != 0ull) {
+                auto bm_it = buf_bind_mem.find(bid_it->second);
+                if (bm_it != buf_bind_mem.end()) {
+                    mid = bm_it->second.mem_id;
+                    moff += bm_it->second.off;
+                }
+            }
+            as_cands.push_back({asid, mid, moff, sz, ty, bseq});
+        }
+        live_built_as = snap_dedup_and_order_as_intervals(std::move(as_cands), &dedup_dropped_as);
     }
-    std::sort(live_built_as.begin(), live_built_as.end());
     if (!live_built_as.empty()) {
         if (!CmdWriteAccelerationStructuresPropertiesKHR || !CmdCopyAccelerationStructureToMemoryKHR ||
             !CreateQueryPool || !GetQueryPoolResults || !has_bda) {
@@ -1184,7 +1208,8 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
             const auto& v = sbb.at(bid);
             put_u64(spbuf, bid);
             put_u32(spbuf, static_cast<uint32_t>(v.size()));
-            for (const auto& e : v) {
+            for (const auto& ekv : v) {
+                const auto& e = ekv.second;
                 put_u64(spbuf, e.res_offset); put_u64(spbuf, e.size);
                 put_u64(spbuf, e.mem_id); put_u64(spbuf, e.mem_offset); put_u32(spbuf, e.flags);
             }
@@ -1194,7 +1219,8 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
             const auto& v = sio.at(iid);
             put_u64(spbuf, iid);
             put_u32(spbuf, static_cast<uint32_t>(v.size()));
-            for (const auto& e : v) {
+            for (const auto& ekv : v) {
+                const auto& e = ekv.second;
                 put_u64(spbuf, e.res_offset); put_u64(spbuf, e.size);
                 put_u64(spbuf, e.mem_id); put_u64(spbuf, e.mem_offset); put_u32(spbuf, e.flags);
             }
@@ -1795,10 +1821,12 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
     }
 
     // 12. Write SEC_AS_BLOB for any live built Ray-Tracing Acceleration Structures
+    //     Batched query (<=4096/CB), 256B-aligned batched serialization (<=512/CB), 56B header + compat gate.
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     if (!live_built_as.empty()) {
+        const uint32_t qp_cap = static_cast<uint32_t>(std::min<size_t>(live_built_as.size(), kSnapAsMaxQueryBatch));
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
-                                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, 1u, 0u};
+                                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, qp_cap, 0u};
         VkQueryPool as_qp = VK_NULL_HANDLE;
         if (CreateQueryPool(dev, &qci, nullptr, &as_qp) != VK_SUCCESS || !as_qp) {
             if (err_out) *err_out = "failed creating query pool for AS serialization size";
@@ -1806,54 +1834,178 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
         }
         struct QpGuard { VkReplayEngine* e; VkQueryPool qp; ~QpGuard() { if (qp && e->DestroyQueryPool) e->DestroyQueryPool(e->dev, qp, nullptr); } } qp_guard{this, as_qp};
 
-        for (uint64_t asid : live_built_as) {
-            VkAccelerationStructureKHR las = asses[asid];
+        struct ReplayAsSerWork {
+            uint64_t asid = 0ull;
+            VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+            uint64_t as_size = 0ull;
+            uint32_t as_type = kSnapAsTypeGeneric;
+            uint64_t ser_sz = 0ull;
+            uint64_t stg_off = 0ull;
+        };
+
+        std::vector<ReplayAsSerWork> valid_work;
+        valid_work.reserve(live_built_as.size());
+        std::vector<VkAccelerationStructureKHR> q_handles;
+        std::vector<uint64_t> q_asids;
+        std::vector<uint64_t> q_sizes;
+        q_handles.reserve(qp_cap);
+        q_asids.reserve(qp_cap);
+        q_sizes.reserve(qp_cap);
+
+        uint64_t logged_skips = 0ull;
+        for (size_t base = 0u; base < live_built_as.size(); base += qp_cap) {
+            q_handles.clear();
+            q_asids.clear();
+            const size_t end = std::min(live_built_as.size(), base + qp_cap);
+            for (size_t idx = base; idx < end; ++idx) {
+                const uint64_t asid = live_built_as[idx];
+                VkAccelerationStructureKHR las = lookup(asses, asid);
+                if (!las) { ++skipped_as_cnt; continue; }
+                q_handles.push_back(las);
+                q_asids.push_back(asid);
+            }
+            const uint32_t qn = static_cast<uint32_t>(q_handles.size());
+            if (qn == 0u) continue;
             if (!run_aux_cb([&](VkCommandBuffer cb) {
-                CmdResetQueryPool(cb, as_qp, 0u, 1u);
-                CmdWriteAccelerationStructuresPropertiesKHR(cb, 1u, &las,
+                CmdResetQueryPool(cb, as_qp, 0u, qn);
+                CmdWriteAccelerationStructuresPropertiesKHR(
+                    cb, qn, q_handles.data(),
                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, as_qp, 0u);
             })) {
-                if (err_out) *err_out = "failed querying AS serialization size for as_id=" + std::to_string(asid);
+                if (err_out) *err_out = "failed batched query of AS serialization sizes";
                 return false;
             }
-            uint64_t ser_sz = 0ull;
-            if (GetQueryPoolResults(dev, as_qp, 0u, 1u, sizeof(ser_sz), &ser_sz, sizeof(ser_sz),
-                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS || ser_sz == 0ull) {
-                if (err_out) *err_out = "failed reading AS serialization size for as_id=" + std::to_string(asid);
+            q_sizes.assign(qn, 0ull);
+            if (GetQueryPoolResults(dev, as_qp, 0u, qn, qn * sizeof(uint64_t), q_sizes.data(), sizeof(uint64_t),
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+                if (err_out) *err_out = "failed reading batched AS serialization sizes";
                 return false;
             }
-            TempStagingBuf big_as_buf;
-            TempStagingBuf* use_buf = &stg;
-            if (ser_sz > stg.cap || stg.bda == 0ull) {
-                if (!big_as_buf.init(this, ser_sz, /*prefer_cached=*/true, /*want_bda=*/true, err_out)) return false;
-                use_buf = &big_as_buf;
+            for (uint32_t qi = 0u; qi < qn; ++qi) {
+                const uint64_t asid = q_asids[qi];
+                const uint64_t as_sz = as_sizes.count(asid) ? as_sizes[asid] : 0ull;
+                const uint32_t as_ty = as_types.count(asid) ? as_types[asid] : kSnapAsTypeGeneric;
+                const uint64_t ser_sz = q_sizes[qi];
+                if (!snap_as_serialization_size_valid(true, as_sz, ser_sz)) {
+                    if (logged_skips < 16ull) {
+                        fprintf(stderr, "[smrast_replay --snapshot] skipping aliased/corrupt AS id=0x%llx ser_size=%llu as_size=%llu\n",
+                                (unsigned long long)asid, (unsigned long long)ser_sz, (unsigned long long)as_sz);
+                    }
+                    ++logged_skips;
+                    ++skipped_as_cnt;
+                    continue;
+                }
+                valid_work.push_back({asid, q_handles[qi], as_sz, as_ty, ser_sz, 0ull});
             }
-            if (use_buf->bda == 0ull) {
-                if (err_out) *err_out = "failed obtaining BDA for AS serialization buffer";
+        }
+
+        auto validate_and_write = [&](const ReplayAsSerWork& w, const uint8_t* ptr) -> bool {
+            SnapAsSerializedHeader sh{};
+            const SnapAsBlobRejectReason rr = snap_validate_as_serialized_blob(
+                ptr, w.ser_sz, w.as_size, w.as_type, has_driver_uuid ? driver_uuid : nullptr, &sh);
+            if (rr != SnapAsBlobRejectReason::Ok) {
+                if (logged_skips < 16ull) {
+                    fprintf(stderr, "[smrast_replay --snapshot] skipping invalid serialized AS id=0x%llx reason=%s ser_size=%llu as_size=%llu\n",
+                            (unsigned long long)w.asid, snap_as_blob_reject_str(rr),
+                            (unsigned long long)w.ser_sz, (unsigned long long)w.as_size);
+                }
+                ++logged_skips;
+                ++skipped_as_cnt;
+                return true;
+            }
+            if (GetDeviceAccelerationStructureCompatibilityKHR) {
+                VkAccelerationStructureVersionInfoKHR vi{
+                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR, nullptr, ptr};
+                VkAccelerationStructureCompatibilityKHR compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+                GetDeviceAccelerationStructureCompatibilityKHR(dev, &vi, &compat);
+                if (compat != VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR) {
+                    if (logged_skips < 16ull) {
+                        fprintf(stderr, "[smrast_replay --snapshot] skipping incompatible serialized AS id=0x%llx compat=%d\n",
+                                (unsigned long long)w.asid, (int)compat);
+                    }
+                    ++logged_skips;
+                    ++skipped_as_cnt;
+                    return true;
+                }
+            }
+            std::vector<uint8_t> pref;
+            put_u64(pref, w.asid);
+            put_u64(pref, w.ser_sz);
+            if (!writer.write_section(kSnapSecAsBlob, pref.data(), pref.size(),
+                                      ptr, static_cast<size_t>(w.ser_sz), false, err_out)) {
                 return false;
+            }
+            ++saved_as_cnt;
+            return true;
+        };
+
+        std::vector<ReplayAsSerWork> batch;
+        batch.reserve(kSnapAsMaxCopyBatch);
+        size_t wi = 0u;
+        while (wi < valid_work.size()) {
+            if (valid_work[wi].ser_sz > stg.cap || stg.bda == 0ull) {
+                const ReplayAsSerWork& w = valid_work[wi++];
+                TempStagingBuf big_as_buf;
+                if (!big_as_buf.init(this, w.ser_sz, /*prefer_cached=*/true, /*want_bda=*/true, err_out)) return false;
+                if (big_as_buf.bda == 0ull) {
+                    if (err_out) *err_out = "failed obtaining BDA for AS serialization buffer";
+                    return false;
+                }
+                if (!run_aux_cb([&](VkCommandBuffer cb) {
+                    VkCopyAccelerationStructureToMemoryInfoKHR ci{
+                        VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
+                        w.handle, VkDeviceOrHostAddressKHR{big_as_buf.bda}, VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
+                    CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                                       VK_ACCESS_HOST_READ_BIT};
+                    CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+                })) {
+                    if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR failed for as_id=" + std::to_string(w.asid);
+                    return false;
+                }
+                big_as_buf.invalidate(0ull, w.ser_sz);
+                if (!validate_and_write(w, big_as_buf.ptr)) return false;
+                continue;
+            }
+
+            batch.clear();
+            uint64_t cursor = 0ull;
+            while (wi < valid_work.size() && batch.size() < kSnapAsMaxCopyBatch) {
+                const uint64_t aligned = (cursor + 255ull) & ~255ull;
+                if (aligned + valid_work[wi].ser_sz > stg.cap) break;
+                ReplayAsSerWork item = valid_work[wi++];
+                item.stg_off = aligned;
+                cursor = aligned + item.ser_sz;
+                batch.push_back(item);
             }
             if (!run_aux_cb([&](VkCommandBuffer cb) {
-                VkCopyAccelerationStructureToMemoryInfoKHR ci{
-                    VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
-                    las, VkDeviceOrHostAddressKHR{use_buf->bda}, VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
-                CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
+                for (const auto& item : batch) {
+                    VkCopyAccelerationStructureToMemoryInfoKHR ci{
+                        VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
+                        item.handle, VkDeviceOrHostAddressKHR{stg.bda + item.stg_off},
+                        VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
+                    CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
+                }
                 VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                                    VK_ACCESS_HOST_READ_BIT};
                 CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
             })) {
-                if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR failed for as_id=" + std::to_string(asid);
+                if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR batch failed (first as_id=" + std::to_string(batch.front().asid) + ")";
                 return false;
             }
-            use_buf->invalidate(0ull, ser_sz);
-            std::vector<uint8_t> pref;
-            put_u64(pref, asid);
-            put_u64(pref, ser_sz);
-            if (!writer.write_section(kSnapSecAsBlob, pref.data(), pref.size(),
-                                      use_buf->ptr, static_cast<size_t>(ser_sz), false, err_out)) {
-                return false;
+            stg.invalidate(0ull, cursor);
+            for (const auto& item : batch) {
+                if (!validate_and_write(item, stg.ptr + item.stg_off)) return false;
             }
+        }
+        if (dedup_dropped_as > 0ull || skipped_as_cnt > 0ull) {
+            fprintf(stderr, "[smrast_replay --snapshot] Section 12 AS export: saved=%llu dedup_dropped=%llu invalid_skipped=%llu\n",
+                    (unsigned long long)saved_as_cnt, (unsigned long long)dedup_dropped_as,
+                    (unsigned long long)skipped_as_cnt);
         }
     }
 #endif
@@ -1978,7 +2130,7 @@ bool VkReplayEngine::export_init_snapshot(const std::string& path, uint64_t fid,
            (double)mem_total_bytes / (1024.0 * 1024.0), (double)mem_zero_bytes / (1024.0 * 1024.0), (unsigned long long)mem_chunks_written,
            (double)img_total_bytes / (1024.0 * 1024.0), (double)img_zero_bytes / (1024.0 * 1024.0), (unsigned long long)img_subres_written,
            (unsigned long long)live_ds_slots, (unsigned long long)pruned_ds_slots,
-           live_built_as.size(), (unsigned long long)saved_qpool_slots, sha_hex.c_str());
+           (size_t)saved_as_cnt, (unsigned long long)saved_qpool_slots, sha_hex.c_str());
     fflush(stdout);
     return true;
 }
@@ -2082,14 +2234,19 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
     } rguard{restoring_snapshot, {}, this};
     restoring_snapshot = true;
 
+    VkResult last_aux_rc = VK_SUCCESS;
     auto run_aux_cb = [&](auto&& record_fn) -> bool {
-        if (ResetCommandBuffer(aux_cb, 0) != VK_SUCCESS) return false;
+        last_aux_rc = ResetCommandBuffer(aux_cb, 0);
+        if (last_aux_rc != VK_SUCCESS) return false;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        if (BeginCommandBuffer(aux_cb, &bi) != VK_SUCCESS) return false;
+        last_aux_rc = BeginCommandBuffer(aux_cb, &bi);
+        if (last_aux_rc != VK_SUCCESS) return false;
         record_fn(aux_cb);
-        if (EndCommandBuffer(aux_cb) != VK_SUCCESS) return false;
-        return submit_aux_cb_wait(q) == VK_SUCCESS;
+        last_aux_rc = EndCommandBuffer(aux_cb);
+        if (last_aux_rc != VK_SUCCESS) return false;
+        last_aux_rc = submit_aux_cb_wait(q);
+        return last_aux_rc == VK_SUCCESS;
     };
 
     TempStagingBuf stg;
@@ -2307,6 +2464,53 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
     SnapshotSectionView sec;
     bool eof = false;
     uint64_t restored_mem_chunks = 0ull, restored_img_subres = 0ull, restored_as_cnt = 0ull;
+    uint64_t skipped_as_restore_cnt = 0ull, relocated_tlas_ptrs = 0ull;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    struct AsUpJob {
+        uint64_t asid = 0ull;
+        VkAccelerationStructureKHR las = VK_NULL_HANDLE;
+        uint64_t stg_off = 0ull;
+    };
+    std::vector<AsUpJob> as_up_batch;
+    uint64_t as_up_cursor = 0ull;
+    bool as_up_has_blas = false;
+
+    auto flush_as_up_batch = [&]() -> bool {
+        if (as_up_batch.empty()) return true;
+        stg.flush(0ull, as_up_cursor);
+        const uint64_t base_bda = stg.bda;
+        if (!run_aux_cb([&](VkCommandBuffer cb) {
+            for (const auto& j : as_up_batch) {
+                VkCopyMemoryToAccelerationStructureInfoKHR ci{
+                    VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR, nullptr,
+                    VkDeviceOrHostAddressConstKHR{base_bda + j.stg_off}, j.las,
+                    VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR};
+                CmdCopyMemoryToAccelerationStructureKHR(cb, &ci);
+            }
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                               VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+        })) {
+            if (err_out) {
+                *err_out = "CmdCopyMemoryToAccelerationStructureKHR failed for as_id=" +
+                           std::to_string(as_up_batch.front().asid) +
+                           " (batch=" + std::to_string(as_up_batch.size()) +
+                           ", vk_rc=" + std::to_string((int)last_aux_rc) + ")";
+            }
+            return false;
+        }
+        restored_as_cnt += static_cast<uint64_t>(as_up_batch.size());
+        as_up_batch.clear();
+        as_up_cursor = 0ull;
+        as_up_has_blas = false;
+        return true;
+    };
+#else
+    auto flush_as_up_batch = [&]() -> bool { return true; };
+#endif
 
     while (!eof) {
         if (!reader.next_section(sec, eof, err_out)) return false;
@@ -2576,20 +2780,32 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                         }
                     }
                     if (sec.is_all_zero()) {
-                        // ALLOC_MEM already zero-filled non-dedicated allocations; explicitly fill dedicated buffers!
-                        if (mem_ded_buf_id.count(oid) != 0u) {
-                            VkBuffer db = get_dst_mem_alias(oid);
-                            if (db && (len & ~3ull) > 0ull) {
-                                if (!run_aux_cb([&](VkCommandBuffer cb) {
-                                    CmdFillBuffer(cb, db, off, len & ~3ull, 0u);
-                                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                                       VK_ACCESS_TRANSFER_WRITE_BIT,
-                                                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-                                    CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                                       0, 1u, &mb, 0, nullptr, 0, nullptr);
-                                })) {
-                                    if (err_out) *err_out = "CmdFillBuffer zero-fill failed on dedicated buffer";
-                                    return false;
+                        // Only skip zero-fill if ALLOC_MEM actually zero-filled this memory; otherwise explicitly zero it!
+                        if (mem_zero_filled.count(oid) == 0u) {
+                            auto pit = mapped_ptrs.find(oid);
+                            if (pit != mapped_ptrs.end() && pit->second != nullptr) {
+                                std::memset(pit->second + off, 0, static_cast<size_t>(len));
+                                const uint32_t mti = mem_mtis.count(oid) ? mem_mtis[oid] : 0u;
+                                if (mti < mem_props.memoryTypeCount &&
+                                    (mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0u &&
+                                    FlushMappedMemoryRanges) {
+                                    VkMappedMemoryRange mrng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mems[oid], 0ull, VK_WHOLE_SIZE};
+                                    FlushMappedMemoryRanges(dev, 1u, &mrng);
+                                }
+                            } else {
+                                VkBuffer db = get_dst_mem_alias(oid);
+                                if (db && (len & ~3ull) > 0ull) {
+                                    if (!run_aux_cb([&](VkCommandBuffer cb) {
+                                        CmdFillBuffer(cb, db, off, len & ~3ull, 0u);
+                                        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                                           VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                                        CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                                           0, 1u, &mb, 0, nullptr, 0, nullptr);
+                                    })) {
+                                        if (err_out) *err_out = "CmdFillBuffer zero-fill failed on ALL_ZERO memory chunk";
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -2939,41 +3155,102 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                     if (err_out) *err_out = "cannot deserialize AS (missing handle or CmdCopyMemoryToAccelerationStructureKHR)";
                     return false;
                 }
-                TempStagingBuf big_as;
-                TempStagingBuf* use_b = nullptr;
-                if (ser_sz <= kSnapStagingBytes && ensure_stg(true)) {
-                    use_b = &stg;
-                } else {
+
+                // Strict 56B Vulkan §36.7 header + driver compatibility gate BEFORE submitting to GPU
+                // (prevents corrupt/aliased placed-heap AS blobs from triggering NVIDIA Xid 109!).
+                const uint64_t dst_as_sz = as_sizes.count(asid) ? as_sizes[asid] : 0ull;
+                const uint32_t dst_as_ty = as_types.count(asid) ? as_types[asid] : kSnapAsTypeGeneric;
+                SnapAsSerializedHeader sh{};
+                SnapAsBlobRejectReason rr = sec.is_all_zero()
+                    ? SnapAsBlobRejectReason::AllZero
+                    : snap_validate_as_serialized_blob(sec.data.data(), ser_sz, dst_as_sz, dst_as_ty, nullptr, &sh);
+                bool compat_ok = true;
+                if (rr == SnapAsBlobRejectReason::Ok && GetDeviceAccelerationStructureCompatibilityKHR) {
+                    VkAccelerationStructureVersionInfoKHR vi{
+                        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR, nullptr, sec.data.data()};
+                    VkAccelerationStructureCompatibilityKHR compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+                    GetDeviceAccelerationStructureCompatibilityKHR(dev, &vi, &compat);
+                    compat_ok = (compat == VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR);
+                }
+                if (rr != SnapAsBlobRejectReason::Ok || !compat_ok) {
+                    if (is_mid_session) {
+                        if (skipped_as_restore_cnt < 16ull) {
+                            fprintf(stderr, "[smrast_replay --snapshot] WARN: skipping invalid/incompatible ASBL as_id=0x%llx reason=%s ser_size=%llu dst_as_size=%llu\n",
+                                    (unsigned long long)asid,
+                                    (rr != SnapAsBlobRejectReason::Ok) ? snap_as_blob_reject_str(rr) : "driver_incompatible",
+                                    (unsigned long long)ser_sz, (unsigned long long)dst_as_sz);
+                        }
+                        ++skipped_as_restore_cnt;
+                        break;
+                    }
+                    if (err_out) {
+                        *err_out = "invalid or incompatible ASBL blob for as_id=" + std::to_string(asid) +
+                                   " (" + std::string(rr != SnapAsBlobRejectReason::Ok ? snap_as_blob_reject_str(rr) : "driver_incompatible") + ")";
+                    }
+                    return false;
+                }
+
+                const bool is_tlas = (sh.blas_count > 0ull || dst_as_ty == kSnapAsTypeTopLevel);
+                if (is_tlas && as_up_has_blas) {
+                    // Barrier between preceding BLAS batch and TLAS deserialization.
+                    if (!flush_as_up_batch()) return false;
+                }
+
+                if (ser_sz > kSnapStagingBytes) {
+                    if (!flush_as_up_batch()) return false;
+                    TempStagingBuf big_as;
                     if (!big_as.init(this, ser_sz, false, true, err_out)) return false;
-                    use_b = &big_as;
+                    if (big_as.bda == 0ull) {
+                        if (err_out) *err_out = "failed obtaining BDA for AS deserialize staging buffer";
+                        return false;
+                    }
+                    std::memcpy(big_as.ptr, sec.data.data(), static_cast<size_t>(ser_sz));
+                    if (sh.blas_count > 0ull && bda_reloc.has_any()) {
+                        relocated_tlas_ptrs += snap_relocate_tlas_serialized_bdas(
+                            big_as.ptr, ser_sz, [&](uint64_t a) { return bda_reloc.translate_addr(a); });
+                    }
+                    big_as.flush(0ull, ser_sz);
+                    if (!run_aux_cb([&](VkCommandBuffer cb) {
+                        VkCopyMemoryToAccelerationStructureInfoKHR ci{
+                            VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR, nullptr,
+                            VkDeviceOrHostAddressConstKHR{big_as.bda}, las,
+                            VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR};
+                        CmdCopyMemoryToAccelerationStructureKHR(cb, &ci);
+                        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                           VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                                           VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR};
+                        CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+                    })) {
+                        if (err_out) {
+                            *err_out = "CmdCopyMemoryToAccelerationStructureKHR failed for as_id=" + std::to_string(asid) +
+                                       " (vk_rc=" + std::to_string((int)last_aux_rc) + ")";
+                        }
+                        return false;
+                    }
+                    restored_as_cnt++;
+                } else {
+                    if (!ensure_stg(true)) return false;
+                    if (stg.bda == 0ull) {
+                        if (err_out) *err_out = "failed obtaining BDA for AS deserialize staging buffer";
+                        return false;
+                    }
+                    uint64_t aligned = (as_up_cursor + 255ull) & ~255ull;
+                    if (aligned + ser_sz > stg.cap || as_up_batch.size() >= kSnapAsMaxCopyBatch) {
+                        if (!flush_as_up_batch()) return false;
+                        aligned = 0ull;
+                    }
+                    uint8_t* dst_ptr = stg.ptr + aligned;
+                    std::memcpy(dst_ptr, sec.data.data(), static_cast<size_t>(ser_sz));
+                    if (sh.blas_count > 0ull && bda_reloc.has_any()) {
+                        relocated_tlas_ptrs += snap_relocate_tlas_serialized_bdas(
+                            dst_ptr, ser_sz, [&](uint64_t a) { return bda_reloc.translate_addr(a); });
+                    }
+                    as_up_batch.push_back({asid, las, aligned});
+                    as_up_cursor = aligned + ser_sz;
+                    if (!is_tlas) as_up_has_blas = true;
                 }
-                if (use_b->bda == 0ull) {
-                    if (err_out) *err_out = "failed obtaining BDA for AS deserialize staging buffer";
-                    return false;
-                }
-                if (sec.is_all_zero()) {
-                    if (ser_sz > 0ull) std::memset(use_b->ptr, 0, static_cast<size_t>(ser_sz));
-                } else if (ser_sz > 0ull) {
-                    std::memcpy(use_b->ptr, sec.data.data(), static_cast<size_t>(ser_sz));
-                }
-                use_b->flush(0ull, ser_sz);
-                if (!run_aux_cb([&](VkCommandBuffer cb) {
-                    VkCopyMemoryToAccelerationStructureInfoKHR ci{
-                        VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR, nullptr,
-                        VkDeviceOrHostAddressConstKHR{use_b->bda}, las,
-                        VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR};
-                    CmdCopyMemoryToAccelerationStructureKHR(cb, &ci);
-                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                       VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
-                                       VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR};
-                    CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
-                })) {
-                    if (err_out) *err_out = "CmdCopyMemoryToAccelerationStructureKHR failed for as_id=" + std::to_string(asid);
-                    return false;
-                }
-                restored_as_cnt++;
 #else
                 if (err_out) *err_out = "snapshot contains AS blob but binary was built without VK_KHR_acceleration_structure";
                 return false;
@@ -2981,6 +3258,7 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
                 break;
             }
             case kSnapSecQueryState: {
+                if (!flush_as_up_batch()) return false;
                 snap_qpool_avail.clear();
                 PodRd r{sec.data.data(), sec.data.size(), 0u};
                 uint32_t pcnt = 0u;
@@ -3021,6 +3299,12 @@ bool VkReplayEngine::restore_init_snapshot(const std::string& path, const std::s
     }
 
     if (!finalize_image_layouts()) return false;
+    if (!flush_as_up_batch()) return false;
+    if (skipped_as_restore_cnt > 0ull || relocated_tlas_ptrs > 0ull) {
+        fprintf(stderr, "[smrast_replay --snapshot] ASBL summary: restored=%llu skipped_invalid=%llu tlas_bda_patched=%llu\n",
+                (unsigned long long)restored_as_cnt, (unsigned long long)skipped_as_restore_cnt,
+                (unsigned long long)relocated_tlas_ptrs);
+    }
     stg.destroy();
     reader.close();
     if (!drain_all_gpu(DrainReason::InitBoundary)) {

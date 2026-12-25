@@ -270,12 +270,29 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
     }
 }
 
-void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt) {
+void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt, VkDescriptorPool pool) {
     if (!g_sm_calllog_enabled || !ds || !dsl) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    if (g_cl.touched_mode_enabled) {
-        if (!g_cl.ds_bufs.empty()) g_cl.ds_bufs.erase(ds);
-        if (!g_cl.ds_imgs.empty()) g_cl.ds_imgs.erase(ds);
+    if (!g_cl.ds_bufs.empty()) g_cl.ds_bufs.erase(ds);
+    if (!g_cl.ds_imgs.empty()) g_cl.ds_imgs.erase(ds);
+    auto lit = g_cl.dsl_dyn_layouts.find(dsl);
+    if (lit != g_cl.dsl_dyn_layouts.end()) {
+        g_cl.ds_dyn_layouts[ds] = lit->second;
+    } else {
+        g_cl.ds_dyn_layouts.erase(ds);
+    }
+    auto old_pit = g_cl.ds_to_pool.find(ds);
+    if (old_pit != g_cl.ds_to_pool.end() && old_pit->second != pool) {
+        auto sit = g_cl.pool_ds_sets.find(old_pit->second);
+        if (sit != g_cl.pool_ds_sets.end()) {
+            sit->second.erase(ds);
+            if (sit->second.empty()) g_cl.pool_ds_sets.erase(sit);
+        }
+        g_cl.ds_to_pool.erase(old_pit);
+    }
+    if (pool != VK_NULL_HANDLE) {
+        g_cl.ds_to_pool[ds] = pool;
+        g_cl.pool_ds_sets[pool].insert(ds);
     }
     auto& dst = obj_sink_locked();
     const size_t snap_op_off = dst.size();

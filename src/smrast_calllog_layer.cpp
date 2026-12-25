@@ -168,6 +168,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
             bool any_nz = false;
             for (size_t bi = 0; bi < VK_UUID_SIZE; ++bi) if (idp.deviceUUID[bi] != 0) { any_nz = true; break; }
             if (any_nz) std::memcpy(uuid_bytes, idp.deviceUUID, VK_UUID_SIZE);
+            bool drv_nz = false;
+            for (size_t bi = 0; bi < VK_UUID_SIZE; ++bi) if (idp.driverUUID[bi] != 0) { drv_nz = true; break; }
+            if (drv_nz) {
+                std::memcpy(dd->driver_uuid, idp.driverUUID, VK_UUID_SIZE);
+                dd->has_driver_uuid = true;
+            }
             if (dp.driverInfo[0] != '\0') dd->driver_version_str = dp.driverInfo;
             else if (dp.driverName[0] != '\0') dd->driver_version_str = dp.driverName;
         }
@@ -313,7 +319,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(GetAccelerationStructureDeviceAddressKHR);
     LD(CmdBuildAccelerationStructuresKHR); LD(CmdBuildAccelerationStructuresIndirectKHR);
     LD(CmdCopyAccelerationStructureKHR); LD(CmdCopyAccelerationStructureToMemoryKHR);
-    LD(CmdWriteAccelerationStructuresPropertiesKHR);
+    LD(CmdWriteAccelerationStructuresPropertiesKHR); LD(GetDeviceAccelerationStructureCompatibilityKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     LD(CreateRayTracingPipelinesKHR); LD(GetRayTracingShaderGroupHandlesKHR);
@@ -352,6 +358,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
         ctx.is_sw_icd = dd->is_sw_icd;
         ctx.gpu_name = dd->gpu_name;
         ctx.device_uuid_hex = dd->device_uuid_hex;
+        std::memcpy(ctx.driver_uuid, dd->driver_uuid, VK_UUID_SIZE);
+        ctx.has_driver_uuid = dd->has_driver_uuid;
         ctx.driver_version_str = dd->driver_version_str;
         ctx.driver_version = dd->driver_version;
         ctx.headless_q_mtx = &dd->headless_q_mtx;
@@ -423,6 +431,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
         ctx.CmdWriteAccelerationStructuresPropertiesKHR = dd->CmdWriteAccelerationStructuresPropertiesKHR;
         ctx.CmdCopyAccelerationStructureToMemoryKHR = dd->CmdCopyAccelerationStructureToMemoryKHR;
+        ctx.GetDeviceAccelerationStructureCompatibilityKHR = dd->GetDeviceAccelerationStructureCompatibilityKHR;
 #endif
         smrast::capture::mid_session_tracker().set_active_device(ctx);
     }

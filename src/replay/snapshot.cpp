@@ -486,14 +486,14 @@ void SnapshotObjectTracker::release_ref(uint64_t nid) {
 void SnapshotObjectTracker::release_sparse_for_buf(uint64_t buf_id) {
     auto it = sparse_buf_binds_.find(buf_id);
     if (it == sparse_buf_binds_.end()) return;
-    for (const auto& b : it->second) release_ref(b.mem_node_id);
+    for (const auto& kv : it->second) release_ref(kv.second.mem_node_id);
     sparse_buf_binds_.erase(it);
 }
 
 void SnapshotObjectTracker::release_sparse_for_img(uint64_t img_id) {
     auto oit = sparse_img_opaque_binds_.find(img_id);
     if (oit != sparse_img_opaque_binds_.end()) {
-        for (const auto& b : oit->second) release_ref(b.mem_node_id);
+        for (const auto& kv : oit->second) release_ref(kv.second.mem_node_id);
         sparse_img_opaque_binds_.erase(oit);
     }
     auto tit = sparse_img_tile_binds_.find(img_id);
@@ -595,58 +595,124 @@ void SnapshotObjectTracker::record_destroy(SnapObjKind kind, uint64_t obj_id, ui
     release_ref(old_nid);
 }
 
-void SnapshotObjectTracker::record_sparse_buf_bind(uint64_t buf_id, const SnapSparseMemBind& bind) {
-    if (lookup_live_node(SnapObjKind::Buffer, buf_id) == 0ull) return;
-    SnapSparseMemBind b = bind;
+void SnapshotObjectTracker::apply_sparse_mem_interval(SparseMemIntervalMap& imap, SnapSparseMemBind b) {
+    if (b.size == 0ull) return;
+    const uint32_t dom = (b.flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT);
+    const uint64_t L = b.res_offset;
+    const uint64_t R = (L <= (UINT64_MAX - b.size)) ? (L + b.size) : UINT64_MAX;
     b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
-    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
-    auto& vec = sparse_buf_binds_[buf_id];
-    // Compact exact range overwrite (common when streaming tiles/pages are remapped)
-    for (auto& existing : vec) {
-        if (existing.res_offset == b.res_offset && existing.size == b.size && existing.flags == b.flags) {
-            release_ref(existing.mem_node_id);
-            existing = b;
-            return;
+
+    // Locate first existing interval in same metadata domain that can intersect [L, R)
+    auto it = imap.lower_bound(std::make_pair(dom, L));
+    if (it != imap.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first.first == dom) {
+            const uint64_t prev_hi = (prev->second.res_offset <= (UINT64_MAX - prev->second.size))
+                ? (prev->second.res_offset + prev->second.size) : UINT64_MAX;
+            if (prev_hi > L) it = prev;
         }
     }
-    vec.push_back(b);
+
+    while (it != imap.end() && it->first.first == dom && it->second.res_offset < R) {
+        SnapSparseMemBind old = it->second;
+        const uint64_t old_lo = old.res_offset;
+        const uint64_t old_hi = (old_lo <= (UINT64_MAX - old.size)) ? (old_lo + old.size) : UINT64_MAX;
+        it = imap.erase(it);
+
+        const bool has_left = (old_lo < L);
+        const bool has_right = (old_hi > R);
+        if (!has_left && !has_right) {
+            release_ref(old.mem_node_id);
+        } else {
+            // Two remainders share old's backing memory -> bump refcount for the extra split entry.
+            if (has_left && has_right && old.mem_node_id != 0ull) {
+                add_ref(old.mem_node_id);
+            }
+            if (has_left) {
+                SnapSparseMemBind left = old;
+                left.size = L - old_lo;
+                imap.emplace(std::make_pair(dom, left.res_offset), left);
+            }
+            if (has_right) {
+                SnapSparseMemBind right = old;
+                const uint64_t delta = R - old_lo;
+                right.res_offset = R;
+                right.size = old_hi - R;
+                right.mem_offset += delta;
+                imap.emplace(std::make_pair(dom, right.res_offset), right);
+            }
+        }
+    }
+
+    // Fresh sparse resources start unbound on replay, so NULL unbinds (mem_id == 0) only erase.
+    if (b.mem_id != 0ull) {
+        if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+        imap.emplace(std::make_pair(dom, L), b);
+    }
+}
+
+void SnapshotObjectTracker::record_sparse_buf_bind(uint64_t buf_id, const SnapSparseMemBind& bind) {
+    if (lookup_live_node(SnapObjKind::Buffer, buf_id) == 0ull) return;
+    if (bind.size == 0ull) return;
+    auto& imap = sparse_buf_binds_[buf_id];
+    apply_sparse_mem_interval(imap, bind);
+    if (imap.empty()) sparse_buf_binds_.erase(buf_id);
 }
 
 void SnapshotObjectTracker::record_sparse_img_opaque_bind(uint64_t img_id, const SnapSparseMemBind& bind) {
     if (lookup_live_node(SnapObjKind::Image, img_id) == 0ull) return;
-    SnapSparseMemBind b = bind;
-    b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
-    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
-    auto& vec = sparse_img_opaque_binds_[img_id];
-    for (auto& existing : vec) {
-        if (existing.res_offset == b.res_offset && existing.size == b.size && existing.flags == b.flags) {
-            release_ref(existing.mem_node_id);
-            existing = b;
-            return;
-        }
-    }
-    vec.push_back(b);
+    if (bind.size == 0ull) return;
+    auto& imap = sparse_img_opaque_binds_[img_id];
+    apply_sparse_mem_interval(imap, bind);
+    if (imap.empty()) sparse_img_opaque_binds_.erase(img_id);
 }
 
 void SnapshotObjectTracker::record_sparse_img_tile_bind(uint64_t img_id, const SnapSparseImgBind& bind) {
     if (lookup_live_node(SnapObjKind::Image, img_id) == 0ull) return;
+    if (bind.extent.width == 0u || bind.extent.height == 0u || bind.extent.depth == 0u) return;
     SnapSparseImgBind b = bind;
     b.mem_node_id = (b.mem_id != 0ull) ? lookup_live_node(SnapObjKind::Memory, b.mem_id) : 0ull;
-    if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+
+    const int64_t bx0 = static_cast<int64_t>(b.offset.x);
+    const int64_t by0 = static_cast<int64_t>(b.offset.y);
+    const int64_t bz0 = static_cast<int64_t>(b.offset.z);
+    const int64_t bx1 = bx0 + static_cast<int64_t>(b.extent.width);
+    const int64_t by1 = by0 + static_cast<int64_t>(b.extent.height);
+    const int64_t bz1 = bz0 + static_cast<int64_t>(b.extent.depth);
+
     auto& vec = sparse_img_tile_binds_[img_id];
-    for (auto& existing : vec) {
-        if (existing.subresource.aspectMask == b.subresource.aspectMask &&
-            existing.subresource.mipLevel == b.subresource.mipLevel &&
-            existing.subresource.arrayLayer == b.subresource.arrayLayer &&
-            existing.offset.x == b.offset.x && existing.offset.y == b.offset.y && existing.offset.z == b.offset.z &&
-            existing.extent.width == b.extent.width && existing.extent.height == b.extent.height && existing.extent.depth == b.extent.depth &&
-            existing.flags == b.flags) {
-            release_ref(existing.mem_node_id);
-            existing = b;
-            return;
+    size_t write_idx = 0u;
+    for (size_t i = 0u; i < vec.size(); ++i) {
+        const auto& ex = vec[i];
+        const bool same_subres =
+            ((ex.subresource.aspectMask & b.subresource.aspectMask) != 0u) &&
+            (ex.subresource.mipLevel == b.subresource.mipLevel) &&
+            (ex.subresource.arrayLayer == b.subresource.arrayLayer);
+        bool intersects = false;
+        if (same_subres) {
+            const int64_t ex0 = static_cast<int64_t>(ex.offset.x);
+            const int64_t ey0 = static_cast<int64_t>(ex.offset.y);
+            const int64_t ez0 = static_cast<int64_t>(ex.offset.z);
+            const int64_t ex1 = ex0 + static_cast<int64_t>(ex.extent.width);
+            const int64_t ey1 = ey0 + static_cast<int64_t>(ex.extent.height);
+            const int64_t ez1 = ez0 + static_cast<int64_t>(ex.extent.depth);
+            intersects = (ex0 < bx1 && bx0 < ex1) && (ey0 < by1 && by0 < ey1) && (ez0 < bz1 && bz0 < ez1);
+        }
+        if (intersects) {
+            release_ref(ex.mem_node_id);
+        } else {
+            if (write_idx != i) vec[write_idx] = vec[i];
+            ++write_idx;
         }
     }
-    vec.push_back(b);
+    vec.resize(write_idx);
+
+    if (b.mem_id != 0ull) {
+        if (b.mem_node_id != 0ull) add_ref(b.mem_node_id);
+        vec.push_back(b);
+    } else if (vec.empty()) {
+        sparse_img_tile_binds_.erase(img_id);
+    }
 }
 
 void SnapshotObjectTracker::clear_ds(uint64_t ds_id) {

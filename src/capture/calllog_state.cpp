@@ -293,6 +293,12 @@ void sm_calllog_shutdown() {
         std::string idx_path = g_cl.dir + "/index.jsonl";
         remove(idx_path.c_str());
     }
+    g_cl.dsl_dyn_layouts.clear();
+    g_cl.ds_dyn_layouts.clear();
+    g_cl.pool_ds_sets.clear();
+    g_cl.ds_to_pool.clear();
+    g_cl.ds_bufs.clear();
+    g_cl.ds_imgs.clear();
     g_cl.session_state.store(static_cast<uint8_t>(any_err ? SmCaptureSessionState::Failed : SmCaptureSessionState::Closed),
                              std::memory_order_release);
 }
@@ -337,8 +343,36 @@ bool sm_calllog_is_snapshot_mode() {
 void sm_calllog_on_free_ds(uint64_t ds_id) {
     if (!g_sm_calllog_enabled || !ds_id) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    VkDescriptorSet ds = (VkDescriptorSet)(uintptr_t)ds_id;
+    g_cl.ds_dyn_layouts.erase(ds);
+    g_cl.ds_bufs.erase(ds);
+    g_cl.ds_imgs.erase(ds);
+    auto pit = g_cl.ds_to_pool.find(ds);
+    if (pit != g_cl.ds_to_pool.end()) {
+        auto sit = g_cl.pool_ds_sets.find(pit->second);
+        if (sit != g_cl.pool_ds_sets.end()) {
+            sit->second.erase(ds);
+            if (sit->second.empty()) g_cl.pool_ds_sets.erase(sit);
+        }
+        g_cl.ds_to_pool.erase(pit);
+    }
     if (g_cl.snapshot_mode && g_cl.mid_snap_hook.on_obj_destroy) {
         g_cl.mid_snap_hook.on_obj_destroy(MID_SNAP_DESCRIPTOR_SET, ds_id, 0u, nullptr, 0u);
+    }
+}
+
+void sm_calllog_on_reset_or_destroy_ds_pool(VkDescriptorPool pool) {
+    if (!g_sm_calllog_enabled || !pool) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto sit = g_cl.pool_ds_sets.find(pool);
+    if (sit != g_cl.pool_ds_sets.end()) {
+        for (VkDescriptorSet ds : sit->second) {
+            g_cl.ds_dyn_layouts.erase(ds);
+            g_cl.ds_bufs.erase(ds);
+            g_cl.ds_imgs.erase(ds);
+            g_cl.ds_to_pool.erase(ds);
+        }
+        g_cl.pool_ds_sets.erase(sit);
     }
 }
 
@@ -604,6 +638,8 @@ void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id) {
         VkPipeline p = (VkPipeline)(uintptr_t)handle_id;
         g_cl.bda_pipes.erase(p);
         g_cl.pipe_vtx_info.erase(p);
+    } else if (kind == SMCL_DESTROY_DSL) {
+        g_cl.dsl_dyn_layouts.erase((VkDescriptorSetLayout)(uintptr_t)handle_id);
     } else if (kind == SMCL_DESTROY_AS) {
         g_cl.as_sizes.erase(handle_id);
     }
@@ -1263,6 +1299,30 @@ void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size
 void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLayoutCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !dsl || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    {
+        auto lay = std::make_shared<CallLogState::DslDynLayout>();
+        if (ci->pBindings && ci->bindingCount > 0u) {
+            for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+                const auto& b = ci->pBindings[i];
+                if (b.descriptorCount > 0u &&
+                    (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                     b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) {
+                    lay->bindings.push_back({b.binding, b.descriptorCount, 0u});
+                }
+            }
+            std::sort(lay->bindings.begin(), lay->bindings.end(),
+                      [](const CallLogState::DslDynBinding& a, const CallLogState::DslDynBinding& b) {
+                          return a.binding < b.binding;
+                      });
+            uint32_t off = 0u;
+            for (auto& db : lay->bindings) {
+                db.dyn_base = off;
+                off += db.count;
+            }
+            lay->total_dyn = off;
+        }
+        g_cl.dsl_dyn_layouts[dsl] = std::move(lay);
+    }
     const VkDescriptorSetLayoutBindingFlagsCreateInfo* bf = nullptr;
     const VkMutableDescriptorTypeCreateInfoEXT* mut = nullptr;
     for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {

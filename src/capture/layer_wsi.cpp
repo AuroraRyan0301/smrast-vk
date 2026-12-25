@@ -571,6 +571,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
     }
 
     std::unordered_map<VkImage, smrast::capture::DepthPassHit> depth_cands;
+    bool frame_had_mid_zsnap = false;
+    smrast::capture::MainDepthSnapInfo mid_depth_info{};
+    bool from_pending_zsnap = false;
+    std::string live_path;
+    std::string depth_path;
     {
         std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
         if (!dd->frame_depth_cands.empty()) {
@@ -579,29 +584,146 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
         } else {
             depth_cands = dd->last_frame_depth_cands;
         }
+        if (dd->frame_wrote_zsnap_mid) {
+            frame_had_mid_zsnap = true;
+            mid_depth_info.w = dd->frame_zsnap_mid_w;
+            mid_depth_info.h = dd->frame_zsnap_mid_h;
+            mid_depth_info.fmt = dd->frame_zsnap_mid_fmt;
+            mid_depth_info.clear_z = dd->frame_zsnap_mid_clear_z;
+            mid_depth_info.has_clear = dd->frame_zsnap_mid_has_clear;
+            dd->frame_wrote_zsnap_mid = false;
+        }
+        if (dd->zsnap_pending_valid) {
+            from_pending_zsnap = true;
+            live_path = std::move(dd->zsnap_pending_rgb_path);
+            depth_path = std::move(dd->zsnap_pending_depth_path);
+            dd->zsnap_pending_rgb_path.clear();
+            dd->zsnap_pending_depth_path.clear();
+            dd->zsnap_pending_valid = false;
+        }
     }
 
-    std::string live_path;
-    std::string depth_path;
     uint64_t next_fid = sm_calllog_next_frame_id();
-    const bool want_snap = sm_calllog_should_dump_live_frame_ex(next_fid, live_path, depth_path);
-    const bool want_rgb = want_snap && !live_path.empty() && (pimg != VK_NULL_HANDLE) && can_tsrc;
-    const bool want_depth = want_snap && !depth_path.empty();
+    const bool want_snap = from_pending_zsnap || sm_calllog_should_dump_live_frame_ex(next_fid, live_path, depth_path);
+    bool want_rgb = want_snap && !live_path.empty() && (pimg != VK_NULL_HANDLE) && can_tsrc;
+    bool want_depth = want_snap && !depth_path.empty();
+
+    const bool was_mid_active = dd->zsnap_mid_active.load(std::memory_order_relaxed);
+    if (want_depth) {
+        dd->zsnap_active_until_frame.store(next_fid + 120ull, std::memory_order_relaxed);
+    }
+    const bool zsnap_window_open = (next_fid <= dd->zsnap_active_until_frame.load(std::memory_order_relaxed));
+    if (!zsnap_window_open && was_mid_active) {
+        dd->zsnap_mid_active.store(false, std::memory_order_release);
+    }
 
     smrast::capture::MainDepthSnapInfo depth_info{};
-    if (want_depth && sm_calllog_is_snapshot_mode()) {
+    if ((want_depth || zsnap_window_open) && sm_calllog_is_snapshot_mode()) {
         (void)smrast::capture::mid_session_tracker().pick_main_scene_depth(depth_cands, pw, ph, depth_info);
     }
 
+    bool mid_buf_ready = false;
+    bool mid_can_fit_cur = false;
+    if (zsnap_window_open && sm_calllog_is_snapshot_mode() && depth_info.img != VK_NULL_HANDLE) {
+        const uint32_t dbpp = smrast::capture::depth_format_bytes_per_pixel(depth_info.fmt);
+        const VkDeviceSize dbytes = static_cast<VkDeviceSize>(depth_info.w) *
+                                    static_cast<VkDeviceSize>(depth_info.h) * dbpp;
+        mid_can_fit_cur = (dbpp > 0u && dbytes > 0ull && dbytes <= DevData::kZsnapMidBufSize);
+        if (mid_can_fit_cur) {
+            mid_buf_ready = ensure_zsnap_mid_buf(dd);
+            if (mid_buf_ready) {
+                {
+                    std::lock_guard<std::mutex> zlk(dd->zsnap_mid_mtx);
+                    uint32_t found_idx = DevData::kZsnapRecentTargetCap;
+                    for (uint32_t i = 0u; i < dd->zsnap_recent_target_cnt; ++i) {
+                        if (dd->zsnap_recent_targets[i] == depth_info.img) {
+                            found_idx = i;
+                            break;
+                        }
+                    }
+                    if (found_idx == DevData::kZsnapRecentTargetCap) {
+                        const uint32_t ins = std::min<uint32_t>(dd->zsnap_recent_target_cnt, DevData::kZsnapRecentTargetCap - 1u);
+                        for (uint32_t i = ins; i > 0u; --i) {
+                            dd->zsnap_recent_targets[i] = dd->zsnap_recent_targets[i - 1u];
+                        }
+                        dd->zsnap_recent_targets[0] = depth_info.img;
+                        if (dd->zsnap_recent_target_cnt < DevData::kZsnapRecentTargetCap) {
+                            ++dd->zsnap_recent_target_cnt;
+                        }
+                    } else if (found_idx > 0u) {
+                        VkImage tmp = dd->zsnap_recent_targets[found_idx];
+                        for (uint32_t i = found_idx; i > 0u; --i) {
+                            dd->zsnap_recent_targets[i] = dd->zsnap_recent_targets[i - 1u];
+                        }
+                        dd->zsnap_recent_targets[0] = tmp;
+                    }
+                    dd->zsnap_target_w = depth_info.w;
+                    dd->zsnap_target_h = depth_info.h;
+                    dd->zsnap_target_fmt = depth_info.fmt;
+                    dd->zsnap_target_prev_draws = depth_info.draws;
+                    if (depth_info.has_clear) {
+                        dd->zsnap_target_clear_z = depth_info.clear_z;
+                        dd->zsnap_target_has_clear = true;
+                    }
+                }
+                dd->zsnap_mid_active.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    if (want_depth && !from_pending_zsnap && !was_mid_active && !frame_had_mid_zsnap &&
+        mid_buf_ready && mid_can_fit_cur && depth_info.img != VK_NULL_HANDLE) {
+        {
+            std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
+            dd->zsnap_pending_rgb_path = std::move(live_path);
+            dd->zsnap_pending_depth_path = std::move(depth_path);
+            dd->zsnap_pending_valid = true;
+        }
+        want_rgb = false;
+        want_depth = false;
+    }
+
+    bool use_mid_zsnap_buf = false;
+    if (want_depth && frame_had_mid_zsnap && mid_depth_info.w > 0u && mid_depth_info.h > 0u) {
+        const uint32_t mbpp = smrast::capture::depth_format_bytes_per_pixel(mid_depth_info.fmt);
+        const VkDeviceSize mbytes = static_cast<VkDeviceSize>(mid_depth_info.w) *
+                                    static_cast<VkDeviceSize>(mid_depth_info.h) * mbpp;
+        bool has_buf = false;
+        {
+            std::lock_guard<std::mutex> zlk(dd->zsnap_mid_mtx);
+            has_buf = (dd->zsnap_mid_buf != VK_NULL_HANDLE);
+            if (!mid_depth_info.has_clear) {
+                if (depth_info.has_clear && depth_info.w == mid_depth_info.w &&
+                    depth_info.h == mid_depth_info.h && depth_info.fmt == mid_depth_info.fmt) {
+                    mid_depth_info.has_clear = true;
+                    mid_depth_info.clear_z = depth_info.clear_z;
+                } else if (dd->zsnap_target_has_clear && dd->zsnap_target_w == mid_depth_info.w &&
+                           dd->zsnap_target_h == mid_depth_info.h && dd->zsnap_target_fmt == mid_depth_info.fmt) {
+                    mid_depth_info.has_clear = true;
+                    mid_depth_info.clear_z = dd->zsnap_target_clear_z;
+                }
+            }
+        }
+        if (has_buf && mbpp > 0u && mbytes > 0ull && mbytes <= DevData::kZsnapMidBufSize) {
+            use_mid_zsnap_buf = true;
+        }
+    }
+
+    const smrast::capture::MainDepthSnapInfo* active_depth_ptr = nullptr;
+    if (want_depth) {
+        if (use_mid_zsnap_buf) active_depth_ptr = &mid_depth_info;
+        else if (depth_info.img != VK_NULL_HANDLE) active_depth_ptr = &depth_info;
+    }
+
     bool wrote_empty_depth = false;
-    if (want_depth && !want_rgb && depth_info.img == VK_NULL_HANDLE) {
+    if (want_depth && !want_rgb && active_depth_ptr == nullptr) {
         smrast::capture::SmzHeader empty_hdr{};
         std::memcpy(empty_hdr.magic, "SMZ1", 4);
         smrast::capture::write_live_smz_atomic(depth_path, empty_hdr, nullptr);
         wrote_empty_depth = true;
     }
 
-    const bool do_live_dump = want_rgb || (want_depth && depth_info.img != VK_NULL_HANDLE);
+    const bool do_live_dump = want_rgb || (want_depth && active_depth_ptr != nullptr);
 
     uint64_t tp_drv0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
     VkResult r = VK_SUCCESS;
@@ -652,8 +774,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
                                     want_rgb ? pw : 0u, want_rgb ? ph : 0u, pfmt,
                                     want_rgb ? live_path : std::string{},
                                     pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem,
-                                    (want_depth && depth_info.img != VK_NULL_HANDLE) ? &depth_info : nullptr,
-                                    want_depth ? depth_path : std::string{});
+                                    active_depth_ptr,
+                                    want_depth ? depth_path : std::string{},
+                                    use_mid_zsnap_buf);
         if (!dumped_async && want_depth && !wrote_empty_depth) {
             smrast::capture::SmzHeader empty_hdr{};
             std::memcpy(empty_hdr.magic, "SMZ1", 4);
@@ -693,8 +816,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
                                     want_rgb ? pw : 0u, want_rgb ? ph : 0u, pfmt,
                                     want_rgb ? live_path : std::string{},
                                     pi->waitSemaphoreCount, pi->pWaitSemaphores, &live_done_sem,
-                                    (want_depth && depth_info.img != VK_NULL_HANDLE) ? &depth_info : nullptr,
-                                    want_depth ? depth_path : std::string{});
+                                    active_depth_ptr,
+                                    want_depth ? depth_path : std::string{},
+                                    use_mid_zsnap_buf);
         if (!dumped_async && want_depth && !wrote_empty_depth) {
             smrast::capture::SmzHeader empty_hdr{};
             std::memcpy(empty_hdr.magic, "SMZ1", 4);

@@ -11665,30 +11665,160 @@ TEST_CASE("calllog ww_shadow: BAR1 non-zero initial preservation, post-stop idle
     unsetenv("SMRAST_CALLLOG_WW_HOT");
 }
 
-TEST_CASE("mid-session snapshot: AS serialization size sanity rejects unbuilt and 11.1 EB aliased handles (silent_hill_2)") {
+TEST_CASE("mid-session snapshot: AS serialization size sanity rejects unbuilt, <56B, >16MiB floor, and 11.1 EB aliased handles") {
     using namespace smrast::capture;
-    // Unbuilt AS -> always rejected regardless of ser_size
+    // Unbuilt AS or zero as_size -> always rejected regardless of ser_size
     CHECK_FALSE(mid_snap_as_serialization_size_valid(false, 1ull << 20, 1ull << 20));
     CHECK_FALSE(mid_snap_as_serialization_size_valid(false, 1ull << 20, 0ull));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 0ull, 256ull));
 
-    // Built AS with 0 bytes -> rejected
+    // Built AS with 0 bytes or < 56-byte Vulkan AS header -> rejected
     CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, 0ull));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, 55ull));
+    CHECK(mid_snap_as_serialization_size_valid(true, 1ull << 20, 56ull));
 
     // Silent Hill 2 real-hardware 11.1 EB aliased placed-heap garbage (0x99f3376900000022) -> rejected!
     CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 4ull << 20, 0x99f3376900000022ull));
 
-    // Over max(as_size * 4, 512 MB) -> rejected
-    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, (512ull << 20) + 1ull));
-    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 256ull << 20, (1024ull << 20) + 1ull));
+    // Tightened upper bound: max(4 * as_size + 1 MiB, 16 MiB) (no 512 MiB floor for tiny aliased handles!)
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 4096ull, (16ull << 20) + 1ull));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 1ull << 20, 512ull << 20));
+    CHECK_FALSE(mid_snap_as_serialization_size_valid(true, 256ull << 20, (1025ull << 20) + 1ull));
 
     // Normal valid built AS -> accepted
+    CHECK(mid_snap_as_serialization_size_valid(true, 4096ull, 16ull << 20));
     CHECK(mid_snap_as_serialization_size_valid(true, 1ull << 20, 2ull << 20));
-    CHECK(mid_snap_as_serialization_size_valid(true, 1ull << 20, 512ull << 20));
     CHECK(mid_snap_as_serialization_size_valid(true, 256ull << 20, 768ull << 20));
-    CHECK(mid_snap_as_serialization_size_valid(true, 256ull << 20, 1024ull << 20));
+    CHECK(mid_snap_as_serialization_size_valid(true, 256ull << 20, 1025ull << 20));
 
     // Large as_size multiplication overflow safety
     CHECK(mid_snap_as_serialization_size_valid(true, (UINT64_MAX / 2ull), 1024ull << 20));
+}
+
+TEST_CASE("snapshot RT AS: O(N log N) interval overlap deduplication & BLAS-before-GENERIC-before-TLAS ordering") {
+    using namespace smrast::replay;
+    std::vector<SnapAsIntervalCandidate> cands = {
+        // Heap 1: stale older BLAS [0x1000, 0x5000) build_seq=10 overwritten by newer BLAS [0x2000, 0x8000) build_seq=50
+        {101ull, 1ull, 0x1000ull, 0x4000ull, kSnapAsTypeBottomLevel, 10ull},
+        {102ull, 1ull, 0x2000ull, 0x6000ull, kSnapAsTypeBottomLevel, 50ull},
+        // Heap 1: adjacent non-overlapping BLAS [0x8000, 0x9000) build_seq=5 -> MUST be kept!
+        {103ull, 1ull, 0x8000ull, 0x1000ull, kSnapAsTypeBottomLevel, 5ull},
+        // Heap 1: stale older handle inside newer [0x3000, 0x4000) build_seq=20 -> dropped
+        {104ull, 1ull, 0x3000ull, 0x1000ull, kSnapAsTypeBottomLevel, 20ull},
+        // Heap 1: TLAS at disjoint [0x10000, 0x12000) build_seq=1 (earlier seq than BLAS 102, but MUST sort AFTER BLAS & GENERIC!)
+        {201ull, 1ull, 0x10000ull, 0x2000ull, kSnapAsTypeTopLevel, 1ull},
+        // Heap 2: same offset [0x2000, 0x6000) on a DIFFERENT VkDeviceMemory -> NOT overlapping with Heap 1!
+        {301ull, 2ull, 0x2000ull, 0x4000ull, kSnapAsTypeGeneric, 2ull},
+        // Heap 2: zero-size handle -> dropped
+        {302ull, 2ull, 0x9000ull, 0ull, kSnapAsTypeBottomLevel, 99ull},
+    };
+    uint64_t dropped = 0ull;
+    auto ordered = snap_dedup_and_order_as_intervals(std::move(cands), &dropped);
+    CHECK_EQ(dropped, 3ull); // 101, 104, 302 dropped
+    REQUIRE_EQ(ordered.size(), 4u);
+    // Expected order: BLAS (103 seq=5, 102 seq=50) -> GENERIC (301 seq=2) -> TLAS (201 seq=1)
+    CHECK_EQ(ordered[0], 103ull);
+    CHECK_EQ(ordered[1], 102ull);
+    CHECK_EQ(ordered[2], 301ull);
+    CHECK_EQ(ordered[3], 201ull);
+}
+
+TEST_CASE("snapshot RT AS: strict 56-byte Vulkan §36.7 header validation & TLAS BLAS-BDA relocation") {
+    using namespace smrast::replay;
+    auto make_blob = [](uint64_t total_sz, uint64_t hdr_ser_sz, uint64_t hdr_deser_sz,
+                        const std::vector<uint64_t>& blas_ptrs, bool zero_drv = false, bool zero_cmp = false) {
+        std::vector<uint8_t> b(static_cast<size_t>(total_sz), 0xABu);
+        if (b.size() >= kSnapAsHeaderBytes) {
+            for (size_t i = 0; i < 16u; ++i) {
+                b[i] = zero_drv ? 0u : static_cast<uint8_t>(0x10u + i);
+                b[16u + i] = zero_cmp ? 0u : static_cast<uint8_t>(0x80u + i);
+            }
+            std::memcpy(b.data() + 32u, &hdr_ser_sz, 8u);
+            std::memcpy(b.data() + 40u, &hdr_deser_sz, 8u);
+            const uint64_t cnt = blas_ptrs.size();
+            std::memcpy(b.data() + 48u, &cnt, 8u);
+            for (size_t i = 0; i < blas_ptrs.size() && kSnapAsHeaderBytes + (i + 1u) * 8u <= b.size(); ++i) {
+                std::memcpy(b.data() + kSnapAsHeaderBytes + i * 8u, &blas_ptrs[i], 8u);
+            }
+        }
+        return b;
+    };
+
+    uint8_t exp_drv[16]{};
+    for (size_t i = 0; i < 16u; ++i) exp_drv[i] = static_cast<uint8_t>(0x10u + i);
+
+    auto reason_i = [](SnapAsBlobRejectReason r) { return static_cast<int>(r); };
+
+    // 1. All-zero blob (observed in real-world aliased AS) -> rejected
+    std::vector<uint8_t> zeros(256u, 0u);
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(zeros.data(), zeros.size(), 4096ull, kSnapAsTypeBottomLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::AllZero));
+
+    // 2. Too small (< 56B) -> rejected
+    std::vector<uint8_t> tiny(32u, 1u);
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(tiny.data(), tiny.size(), 4096ull, kSnapAsTypeBottomLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::TooSmall));
+
+    // 3. Zero driver or compat UUID -> rejected
+    auto bad_uuid = make_blob(256u, 256u, 128u, {}, /*zero_drv=*/true, /*zero_cmp=*/false);
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(bad_uuid.data(), bad_uuid.size(), 4096ull, kSnapAsTypeBottomLevel)),
+             reason_i(SnapAsBlobRejectReason::ZeroUuid));
+
+    // 4. Driver UUID mismatch -> rejected when expected_driver_uuid provided
+    uint8_t wrong_drv[16]{};
+    wrong_drv[0] = 0xFFu;
+    auto ok_blas = make_blob(256u, 256u, 128u, {});
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(ok_blas.data(), ok_blas.size(), 4096ull, kSnapAsTypeBottomLevel, wrong_drv)),
+             reason_i(SnapAsBlobRejectReason::DriverUuidMismatch));
+
+    // 5. Oversized deserializedSize > dst_as_size (aliased smaller handle pointing at larger AS!) -> rejected
+    auto big_deser = make_blob(512u, 512u, 65536ull, {});
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(big_deser.data(), big_deser.size(), 4096ull, kSnapAsTypeBottomLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::DeserializedSizeInvalid));
+
+    // 6. Absurd blas_count overflowing serialized blob (causes Xid 109 infinite loop in deserialize shader!) -> rejected
+    auto huge_blas_cnt = make_blob(256u, 256u, 128u, {});
+    uint64_t bogus_cnt = 0x3f800000ull;
+    std::memcpy(huge_blas_cnt.data() + 48u, &bogus_cnt, 8u);
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(huge_blas_cnt.data(), huge_blas_cnt.size(), 4096ull, kSnapAsTypeTopLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::BlasCountOverflow));
+
+    // 7. Non-zero blas_count on a BOTTOM_LEVEL AS -> rejected
+    auto blas_with_ptrs = make_blob(256u, 256u, 128u, {0x10000000ull});
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(blas_with_ptrs.data(), blas_with_ptrs.size(), 4096ull, kSnapAsTypeBottomLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::BlasHasSubPointers));
+
+    // 8. Unaligned BLAS pointer inside TLAS (not 256-byte aligned) -> rejected
+    auto unaligned_tlas = make_blob(256u, 256u, 128u, {0x10000001ull});
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(unaligned_tlas.data(), unaligned_tlas.size(), 4096ull, kSnapAsTypeTopLevel, exp_drv)),
+             reason_i(SnapAsBlobRejectReason::UnalignedBlasPointer));
+
+    // 9. Valid BLAS & valid TLAS + TLAS BLAS-BDA relocation via BdaRelocator
+    SnapAsSerializedHeader hdr{};
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(ok_blas.data(), ok_blas.size(), 4096ull, kSnapAsTypeBottomLevel, exp_drv, &hdr)),
+             reason_i(SnapAsBlobRejectReason::Ok));
+    CHECK_EQ(hdr.serialized_size, 256ull);
+    CHECK_EQ(hdr.deserialized_size, 128ull);
+    CHECK_EQ(hdr.blas_count, 0ull);
+
+    auto tlas = make_blob(512u, 512u, 256u, {0x20000000ull, 0ull, 0x30000100ull});
+    CHECK_EQ(reason_i(snap_validate_as_serialized_blob(tlas.data(), tlas.size(), 4096ull, kSnapAsTypeTopLevel, exp_drv, &hdr)),
+             reason_i(SnapAsBlobRejectReason::Ok));
+    CHECK_EQ(hdr.blas_count, 3ull);
+
+    smrast::replay::BdaRelocator reloc;
+    reloc.register_bda(0x20000000ull, 0x10000ull, 0x90000000ull);
+    reloc.register_bda(0x30000000ull, 0x10000ull, 0xA0000000ull);
+    const uint64_t patched = snap_relocate_tlas_serialized_bdas(
+        tlas.data(), tlas.size(), [&](uint64_t a) { return reloc.translate_addr(a); });
+    CHECK_EQ(patched, 2ull);
+    uint64_t p0 = 0, p1 = 1, p2 = 0;
+    std::memcpy(&p0, tlas.data() + kSnapAsHeaderBytes + 0u, 8u);
+    std::memcpy(&p1, tlas.data() + kSnapAsHeaderBytes + 8u, 8u);
+    std::memcpy(&p2, tlas.data() + kSnapAsHeaderBytes + 16u, 8u);
+    CHECK_EQ(p0, 0x90000000ull);
+    CHECK_EQ(p1, 0ull);
+    CHECK_EQ(p2, 0xA0000100ull);
 }
 
 TEST_CASE("vclock: snapshot_paused suppresses +46.6s snapshot jump & default spin_unblock_ns is 2 ms") {
@@ -12478,4 +12608,603 @@ TEST_CASE("zsnap: MidSessionTracker pick_main_scene_depth scoring and reversed-Z
     CHECK(r_hc);
     CHECK(std::fabs(r_cz - 0.0f) < 1e-6f);
     CHECK_EQ(tr.resolve_iview_depth_img(iv_main), im_main);
+}
+
+TEST_CASE("zsnap: dynamic-res multi-draw beats 1-draw full-res UI & tiny subrect rejected & mid-capture att metadata") {
+    using namespace smrast::capture;
+    MidSessionTracker tr;
+
+    auto mk_img = [&](uint64_t id, uint32_t w, uint32_t h, VkFormat fmt) -> VkImage {
+        VkImage im = reinterpret_cast<VkImage>(static_cast<uintptr_t>(id));
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {w, h, 1u};
+        ci.mipLevels = 2u;
+        ci.arrayLayers = 2u;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        tr.on_create_img_meta(im, ci);
+        tr.on_bind_img_meta(im, reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(0xA0000 + id)), 0u);
+        return im;
+    };
+
+    VkImage im_dyn3d  = mk_img(0x5001, 1600u, 900u,  VK_FORMAT_D32_SFLOAT);
+    VkImage im_ui1080 = mk_img(0x5002, 1920u, 1080u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_shadow = mk_img(0x5003, 2048u, 2048u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_sub    = mk_img(0x5004, 1920u, 1080u, VK_FORMAT_D32_SFLOAT);
+    VkImage im_d24s8  = mk_img(0x5005, 1280u, 720u,  VK_FORMAT_D24_UNORM_S8_UINT);
+
+    std::vector<CbSnapOp> ops;
+    auto push_bar = [&](VkImage im, VkImageAspectFlags asp, VkImageLayout lay) {
+        CbSnapOp op{};
+        op.kind = CbSnapOp::Kind::ImageBarrier;
+        op.image = im;
+        op.range = {asp, 0u, 1u, 0u, 1u};
+        op.new_layout = lay;
+        ops.push_back(op);
+    };
+    push_bar(im_dyn3d,  VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    push_bar(im_ui1080, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    push_bar(im_shadow, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    push_bar(im_sub,    VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    push_bar(im_d24s8,  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    const std::vector<CbSnapOp>* ptrs[1] = {&ops};
+    tr.on_submit_apply(nullptr, 0u, ptrs, 1u, nullptr, 0u);
+
+    // Case 1 (AC Shadows / Spider-Man 2): 1600x900 100-draw 3D scene MUST beat 1920x1080 1-draw cleared UI pass & 2048x2048 shadow map
+    {
+        std::unordered_map<VkImage, DepthPassHit> cands;
+        cands[im_ui1080] = {im_ui1080, 1u,    0.0f, true, 1920u, 1080u};
+        cands[im_dyn3d]  = {im_dyn3d,  100u,  0.0f, true, 1600u, 900u};
+        cands[im_shadow] = {im_shadow, 3000u, 1.0f, true, 2048u, 2048u};
+        MainDepthSnapInfo picked{};
+        REQUIRE(tr.pick_main_scene_depth(cands, 1920u, 1080u, picked));
+        CHECK_EQ(picked.img, im_dyn3d);
+        CHECK_EQ(picked.w, 1600u);
+        CHECK_EQ(picked.h, 900u);
+    }
+
+    // Case 2: 1280x720 5-draw scene (>= 3 tier) MUST beat 1920x1080 2-draw cleared UI pass
+    {
+        std::unordered_map<VkImage, DepthPassHit> cands;
+        cands[im_ui1080] = {im_ui1080, 2u, 0.0f, true, 1920u, 1080u};
+        cands[im_d24s8]  = {im_d24s8,  5u, 1.0f, true, 1280u, 720u};
+        MainDepthSnapInfo picked{};
+        REQUIRE(tr.pick_main_scene_depth(cands, 1920u, 1080u, picked));
+        CHECK_EQ(picked.img, im_d24s8);
+    }
+
+    // Case 3 (God of War): 1/8-scale subrect pass (240x135 on 1920x1080) MUST be rejected vs full-res pass
+    {
+        std::unordered_map<VkImage, DepthPassHit> cands;
+        cands[im_sub]   = {im_sub,   500u, 0.0f, true, 240u,  135u};
+        cands[im_dyn3d] = {im_dyn3d, 80u,  0.0f, true, 1600u, 900u};
+        MainDepthSnapInfo picked{};
+        REQUIRE(tr.pick_main_scene_depth(cands, 1920u, 1080u, picked));
+        CHECK_EQ(picked.img, im_dyn3d);
+
+        // Only tiny subrect present -> rejected completely (returns false)
+        std::unordered_map<VkImage, DepthPassHit> only_sub;
+        only_sub[im_sub] = {im_sub, 500u, 0.0f, true, 240u, 135u};
+        CHECK_FALSE(tr.pick_main_scene_depth(only_sub, 1920u, 1080u, picked));
+    }
+
+    // Case 4: resolve_rp_depth_att_ex & resolve_iview_depth_info mid-capture eligibility, storeOp=DONT_CARE, & separate stencil
+    {
+        VkImageView iv_d24   = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(0x6001));
+        VkImageView iv_mip1  = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(0x6002));
+        tr.on_create_iview_meta(iv_d24,  im_d24s8, {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 1u, 0u, 1u});
+        tr.on_create_iview_meta(iv_mip1, im_dyn3d, {VK_IMAGE_ASPECT_DEPTH_BIT, 1u, 1u, 0u, 1u});
+
+        VkRenderPass rp_ok = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x7001));
+        VkRenderPass rp_dc = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x7002));
+        VkFramebuffer fb   = reinterpret_cast<VkFramebuffer>(static_cast<uintptr_t>(0x8001));
+        tr.on_create_fb_meta(fb, {iv_d24});
+
+        std::vector<RpAttFinalLayout> f_ok(1);
+        f_ok[0] = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, VK_IMAGE_LAYOUT_UNDEFINED, true, false};
+        tr.on_create_rp_meta(rp_ok, std::move(f_ok));
+
+        std::vector<RpAttFinalLayout> f_dc(1);
+        f_dc[0] = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, VK_IMAGE_LAYOUT_UNDEFINED, true, true};
+        tr.on_create_rp_meta(rp_dc, std::move(f_dc));
+
+        VkClearValue clr{}; clr.depthStencil = {1.0f, 0u};
+        ActiveDepthAttInfo ad{};
+        REQUIRE(tr.resolve_rp_depth_att_ex(rp_ok, fb, nullptr, 0u, 1u, &clr, ad));
+        CHECK_EQ(ad.img, im_d24s8);
+        CHECK(ad.can_mid_capture);
+        CHECK_EQ(ad.end_layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        CHECK_EQ(ad.barrier_aspect, static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+        CHECK(ad.has_clear);
+        CHECK(std::fabs(ad.clear_z - 1.0f) < 1e-6f);
+
+        // storeOp = DONT_CARE disables mid-frame capture
+        REQUIRE(tr.resolve_rp_depth_att_ex(rp_dc, fb, nullptr, 0u, 1u, &clr, ad));
+        CHECK(ad.store_dont_care);
+        CHECK_FALSE(ad.can_mid_capture);
+
+        // Dynamic rendering: combined vs separate stencil layout & non-zero baseMipLevel rejection
+        REQUIRE(tr.resolve_iview_depth_info(iv_d24, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                            true, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, ad));
+        CHECK(ad.can_mid_capture);
+        CHECK_EQ(ad.barrier_aspect, static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+
+        REQUIRE(tr.resolve_iview_depth_info(iv_d24, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            true, VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, false, ad));
+        CHECK(ad.can_mid_capture);
+        CHECK_EQ(ad.barrier_aspect, static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
+
+        REQUIRE(tr.resolve_iview_depth_info(iv_mip1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                            false, VK_IMAGE_LAYOUT_UNDEFINED, false, ad));
+        CHECK_FALSE(ad.can_mid_capture);
+    }
+}
+
+
+TEST_CASE("TOUCHED_RANGE dynamic offset indexing follows DSL layout slots for sparse, multi-set, array, and destroyed-DSL descriptor sets") {
+    using namespace smrast::capture;
+
+    auto reset_cl = []() {
+        sm_calllog_shutdown();
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_cl.inited = false;
+        g_cl.recording = false;
+        g_cl.post_stop_idle = false;
+        g_cl.present_frames = 0;
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
+        g_cl.init_arena = DirtyArena{};
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        g_cl.cur_arena = DirtyArena{};
+        g_cl.mapped.clear();
+        g_cl.shadows.clear();
+        g_cl.mem_usage.clear();
+        g_cl.mem_has_any_bind.clear();
+        g_cl.mem_has_image.clear();
+        g_cl.buf_bindings.clear();
+        g_cl.buf_app_usage.clear();
+        g_cl.buf_sizes.clear();
+        g_cl.mem_bda_ranges.clear();
+        g_cl.dsl_dyn_layouts.clear();
+        g_cl.ds_dyn_layouts.clear();
+        g_cl.pool_ds_sets.clear();
+        g_cl.ds_to_pool.clear();
+        g_cl.ds_bufs.clear();
+        g_cl.ds_imgs.clear();
+        g_cl.cb_blobs.clear();
+        g_cl.cb_meta.clear();
+        g_cl.has_real_bda_shader = false;
+        g_cl.shadowed_slab_count.store(0u, std::memory_order_release);
+        g_cl.touched_slabs_active = 0u;
+        g_cl.mid_snap_hook = {};
+    };
+
+    reset_cl();
+    char tmpl[] = "/tmp/smrast_ut_dsldyn_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    std::string dir(td);
+    setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+    setenv("SMRAST_CALLLOG_AUTO", "1", 1);
+    setenv("SMRAST_CALLLOG_DIRTY_MODE", "touched", 1);
+    setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+    unsetenv("SMRAST_CALLLOG_SNAPSHOT_MODE");
+    unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+    sm_calllog_set_standalone_layer(true);
+    sm_calllog_init_env();
+    REQUIRE(g_sm_calllog_enabled);
+
+    const size_t sz = 64u * 1024u;
+    uint8_t* mem_ptr = static_cast<uint8_t*>(mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(mem_ptr != MAP_FAILED);
+    std::memset(mem_ptr, 0x00, sz);
+
+    VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)0x92000010ull;
+    const VkMemoryPropertyFlags cached_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    sm_calllog_on_alloc_memory(mem, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+
+    // Two buffers in the same TOUCHED_RANGE slab:
+    //   buf_a @ [0x0000, 0x8000) (32 KiB)
+    //   buf_b @ [0x8000, 0x10000) (32 KiB)
+    VkBuffer buf_a = (VkBuffer)(uintptr_t)0x92001001ull;
+    VkBuffer buf_b = (VkBuffer)(uintptr_t)0x92001002ull;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 32u * 1024u,
+                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    sm_calllog_on_create_buffer(buf_a, &bci, bci.usage);
+    sm_calllog_on_create_buffer(buf_b, &bci, bci.usage);
+    sm_calllog_on_bind_buffer_mem(buf_a, mem, bci.usage, 0u, 32u * 1024u);
+    sm_calllog_on_bind_buffer_mem(buf_b, mem, bci.usage, 32u * 1024u, 32u * 1024u);
+
+    void* app_ptr = mem_ptr;
+    sm_calllog_on_map_memory(mem, mem_ptr, 0, sz, false, cached_flags, &app_ptr);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto it = g_cl.mapped.find(mem);
+        REQUIRE(it != g_cl.mapped.end());
+        REQUIRE(it->second.track_mode == SlabTrackMode::TOUCHED_RANGE);
+    }
+
+    auto make_bind_dispatch_cb = [](void* cb_key, const std::vector<VkDescriptorSet>& sets,
+                                    const std::vector<uint32_t>& dyn_offs) {
+        std::vector<SmSecCmd> cmds;
+        SmSecCmd bd{};
+        bd.type = SmSecCmd::BIND_DS;
+        bd.u[0] = (uint32_t)VK_PIPELINE_BIND_POINT_COMPUTE;
+        bd.u[1] = 0u;
+        bd.u[2] = (uint32_t)sets.size();
+        bd.blob.resize(sets.size() * sizeof(uint64_t));
+        for (size_t i = 0; i < sets.size(); ++i) {
+            uint64_t h = (uint64_t)(uintptr_t)sets[i];
+            std::memcpy(bd.blob.data() + i * sizeof(uint64_t), &h, sizeof(uint64_t));
+        }
+        bd.dyn_offs = dyn_offs;
+        cmds.push_back(std::move(bd));
+        SmSecCmd disp{};
+        disp.type = SmSecCmd::DISPATCH;
+        disp.u[0] = 1u; disp.u[1] = 1u; disp.u[2] = 1u;
+        cmds.push_back(std::move(disp));
+        sm_calllog_register_cb(cb_key, cmds);
+    };
+
+    auto shadow_byte = [&](size_t off) -> uint8_t {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto sit = g_cl.shadows.find(mem);
+        if (sit == g_cl.shadows.end() || off >= sit->second.data.size()) return 0u;
+        return sit->second.data[off];
+    };
+
+    // Case 1: Sparse unwritten dynamic bindings (BG3 Comp1 pattern: DSL {0..6}, DS writes {0,1,2,4,6}; 3 & 5 unwritten)
+    VkDescriptorPool pool1 = (VkDescriptorPool)(uintptr_t)0x92002001ull;
+    VkDescriptorSetLayout dsl_sparse = (VkDescriptorSetLayout)(uintptr_t)0x92003001ull;
+    VkDescriptorSetLayoutBinding sparse_b[8]{};
+    // Intentionally pass out of binding order to verify ascending sort!
+    const uint32_t b_order[7] = {6u, 4u, 2u, 0u, 5u, 3u, 1u};
+    for (int i = 0; i < 7; ++i) {
+        sparse_b[i] = {b_order[i], VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr};
+    }
+    sparse_b[7] = {7u, VK_DESCRIPTOR_TYPE_SAMPLER, 1u, VK_SHADER_STAGE_ALL, nullptr};
+    VkDescriptorSetLayoutCreateInfo dci1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8u, sparse_b};
+    sm_calllog_on_create_dsl(dsl_sparse, &dci1);
+
+    VkDescriptorSet ds_sparse = (VkDescriptorSet)(uintptr_t)0x92004001ull;
+    sm_calllog_on_alloc_ds(ds_sparse, dsl_sparse, 0u, pool1);
+
+    VkDescriptorBufferInfo bi_a0{buf_a, 0u, 64u};
+    VkDescriptorBufferInfo bi_a1{buf_a, 0u, 64u};
+    VkDescriptorBufferInfo bi_a2{buf_a, 0u, 64u};
+    VkDescriptorBufferInfo bi_b4{buf_b, 0u, 176u}; // binding 4 -> buf_b + dyn_offs[4] (= 17856)
+    VkDescriptorBufferInfo bi_a6{buf_a, 0u, 128u}; // binding 6 -> buf_a + dyn_offs[6] (= 4800)
+    VkWriteDescriptorSet ws1[5]{};
+    ws1[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_sparse, 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_a0, nullptr};
+    ws1[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_sparse, 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_a1, nullptr};
+    ws1[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_sparse, 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_a2, nullptr};
+    ws1[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_sparse, 4u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_b4, nullptr};
+    ws1[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_sparse, 6u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_a6, nullptr};
+    sm_calllog_on_update_ds(5u, ws1, 0u, nullptr);
+
+    // Populate real targets + decoys at wrong dense indices (buf_b+0 and buf_a+17856)
+    std::memset(mem_ptr + 0x8000u + 17856u, 0x5A, 176u); // real binding 4
+    std::memset(mem_ptr + 0x8000u + 0u,     0xEE, 176u); // decoy (wrong dyn_offs[3]=0)
+    std::memset(mem_ptr + 0x0000u + 4800u,  0x3C, 128u); // real binding 6
+    std::memset(mem_ptr + 0x0000u + 17856u, 0xDD, 128u); // decoy (wrong dyn_offs[4]=17856)
+
+    void* cb1 = (void*)(uintptr_t)0x92005001ull;
+    make_bind_dispatch_cb(cb1, {ds_sparse}, {128u, 2560u, 4288u, 0u, 17856u, 0u, 4800u});
+    sm_calllog_harvest_dirty(&cb1, 1u);
+
+    CHECK_EQ(shadow_byte(0x8000u + 17856u), 0x5Au);
+    CHECK_EQ(shadow_byte(0x8000u + 17856u + 175u), 0x5Au);
+    CHECK_EQ(shadow_byte(0x8000u + 0u), 0x00u);     // decoy NOT harvested
+    CHECK_EQ(shadow_byte(0x0000u + 4800u), 0x3Cu);
+    CHECK_EQ(shadow_byte(0x0000u + 4800u + 127u), 0x3Cu);
+    CHECK_EQ(shadow_byte(0x0000u + 17856u), 0x00u); // decoy NOT harvested
+
+    // Case 2: Destroy DSL while DS is still live -> shared_ptr retains dynamic layout!
+    sm_calllog_on_destroy_obj(SMCL_DESTROY_DSL, (uint64_t)(uintptr_t)dsl_sparse);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        CHECK_EQ(g_cl.dsl_dyn_layouts.count(dsl_sparse), 0u);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_sparse), 1u);
+    }
+    std::memset(mem_ptr + 0x8000u + 17856u, 0x7B, 176u);
+    sm_calllog_harvest_dirty(&cb1, 1u);
+    CHECK_EQ(shadow_byte(0x8000u + 17856u), 0x7Bu);
+
+    // Case 3: Multi-set bind where set 0 has 0 written dynamic bindings yet consumes 3 dyn_offs before set 1
+    VkDescriptorSetLayout dsl_s0 = (VkDescriptorSetLayout)(uintptr_t)0x92003002ull;
+    VkDescriptorSetLayoutBinding s0_b[3]{
+        {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr},
+        {1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr},
+        {2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dci_s0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3u, s0_b};
+    sm_calllog_on_create_dsl(dsl_s0, &dci_s0);
+
+    VkDescriptorSetLayout dsl_s1 = (VkDescriptorSetLayout)(uintptr_t)0x92003003ull;
+    VkDescriptorSetLayoutBinding s1_b[1]{
+        {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dci_s1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1u, s1_b};
+    sm_calllog_on_create_dsl(dsl_s1, &dci_s1);
+
+    VkDescriptorSet ds_s0 = (VkDescriptorSet)(uintptr_t)0x92004002ull; // 0 written bindings!
+    VkDescriptorSet ds_s1 = (VkDescriptorSet)(uintptr_t)0x92004003ull;
+    sm_calllog_on_alloc_ds(ds_s0, dsl_s0, 0u, pool1);
+    sm_calllog_on_alloc_ds(ds_s1, dsl_s1, 0u, pool1);
+    VkDescriptorBufferInfo bi_s1{buf_b, 0u, 64u};
+    VkWriteDescriptorSet ws_s1{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_s1, 0u, 0u, 1u,
+                               VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_s1, nullptr};
+    sm_calllog_on_update_ds(1u, &ws_s1, 0u, nullptr);
+
+    std::memset(mem_ptr + 0x8000u + 8192u, 0x9E, 64u);
+    void* cb2 = (void*)(uintptr_t)0x92005002ull;
+    make_bind_dispatch_cb(cb2, {ds_s0, ds_s1}, {0u, 0u, 0u, 8192u});
+    sm_calllog_harvest_dirty(&cb2, 1u);
+    CHECK_EQ(shadow_byte(0x8000u + 8192u), 0x9Eu);
+    CHECK_EQ(shadow_byte(0x8000u + 8192u + 63u), 0x9Eu);
+
+    // Case 4: Dynamic descriptor array (descriptorCount > 1, elem > 0) with unwritten lower elements
+    VkDescriptorSetLayout dsl_arr = (VkDescriptorSetLayout)(uintptr_t)0x92003004ull;
+    VkDescriptorSetLayoutBinding arr_b[2]{
+        {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3u, VK_SHADER_STAGE_ALL, nullptr},
+        {2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_ALL, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dci_arr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2u, arr_b};
+    sm_calllog_on_create_dsl(dsl_arr, &dci_arr);
+
+    VkDescriptorPool pool2 = (VkDescriptorPool)(uintptr_t)0x92002002ull;
+    VkDescriptorSet ds_arr = (VkDescriptorSet)(uintptr_t)0x92004004ull;
+    sm_calllog_on_alloc_ds(ds_arr, dsl_arr, 0u, pool2);
+    VkDescriptorBufferInfo bi_arr02{buf_a, 0u, 64u};
+    VkDescriptorBufferInfo bi_arr20{buf_b, 0u, 64u};
+    VkWriteDescriptorSet ws_arr[2]{};
+    ws_arr[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_arr, 0u, 2u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_arr02, nullptr};
+    ws_arr[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_arr, 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &bi_arr20, nullptr};
+    sm_calllog_on_update_ds(2u, ws_arr, 0u, nullptr);
+
+    std::memset(mem_ptr + 0x0000u + 10240u, 0x4D, 64u); // (binding=0, elem=2) -> dyn_offs[2] = 10240
+    std::memset(mem_ptr + 0x8000u + 12288u, 0x6F, 64u); // (binding=2, elem=0) -> dyn_offs[3] = 12288
+    void* cb3 = (void*)(uintptr_t)0x92005003ull;
+    make_bind_dispatch_cb(cb3, {ds_arr}, {0u, 0u, 10240u, 12288u});
+    sm_calllog_harvest_dirty(&cb3, 1u);
+    CHECK_EQ(shadow_byte(0x0000u + 10240u), 0x4Du);
+    CHECK_EQ(shadow_byte(0x8000u + 12288u), 0x6Fu);
+
+    // Case 5: FreeDescriptorSets & ResetDescriptorPool cleanup
+    sm_calllog_on_free_ds((uint64_t)(uintptr_t)ds_sparse);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_sparse), 0u);
+        CHECK_EQ(g_cl.ds_bufs.count(ds_sparse), 0u);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_s0), 1u);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_arr), 1u);
+    }
+    sm_calllog_on_reset_or_destroy_ds_pool(pool1);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_s0), 0u);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_s1), 0u);
+        CHECK_EQ(g_cl.pool_ds_sets.count(pool1), 0u);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_arr), 1u);
+    }
+    sm_calllog_on_reset_or_destroy_ds_pool(pool2);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        CHECK_EQ(g_cl.ds_dyn_layouts.count(ds_arr), 0u);
+        CHECK_EQ(g_cl.pool_ds_sets.count(pool2), 0u);
+    }
+
+    // Case 6: Fail-closed fallback when DS has no DSL layout metadata
+    VkDescriptorSet ds_unknown = (VkDescriptorSet)(uintptr_t)0x92004099ull;
+    VkDescriptorBufferInfo bi_unk{buf_b, 0u, 64u};
+    VkWriteDescriptorSet ws_unk{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_unknown, 4u, 0u, 1u,
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi_unk, nullptr};
+    sm_calllog_on_update_ds(1u, &ws_unk, 0u, nullptr);
+    std::memset(mem_ptr + 0x8000u + 24576u, 0xC3, 64u);
+    void* cb4 = (void*)(uintptr_t)0x92005004ull;
+    make_bind_dispatch_cb(cb4, {ds_unknown}, {0u, 0u, 0u, 0u, 24576u});
+    sm_calllog_harvest_dirty(&cb4, 1u);
+    CHECK_EQ(shadow_byte(0x8000u + 24576u), 0xC3u); // fail-closed scanned entire buf_b
+
+    sm_calllog_on_unmap_memory(mem);
+    sm_calllog_shutdown();
+    munmap(mem_ptr, sz);
+    std::string rm_cmd = "rm -rf " + dir;
+    CHECK(system(rm_cmd.c_str()) == 0);
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+    unsetenv("SMRAST_CALLLOG_DIRTY_MODE");
+    unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
+}
+
+TEST_CASE("snapshot SPRS: disjoint canonical interval splitting for sparse buffer & opaque image binds") {
+    using namespace smrast::replay;
+    SnapshotObjectTracker tr;
+    const uint8_t dummy = 0u;
+    const uint64_t kBuf = 0x5001ull;
+    const uint64_t kImg = 0x5002ull;
+    const uint64_t kMemA = 0x6001ull;
+    const uint64_t kMemB = 0x6002ull;
+    const uint64_t kMemC = 0x6003ull;
+    tr.record_create(SnapObjKind::Buffer, kBuf, 1u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Image, kImg, 2u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Memory, kMemA, 3u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Memory, kMemB, 3u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Memory, kMemC, 3u, &dummy, 1u);
+
+    constexpr uint64_t k64K = 65536ull;
+    // Nioh 3 exact regression pattern:
+    // 1) Bind two 64KB pages [0..64K) and [64K..128K)
+    tr.record_sparse_buf_bind(kBuf, {0ull, k64K, kMemA, 0x10000ull, 0u, 0ull});
+    tr.record_sparse_buf_bind(kBuf, {k64K, k64K, kMemA, 0x20000ull, 0u, 0ull});
+    // 2) Unbind merged 128KB range [0..128K) with mem_id=0 (NULL)
+    tr.record_sparse_buf_bind(kBuf, {0ull, 2ull * k64K, 0ull, 0ull, 0u, 0ull});
+    CHECK_EQ(tr.sparse_buf_binds().count(kBuf), 0u); // all NULL unbinds dropped!
+
+    // 3) Re-bind [0..64K) live -> strictly single disjoint live bind, 0 overlaps, 0 NULLs
+    tr.record_sparse_buf_bind(kBuf, {0ull, k64K, kMemB, 0x30000ull, 0u, 0ull});
+    {
+        auto it = tr.sparse_buf_binds().find(kBuf);
+        CHECK(it != tr.sparse_buf_binds().end());
+        CHECK_EQ(it->second.size(), 1u);
+        const auto& e = it->second.begin()->second;
+        CHECK_EQ(e.res_offset, 0ull);
+        CHECK_EQ(e.size, k64K);
+        CHECK_EQ(e.mem_id, kMemB);
+        CHECK_EQ(e.mem_offset, 0x30000ull);
+    }
+
+    // 4) Partial middle split: bind [0..256K) to MemA@0x40000, then overwrite middle [64K..192K) with MemC@0x90000
+    tr.record_sparse_buf_bind(kBuf, {0ull, 4ull * k64K, kMemA, 0x40000ull, 0u, 0ull});
+    tr.record_sparse_buf_bind(kBuf, {k64K, 2ull * k64K, kMemC, 0x90000ull, 0u, 0ull});
+    {
+        const auto& m = tr.sparse_buf_binds().at(kBuf);
+        CHECK_EQ(m.size(), 3u);
+        auto it = m.begin();
+        // Left remainder: [0..64K) -> MemA @ 0x40000
+        CHECK_EQ(it->second.res_offset, 0ull);
+        CHECK_EQ(it->second.size, k64K);
+        CHECK_EQ(it->second.mem_id, kMemA);
+        CHECK_EQ(it->second.mem_offset, 0x40000ull);
+        ++it;
+        // Middle replacement: [64K..192K) -> MemC @ 0x90000
+        CHECK_EQ(it->second.res_offset, k64K);
+        CHECK_EQ(it->second.size, 2ull * k64K);
+        CHECK_EQ(it->second.mem_id, kMemC);
+        CHECK_EQ(it->second.mem_offset, 0x90000ull);
+        ++it;
+        // Right remainder: [192K..256K) -> MemA @ 0x40000 + 192K = 0x70000
+        CHECK_EQ(it->second.res_offset, 3ull * k64K);
+        CHECK_EQ(it->second.size, k64K);
+        CHECK_EQ(it->second.mem_id, kMemA);
+        CHECK_EQ(it->second.mem_offset, 0x40000ull + 3ull * k64K);
+    }
+
+    // 5) Punch NULL hole across [128K..224K) (straddles MemC right edge & MemA right remainder!)
+    tr.record_sparse_buf_bind(kBuf, {2ull * k64K, 96ull * 1024ull, 0ull, 0ull, 0u, 0ull});
+    {
+        const auto& m = tr.sparse_buf_binds().at(kBuf);
+        CHECK_EQ(m.size(), 3u);
+        uint64_t prev_end = 0ull;
+        for (const auto& kv : m) {
+            CHECK(kv.second.mem_id != 0ull);
+            CHECK(kv.second.res_offset >= prev_end);
+            prev_end = kv.second.res_offset + kv.second.size;
+        }
+        auto it = m.begin();
+        CHECK_EQ(it->second.res_offset, 0ull);
+        CHECK_EQ(it->second.size, k64K);
+        ++it;
+        CHECK_EQ(it->second.res_offset, k64K);
+        CHECK_EQ(it->second.size, k64K);
+        CHECK_EQ(it->second.mem_id, kMemC);
+        ++it;
+        CHECK_EQ(it->second.res_offset, 224ull * 1024ull);
+        CHECK_EQ(it->second.size, 32ull * 1024ull);
+        CHECK_EQ(it->second.mem_id, kMemA);
+        CHECK_EQ(it->second.mem_offset, 0x40000ull + 224ull * 1024ull);
+    }
+
+    // 6) Verify ref-counting: destroy MemA while still referenced by left+right split pieces,
+    //    then unbind left piece (MemA still retained), then unbind right piece (MemA pruned!).
+    const size_t nodes_before_destroy = tr.retained_node_count();
+    tr.record_destroy(SnapObjKind::Memory, kMemA, 9u, &dummy, 1u);
+    CHECK_EQ(tr.retained_node_count(), nodes_before_destroy); // still referenced by 2 intervals
+    tr.record_sparse_buf_bind(kBuf, {0ull, k64K, 0ull, 0ull, 0u, 0ull});
+    CHECK_EQ(tr.retained_node_count(), nodes_before_destroy); // still referenced by right remainder
+    tr.record_sparse_buf_bind(kBuf, {224ull * 1024ull, 32ull * 1024ull, 0ull, 0ull, 0u, 0ull});
+    CHECK_EQ(tr.retained_node_count(), nodes_before_destroy - 1u); // MemA cleanly released!
+
+    // 7) Sparse opaque image binds preserve separate metadata domain (VK_SPARSE_MEMORY_BIND_METADATA_BIT)
+    tr.record_sparse_img_opaque_bind(kImg, {0ull, k64K, kMemB, 0ull, 0u, 0ull});
+    tr.record_sparse_img_opaque_bind(kImg, {0ull, k64K, kMemC, 0x1000ull, VK_SPARSE_MEMORY_BIND_METADATA_BIT, 0ull});
+    CHECK_EQ(tr.sparse_img_opaque_binds().at(kImg).size(), 2u);
+    tr.record_sparse_img_opaque_bind(kImg, {0ull, k64K, 0ull, 0ull, 0u, 0ull});
+    CHECK_EQ(tr.sparse_img_opaque_binds().at(kImg).size(), 1u);
+    CHECK_EQ(tr.sparse_img_opaque_binds().at(kImg).begin()->second.flags, VK_SPARSE_MEMORY_BIND_METADATA_BIT);
+}
+
+TEST_CASE("snapshot SPRS: 3D tile box intersection & NULL unbind erasure") {
+    using namespace smrast::replay;
+    SnapshotObjectTracker tr;
+    const uint8_t dummy = 0u;
+    const uint64_t kImg = 0x5101ull;
+    const uint64_t kMem1 = 0x6101ull;
+    const uint64_t kMem2 = 0x6102ull;
+    tr.record_create(SnapObjKind::Image, kImg, 2u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Memory, kMem1, 3u, &dummy, 1u);
+    tr.record_create(SnapObjKind::Memory, kMem2, 3u, &dummy, 1u);
+
+    const VkImageSubresource sub0{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u};
+    const VkImageSubresource sub1{VK_IMAGE_ASPECT_COLOR_BIT, 1u, 0u};
+    // Bind two adjacent tiles [0..64, 0..64, 0..1] and [64..128, 0..64, 0..1] on mip 0, plus [0..64] on mip 1
+    tr.record_sparse_img_tile_bind(kImg, {sub0, {0, 0, 0}, {64u, 64u, 1u}, kMem1, 0ull, 0u, 0ull});
+    tr.record_sparse_img_tile_bind(kImg, {sub0, {64, 0, 0}, {64u, 64u, 1u}, kMem1, 0x10000ull, 0u, 0ull});
+    tr.record_sparse_img_tile_bind(kImg, {sub1, {0, 0, 0}, {64u, 64u, 1u}, kMem1, 0x20000ull, 0u, 0ull});
+    CHECK_EQ(tr.sparse_img_tile_binds().at(kImg).size(), 3u);
+
+    // Overwrite box [32..96, 0..64, 0..1] on mip 0 -> intersects BOTH mip-0 tiles, preserves mip-1 tile!
+    tr.record_sparse_img_tile_bind(kImg, {sub0, {32, 0, 0}, {64u, 64u, 1u}, kMem2, 0x50000ull, 0u, 0ull});
+    {
+        const auto& v = tr.sparse_img_tile_binds().at(kImg);
+        CHECK_EQ(v.size(), 2u);
+        CHECK_EQ(v[0].subresource.mipLevel, 1u);
+        CHECK_EQ(v[0].mem_id, kMem1);
+        CHECK_EQ(v[1].subresource.mipLevel, 0u);
+        CHECK_EQ(v[1].mem_id, kMem2);
+        CHECK_EQ(v[1].offset.x, 32);
+    }
+
+    // NULL unbind intersecting [32..96, 0..64, 0..1] erases it and does not insert a NULL entry
+    tr.record_sparse_img_tile_bind(kImg, {sub0, {0, 0, 0}, {128u, 64u, 1u}, 0ull, 0ull, 0u, 0ull});
+    {
+        const auto& v = tr.sparse_img_tile_binds().at(kImg);
+        CHECK_EQ(v.size(), 1u);
+        CHECK_EQ(v[0].subresource.mipLevel, 1u);
+    }
+
+    // NULL unbind on mip 1 empties and removes the image entry completely
+    tr.record_sparse_img_tile_bind(kImg, {sub1, {0, 0, 0}, {64u, 64u, 1u}, 0ull, 0ull, 0u, 0ull});
+    CHECK_EQ(tr.sparse_img_tile_binds().count(kImg), 0u);
+}
+
+TEST_CASE("snapshot placed-heap VkImage: O(N log N) interval overlap dedup preserves newest, disjoint, swapchain & sparse") {
+    using namespace smrast::replay;
+    constexpr uint64_t kHeapA = 0x7001ull;
+    constexpr uint64_t kHeapB = 0x7002ull;
+    constexpr uint64_t k1M = 1024ull * 1024ull;
+
+    std::vector<SnapImgIntervalCandidate> cands = {
+        // Heap A exact-offset collision: img 101 (older seq=10) vs img 102 (newer seq=50) at [0, 4MB)
+        {101ull, kHeapA, 0ull, 4ull * k1M, 10ull, false, false},
+        {102ull, kHeapA, 0ull, 4ull * k1M, 50ull, false, false},
+        // Heap A partial overlap with img 102: img 103 at [2MB, 6MB) (older seq=30) -> dropped!
+        {103ull, kHeapA, 2ull * k1M, 4ull * k1M, 30ull, false, false},
+        // Heap A non-overlapping adjacent image: img 104 at [4MB, 8MB) (seq=20) -> preserved!
+        {104ull, kHeapA, 4ull * k1M, 4ull * k1M, 20ull, false, false},
+        // Heap B independent heap at same offset [0, 4MB): img 201 (seq=5) -> preserved!
+        {201ull, kHeapB, 0ull, 4ull * k1M, 5ull, false, false},
+        // Swapchain image (mem_id=0, is_swapchain=true): img 301 -> preserved!
+        {301ull, 0ull, 0ull, 0ull, 1ull, true, false},
+        // Sparse image (mem_id=0, is_sparse=true): img 302 -> preserved!
+        {302ull, 0ull, 0ull, 0ull, 2ull, false, true},
+    };
+
+    uint64_t dropped = 0ull;
+    auto kept = snap_dedup_placed_images(cands, &dropped);
+    CHECK_EQ(dropped, 2ull);
+    CHECK_EQ(kept.size(), 5u);
+    CHECK_EQ(kept[0], 102ull);
+    CHECK_EQ(kept[1], 104ull);
+    CHECK_EQ(kept[2], 201ull);
+    CHECK_EQ(kept[3], 301ull);
+    CHECK_EQ(kept[4], 302ull);
 }

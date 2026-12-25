@@ -653,6 +653,8 @@ void MidSessionTracker::clear_locked() {
     qpools_.clear();
     sems_.clear();
     asses_.clear();
+    as_build_seq_ = 0ull;
+    img_use_seq_ = 0ull;
     micromaps_.clear();
     mem_imgs_.clear();
     buf_bdas_.clear();
@@ -934,6 +936,9 @@ void MidSessionTracker::on_create_img_meta(VkImage img, const VkImageCreateInfo&
     im.can_xfer_src = ((ci.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u);
     im.can_sample = ((ci.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u);
     im.is_swapchain = false;
+    if (ci.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        im.last_use_seq = ++img_use_seq_;
+    }
     imgs_[iid] = im;
     layout_tracker_.erase(img);
     if (ci.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -962,7 +967,7 @@ void MidSessionTracker::on_swapchain_img_meta(VkImage img, VkFormat fmt, uint32_
     imgs_[iid] = im;
 }
 
-void MidSessionTracker::on_bind_img_meta(VkImage img, VkDeviceMemory mem, VkDeviceSize /*offset*/) {
+void MidSessionTracker::on_bind_img_meta(VkImage img, VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSize mem_req_size) {
     if (!img || !mem) return;
     std::lock_guard<std::mutex> lk(mtx_);
     const uint64_t iid = (uint64_t)(uintptr_t)img;
@@ -977,6 +982,8 @@ void MidSessionTracker::on_bind_img_meta(VkImage img, VkDeviceMemory mem, VkDevi
             }
         }
         it->second.bound_mem_id = mid;
+        it->second.bind_offset = offset;
+        if (mem_req_size > 0ull) it->second.mem_req_size = mem_req_size;
         mem_imgs_[mid].insert(iid);
     }
 }
@@ -1031,11 +1038,12 @@ void MidSessionTracker::on_create_sem_meta(VkSemaphore sem, bool is_timeline) {
     sems_[(uint64_t)(uintptr_t)sem] = {sem, is_timeline, false};
 }
 
-void MidSessionTracker::on_create_as_meta(VkAccelerationStructureKHR as, VkDeviceSize size, VkDeviceAddress bda) {
+void MidSessionTracker::on_create_as_meta(VkAccelerationStructureKHR as, VkDeviceSize size, VkDeviceAddress bda,
+                                          VkBuffer buf, VkDeviceSize buf_offset, uint32_t as_type) {
     if (!as) return;
     std::lock_guard<std::mutex> lk(mtx_);
     const uint64_t asid = (uint64_t)(uintptr_t)as;
-    asses_[asid] = {as, size, false};
+    asses_[asid] = {as, (uint64_t)(uintptr_t)buf, buf_offset, size, as_type, false, 0ull};
     if (bda != 0ull) {
         as_bdas_[asid] = {1u, asid, bda, bda, size};
     }
@@ -1146,13 +1154,39 @@ void MidSessionTracker::resolve_render_pass_end_ops(VkRenderPass rp, VkFramebuff
     }
 }
 
-bool MidSessionTracker::resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
-                                             const VkImageView* imageless_views, uint32_t imageless_cnt,
-                                             uint32_t clear_cnt, const VkClearValue* clears,
-                                             VkImage& out_img, float& out_clear_z, bool& out_has_clear) const {
-    out_img = VK_NULL_HANDLE;
-    out_clear_z = 0.0f;
-    out_has_clear = false;
+void MidSessionTracker::resolve_rendering_use_ops(const VkRenderingInfo* ri, std::vector<CbSnapOp>& out_ops) const {
+    if (!ri) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto emit_iv = [&](VkImageView iv) {
+        if (!iv) return;
+        auto vit = views_.find((uint64_t)(uintptr_t)iv);
+        if (vit == views_.end() || !vit->second.img) return;
+        CbSnapOp op{};
+        op.kind = CbSnapOp::Kind::ImageUse;
+        op.image = vit->second.img;
+        out_ops.push_back(op);
+    };
+    if (ri->pColorAttachments) {
+        for (uint32_t i = 0u; i < ri->colorAttachmentCount; ++i) {
+            emit_iv(ri->pColorAttachments[i].imageView);
+            emit_iv(ri->pColorAttachments[i].resolveImageView);
+        }
+    }
+    if (ri->pDepthAttachment) {
+        emit_iv(ri->pDepthAttachment->imageView);
+        emit_iv(ri->pDepthAttachment->resolveImageView);
+    }
+    if (ri->pStencilAttachment) {
+        emit_iv(ri->pStencilAttachment->imageView);
+        emit_iv(ri->pStencilAttachment->resolveImageView);
+    }
+}
+
+bool MidSessionTracker::resolve_rp_depth_att_ex(VkRenderPass rp, VkFramebuffer fb,
+                                                const VkImageView* imageless_views, uint32_t imageless_cnt,
+                                                uint32_t clear_cnt, const VkClearValue* clears,
+                                                ActiveDepthAttInfo& out) const {
+    out = ActiveDepthAttInfo{};
     if (!rp) return false;
     std::lock_guard<std::mutex> lk(mtx_);
     auto rpit = rps_.find((uint64_t)(uintptr_t)rp);
@@ -1180,14 +1214,104 @@ bool MidSessionTracker::resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
         if (!iv) continue;
         auto vit = views_.find((uint64_t)(uintptr_t)iv);
         if (vit == views_.end() || !vit->second.img) continue;
-        out_img = vit->second.img;
+        out.img = vit->second.img;
+        out.end_layout = finals[i].final_layout;
+        out.store_dont_care = finals[i].store_dont_care;
         if (finals[i].load_clear && clears && i < clear_cnt) {
-            out_has_clear = true;
-            out_clear_z = clears[i].depthStencil.depth;
+            out.has_clear = true;
+            out.clear_z = clears[i].depthStencil.depth;
+        }
+        auto iit = imgs_.find((uint64_t)(uintptr_t)out.img);
+        if (iit != imgs_.end()) {
+            const ImgMeta& im = iit->second;
+            out.w = im.w;
+            out.h = im.h;
+            out.fmt = im.fmt;
+            const VkImageAspectFlags img_asp = format_aspect_mask(im.fmt);
+            const bool has_stencil = ((img_asp & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
+            const bool is_depth_only_layout =
+                (out.end_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+                 out.end_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+            const bool sep_stencil_diff =
+                (finals[i].has_separate_stencil && finals[i].stencil_final_layout != out.end_layout);
+            out.barrier_aspect = (has_stencil && !is_depth_only_layout && !sep_stencil_diff)
+                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_DEPTH_BIT;
+            out.can_mid_capture =
+                im.can_xfer_src && im.samples == 1u && im.bound_mem_id != 0ull &&
+                im.w >= 320u && im.h >= 180u &&
+                depth_format_bytes_per_pixel(im.fmt) > 0u &&
+                vit->second.range.baseMipLevel == 0u && vit->second.range.baseArrayLayer == 0u &&
+                !out.store_dont_care &&
+                out.end_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                out.end_layout != VK_IMAGE_LAYOUT_PREINITIALIZED;
         }
         return true;
     }
     return false;
+}
+
+bool MidSessionTracker::resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
+                                             const VkImageView* imageless_views, uint32_t imageless_cnt,
+                                             uint32_t clear_cnt, const VkClearValue* clears,
+                                             VkImage& out_img, float& out_clear_z, bool& out_has_clear) const {
+    ActiveDepthAttInfo info{};
+    const bool ok = resolve_rp_depth_att_ex(rp, fb, imageless_views, imageless_cnt, clear_cnt, clears, info);
+    out_img = info.img;
+    out_clear_z = info.clear_z;
+    out_has_clear = info.has_clear;
+    return ok;
+}
+
+bool MidSessionTracker::resolve_iview_depth_info(VkImageView iv, VkImageLayout depth_layout,
+                                                 bool has_stencil_att, VkImageLayout stencil_layout,
+                                                 bool store_dont_care, ActiveDepthAttInfo& out) const {
+    out = ActiveDepthAttInfo{};
+    if (!iv) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto vit = views_.find((uint64_t)(uintptr_t)iv);
+    if (vit == views_.end() || !vit->second.img) return false;
+    VkImage img = vit->second.img;
+    auto iit = imgs_.find((uint64_t)(uintptr_t)img);
+    if (iit == imgs_.end()) return false;
+    const ImgMeta& im = iit->second;
+    const VkImageAspectFlags img_asp = format_aspect_mask(im.fmt);
+    if ((img_asp & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) return false;
+
+    out.img = img;
+    out.w = im.w;
+    out.h = im.h;
+    out.fmt = im.fmt;
+    out.end_layout = depth_layout;
+    out.store_dont_care = store_dont_care;
+
+    const bool has_stencil = ((img_asp & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
+    const bool is_depth_only_layout =
+        (depth_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+         depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    bool sep_stencil_diff = false;
+    if (has_stencil) {
+        if (has_stencil_att) {
+            sep_stencil_diff = (stencil_layout != depth_layout);
+        } else if (!is_depth_only_layout) {
+            const VkImageLayout tracked_s = layout_tracker_.get_subres_aspect(img, 1u, 0u, 0u, depth_layout);
+            if (tracked_s != VK_IMAGE_LAYOUT_UNDEFINED && tracked_s != depth_layout) {
+                sep_stencil_diff = true;
+            }
+        }
+    }
+    out.barrier_aspect = (has_stencil && !is_depth_only_layout && !sep_stencil_diff)
+        ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+        : VK_IMAGE_ASPECT_DEPTH_BIT;
+    out.can_mid_capture =
+        im.can_xfer_src && im.samples == 1u && im.bound_mem_id != 0ull &&
+        im.w >= 320u && im.h >= 180u &&
+        depth_format_bytes_per_pixel(im.fmt) > 0u &&
+        vit->second.range.baseMipLevel == 0u && vit->second.range.baseArrayLayer == 0u &&
+        !store_dont_care &&
+        depth_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        depth_layout != VK_IMAGE_LAYOUT_PREINITIALIZED;
+    return true;
 }
 
 VkImage MidSessionTracker::resolve_iview_depth_img(VkImageView iv) const {
@@ -1211,7 +1335,9 @@ bool MidSessionTracker::pick_main_scene_depth(const std::unordered_map<VkImage, 
     bool found = false;
     double best_score = -1.0;
     const float sw_ar = (sw_w && sw_h) ? (static_cast<float>(sw_w) / static_cast<float>(sw_h)) : (16.0f / 9.0f);
-    const uint64_t max_area_cap = static_cast<uint64_t>(std::max(sw_w, 1920u)) * static_cast<uint64_t>(std::max(sw_h, 1080u));
+    const uint64_t sw_area_cap = (sw_w > 0u && sw_h > 0u)
+        ? (static_cast<uint64_t>(sw_w) * static_cast<uint64_t>(sw_h))
+        : (1920ull * 1080ull);
 
     for (const auto& kv : cands) {
         const DepthPassHit& hit = kv.second;
@@ -1225,6 +1351,14 @@ bool MidSessionTracker::pick_main_scene_depth(const std::unordered_map<VkImage, 
         const VkImageAspectFlags asp = format_aspect_mask(im.fmt);
         if ((asp & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) continue;
         if (depth_format_bytes_per_pixel(im.fmt) == 0u) continue;
+
+        // Reject depth passes whose max renderArea is a tiny subrect (< 40% of image width/height, e.g. 1/8-scale GoW subrect)
+        if (hit.max_area_w > 0u && hit.max_area_h > 0u) {
+            if (static_cast<uint64_t>(hit.max_area_w) * 100ull < static_cast<uint64_t>(im.w) * 40ull ||
+                static_cast<uint64_t>(hit.max_area_h) * 100ull < static_cast<uint64_t>(im.h) * 40ull) {
+                continue;
+            }
+        }
 
         const VkImageLayout depth_layout =
             layout_tracker_.get_subres_aspect(img, 0u, 0u, 0u, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -1248,12 +1382,16 @@ bool MidSessionTracker::pick_main_scene_depth(const std::unordered_map<VkImage, 
         const bool res_ok = (sw_w == 0u || sw_h == 0u) ||
             (im.w >= (sw_w * 40u) / 100u && im.w <= (sw_w * 150u) / 100u &&
              im.h >= (sw_h * 40u) / 100u && im.h <= (sw_h * 150u) / 100u);
+        const double draw_tier = (hit.draws >= 10u) ? 1e11 : ((hit.draws >= 3u) ? 1e10 : 0.0);
+        const double area_tie = static_cast<double>(
+            std::min<uint64_t>(static_cast<uint64_t>(im.w) * static_cast<uint64_t>(im.h), sw_area_cap));
         const double score =
-            (ar_ok ? 1e9 : 0.0) +
-            (res_ok ? 1e8 : 0.0) +
-            static_cast<double>(std::min<uint64_t>(static_cast<uint64_t>(im.w) * static_cast<uint64_t>(im.h), max_area_cap)) * 10.0 +
-            static_cast<double>(std::min<uint32_t>(hit.draws, 10000u)) * 5000.0 +
-            (hit.has_clear ? 1e5 : 0.0);
+            (ar_ok ? 1e12 : 0.0) +
+            draw_tier +
+            (res_ok ? 1e9 : 0.0) +
+            static_cast<double>(std::min<uint32_t>(hit.draws, 10000u)) * 1e5 +
+            area_tie +
+            (hit.has_clear ? 1e4 : 0.0);
 
         if (!found || score > best_score) {
             best_score = score;
@@ -1295,13 +1433,25 @@ void MidSessionTracker::on_submit_apply(const uint64_t* wait_bin_sems, uint32_t 
                         if (it != imgs_.end()) {
                             mips = it->second.mips;
                             layers = (it->second.image_type == VK_IMAGE_TYPE_3D) ? 1u : it->second.layers;
+                            it->second.last_use_seq = ++img_use_seq_;
                         }
                         layout_tracker_.set_range(op.image, op.range, op.new_layout, mips, layers);
                         break;
                     }
+                    case CbSnapOp::Kind::ImageUse: {
+                        if (!op.image) break;
+                        auto it = imgs_.find((uint64_t)(uintptr_t)op.image);
+                        if (it != imgs_.end()) {
+                            it->second.last_use_seq = ++img_use_seq_;
+                        }
+                        break;
+                    }
                     case CbSnapOp::Kind::AsBuild: {
                         auto it = asses_.find(op.obj_id);
-                        if (it != asses_.end()) it->second.built = true;
+                        if (it != asses_.end()) {
+                            it->second.built = true;
+                            it->second.build_seq = ++as_build_seq_;
+                        }
                         break;
                     }
                     case CbSnapOp::Kind::QueryReset: {
@@ -1357,6 +1507,8 @@ void MidSessionTracker::on_present_apply(VkImage pimg, const VkSemaphore* wait_s
         }
     }
     if (pimg) {
+        auto it = imgs_.find((uint64_t)(uintptr_t)pimg);
+        if (it != imgs_.end()) it->second.last_use_seq = ++img_use_seq_;
         layout_tracker_.set_whole(pimg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
 }
@@ -1490,19 +1642,39 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
     std::unordered_set<uint64_t> sparse_img_mems;
     for (const auto& kv : sio_map) {
         if (!imgs_.count(kv.first)) continue;
-        for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
+        for (const auto& ekv : kv.second) if (ekv.second.mem_id != 0ull) sparse_img_mems.insert(ekv.second.mem_id);
     }
     for (const auto& kv : sit_map) {
         if (!imgs_.count(kv.first)) continue;
         for (const auto& e : kv.second) if (e.mem_id != 0ull) sparse_img_mems.insert(e.mem_id);
     }
 
-    std::vector<uint64_t> sorted_img_ids;
-    sorted_img_ids.reserve(imgs_.size());
-    for (const auto& kv : imgs_) {
-        if (kv.second.handle != VK_NULL_HANDLE) sorted_img_ids.push_back(kv.first);
+    // Placed-heap VkImage interval-overlap deduplication (D3D12/vkd3d-proton transient heaps):
+    // keep ONLY the most-recently-used image per overlapping [bind_offset, bind_offset + mem_req_size)
+    // range so superseded dead aliases are skipped from BOTH IMLY and IMSB!
+    std::vector<SnapImgIntervalCandidate> img_cands;
+    img_cands.reserve(imgs_.size());
+    for (auto& kv : imgs_) {
+        ImgMeta& meta = kv.second;
+        if (meta.handle == VK_NULL_HANDLE) continue;
+        if (!layout_tracker_.has_non_undefined(meta.handle)) continue;
+        const bool is_sparse = ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u);
+        if (meta.mem_req_size == 0ull && !meta.is_swapchain && !is_sparse &&
+            meta.bound_mem_id != 0ull && d.GetImageMemoryRequirements) {
+            VkMemoryRequirements mr{};
+            d.GetImageMemoryRequirements(d.device, meta.handle, &mr);
+            meta.mem_req_size = mr.size;
+        }
+        img_cands.push_back({kv.first, meta.bound_mem_id, meta.bind_offset, meta.mem_req_size,
+                             meta.last_use_seq, meta.is_swapchain, is_sparse});
     }
-    std::sort(sorted_img_ids.begin(), sorted_img_ids.end());
+    const size_t non_undef_img_cnt = img_cands.size();
+    uint64_t dedup_dropped_imgs = 0ull;
+    std::vector<uint64_t> sorted_img_ids = snap_dedup_placed_images(std::move(img_cands), &dedup_dropped_imgs);
+    if (dedup_dropped_imgs > 0ull) {
+        fprintf(stderr, "[MidSnap] Placed-image interval dedup: kept=%zu dedup_dropped=%llu (total_non_undef=%zu)\n",
+                sorted_img_ids.size(), (unsigned long long)dedup_dropped_imgs, non_undef_img_cnt);
+    }
 
     std::vector<LiveImgPlan> img_plans;
     std::vector<SnapImgLayoutEntry> layout_entries;
@@ -1511,7 +1683,6 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
     for (uint64_t iid : sorted_img_ids) {
         const ImgMeta& meta = imgs_[iid];
         VkImage im = meta.handle;
-        if (!layout_tracker_.has_non_undefined(im)) continue;
         const bool is_sparse = ((meta.orig_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u);
         bool has_sparse_backing = false;
         if (is_sparse) {
@@ -1524,7 +1695,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             }
             auto oit = sio_map.find(iid);
             if (oit != sio_map.end()) {
-                for (const auto& e : oit->second) {
+                for (const auto& ekv : oit->second) {
+                    const auto& e = ekv.second;
                     if (e.mem_id != 0ull && e.size > 0ull) { has_sparse_backing = true; break; }
                 }
             }
@@ -1613,13 +1785,35 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         if (plan.has_any_data) img_plans.push_back(plan);
     }
 
-    // Check built AS serialization PFNs
+    // Check built AS serialization PFNs + O(N log N) per-mem_id interval-overlap deduplication
+    // (drops stale D3D12/vkd3d-proton placed-heap handles superseded by newer overlapping builds)
+    // and BLAS -> GENERIC -> TLAS ordering.
     std::vector<uint64_t> live_built_as;
+    uint64_t dedup_dropped_as = 0ull;
+    uint64_t saved_as_cnt = 0ull;
+    uint64_t skipped_as_cnt = 0ull;
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-    for (const auto& kv : asses_) {
-        if (kv.second.built && kv.second.handle != VK_NULL_HANDLE) live_built_as.push_back(kv.first);
+    {
+        std::vector<SnapAsIntervalCandidate> as_cands;
+        as_cands.reserve(asses_.size());
+        for (const auto& kv : asses_) {
+            const auto& m = kv.second;
+            if (!m.built || m.handle == VK_NULL_HANDLE || m.size == 0ull) continue;
+            uint64_t mid = 0ull;
+            uint64_t moff = m.buf_offset;
+            if (m.buf_id != 0ull) {
+                auto bit = bufs_.find(m.buf_id);
+                if (bit == bufs_.end() || bit->second.handle == VK_NULL_HANDLE) {
+                    ++dedup_dropped_as;
+                    continue;
+                }
+                mid = bit->second.bound_mem_id;
+                moff = bit->second.bound_off + m.buf_offset;
+            }
+            as_cands.push_back({kv.first, mid, moff, m.size, m.as_type, m.build_seq});
+        }
+        live_built_as = smrast::replay::snap_dedup_and_order_as_intervals(std::move(as_cands), &dedup_dropped_as);
     }
-    std::sort(live_built_as.begin(), live_built_as.end());
     if (!live_built_as.empty()) {
         if (!d.CmdWriteAccelerationStructuresPropertiesKHR || !d.CmdCopyAccelerationStructureToMemoryKHR ||
             !d.CreateQueryPool || !d.GetQueryPoolResults || !d.has_bda) {
@@ -1734,7 +1928,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             const auto& v = sbb.at(bid);
             put_u64(spbuf, bid);
             put_u32(spbuf, static_cast<uint32_t>(v.size()));
-            for (const auto& e : v) {
+            for (const auto& ekv : v) {
+                const auto& e = ekv.second;
                 put_u64(spbuf, e.res_offset); put_u64(spbuf, e.size);
                 put_u64(spbuf, e.mem_id); put_u64(spbuf, e.mem_offset); put_u32(spbuf, e.flags);
             }
@@ -1744,7 +1939,8 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             const auto& v = sio.at(iid);
             put_u64(spbuf, iid);
             put_u32(spbuf, static_cast<uint32_t>(v.size()));
-            for (const auto& e : v) {
+            for (const auto& ekv : v) {
+                const auto& e = ekv.second;
                 put_u64(spbuf, e.res_offset); put_u64(spbuf, e.size);
                 put_u64(spbuf, e.mem_id); put_u64(spbuf, e.mem_offset); put_u32(spbuf, e.flags);
             }
@@ -2410,10 +2606,18 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
     }
 
     // 12. Write SEC_AS_BLOB ("ASBL") for live built Ray-Tracing Acceleration Structures
+    //     Uses batched query pools (<=4096/CB), reusable 2x32 MiB BDA staging buffers (0 per-AS allocs),
+    //     256-byte-aligned double-buffered batched serialization (<=512 AS/CB), and strict 56B Vulkan
+    //     §36.7 header + vkGetDeviceAccelerationStructureCompatibilityKHR validation.
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     if (!live_built_as.empty()) {
+        // Free non-BDA memory/image staging buffers before allocating BDA AS staging to keep peak RAM flat.
+        stgs[0].destroy();
+        stgs[1].destroy();
+
+        const uint32_t qp_cap = static_cast<uint32_t>(std::min<size_t>(live_built_as.size(), kSnapAsMaxQueryBatch));
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
-                                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, 1u, 0u};
+                                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, qp_cap, 0u};
         VkQueryPool as_qp = VK_NULL_HANDLE;
         if (d.CreateQueryPool(d.device, &qci, nullptr, &as_qp) != VK_SUCCESS || !as_qp) {
             if (err_out) *err_out = "failed creating query pool for AS serialization size";
@@ -2421,72 +2625,251 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
         }
         struct QpGuard { const MidSnapDeviceCtx* d; VkQueryPool qp; ~QpGuard() { if (qp && d->DestroyQueryPool) d->DestroyQueryPool(d->device, qp, nullptr); } } qp_guard{&d, as_qp};
 
-        uint64_t skipped_as = 0ull;
-        for (uint64_t asid : live_built_as) {
-            const auto& as_meta = asses_[asid];
-            if (!as_meta.built || as_meta.handle == VK_NULL_HANDLE) {
-                fprintf(stderr, "[MidSnap] skipping unbuilt AS id=0x%llx as_size=%llu\n",
-                        (unsigned long long)asid, (unsigned long long)as_meta.size);
-                ++skipped_as;
-                continue;
+        struct AsSerWork {
+            uint64_t asid = 0ull;
+            VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+            VkDeviceSize as_size = 0ull;
+            uint32_t as_type = kSnapAsTypeGeneric;
+            uint64_t ser_sz = 0ull;
+            uint64_t stg_off = 0ull;
+        };
+
+        // 12a. Batched SERIALIZATION_SIZE_KHR query (<=4096 AS per CB)
+        std::vector<AsSerWork> valid_as_work;
+        valid_as_work.reserve(live_built_as.size());
+        std::vector<VkAccelerationStructureKHR> q_handles;
+        std::vector<uint64_t> q_asids;
+        std::vector<uint64_t> q_sizes;
+        q_handles.reserve(qp_cap);
+        q_asids.reserve(qp_cap);
+        q_sizes.reserve(qp_cap);
+
+        uint64_t logged_skips = 0ull;
+        for (size_t base = 0u; base < live_built_as.size(); base += qp_cap) {
+            q_handles.clear();
+            q_asids.clear();
+            const size_t end = std::min(live_built_as.size(), base + qp_cap);
+            for (size_t idx = base; idx < end; ++idx) {
+                const uint64_t asid = live_built_as[idx];
+                const auto& as_meta = asses_[asid];
+                if (!as_meta.built || as_meta.handle == VK_NULL_HANDLE) {
+                    ++skipped_as_cnt;
+                    continue;
+                }
+                q_handles.push_back(as_meta.handle);
+                q_asids.push_back(asid);
             }
-            VkAccelerationStructureKHR las = as_meta.handle;
+            const uint32_t qn = static_cast<uint32_t>(q_handles.size());
+            if (qn == 0u) continue;
+
             if (!run_aux_cb([&](VkCommandBuffer cb) {
-                d.CmdResetQueryPool(cb, as_qp, 0u, 1u);
-                d.CmdWriteAccelerationStructuresPropertiesKHR(cb, 1u, &las,
+                d.CmdResetQueryPool(cb, as_qp, 0u, qn);
+                d.CmdWriteAccelerationStructuresPropertiesKHR(
+                    cb, qn, q_handles.data(),
                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, as_qp, 0u);
             })) {
-                if (err_out) *err_out = "failed querying AS serialization size for as_id=" + std::to_string(asid);
+                if (err_out) *err_out = "failed batched query of AS serialization sizes (count=" + std::to_string(qn) + ")";
                 return false;
             }
-            uint64_t ser_sz = 0ull;
-            if (d.GetQueryPoolResults(d.device, as_qp, 0u, 1u, sizeof(ser_sz), &ser_sz, sizeof(ser_sz),
+            q_sizes.assign(qn, 0ull);
+            if (d.GetQueryPoolResults(d.device, as_qp, 0u, qn, qn * sizeof(uint64_t), q_sizes.data(), sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
-                if (err_out) *err_out = "failed reading AS serialization size for as_id=" + std::to_string(asid);
+                if (err_out) *err_out = "failed reading batched AS serialization sizes (count=" + std::to_string(qn) + ")";
                 return false;
             }
-            if (!mid_snap_as_serialization_size_valid(as_meta.built, as_meta.size, ser_sz)) {
-                fprintf(stderr, "[MidSnap] skipping aliased/corrupt AS id=0x%llx ser_size=%llu as_size=%llu\n",
-                        (unsigned long long)asid, (unsigned long long)ser_sz, (unsigned long long)as_meta.size);
-                ++skipped_as;
-                continue;
-            }
-            MidStagingBuf big_as_buf;
-            MidStagingBuf* use_buf = &stg;
-            if (ser_sz > stg.cap || stg.bda == 0ull) {
-                if (!big_as_buf.init(&d, ser_sz, /*want_bda=*/true, err_out)) return false;
-                use_buf = &big_as_buf;
-            }
-            if (use_buf->bda == 0ull) {
-                if (err_out) *err_out = "failed obtaining BDA for AS serialization buffer";
-                return false;
-            }
-            if (!run_aux_cb([&](VkCommandBuffer cb) {
-                VkCopyAccelerationStructureToMemoryInfoKHR ci{
-                    VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
-                    las, VkDeviceOrHostAddressKHR{use_buf->bda}, VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
-                d.CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
-                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                   VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                                   VK_ACCESS_HOST_READ_BIT};
-                d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
-            })) {
-                if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR failed for as_id=" + std::to_string(asid);
-                return false;
-            }
-            use_buf->invalidate();
-            std::vector<uint8_t> pref;
-            put_u64(pref, asid);
-            put_u64(pref, ser_sz);
-            if (!writer.write_section(kSnapSecAsBlob, pref.data(), pref.size(),
-                                      use_buf->ptr, static_cast<size_t>(ser_sz), false, err_out)) {
-                return false;
+            for (uint32_t qi = 0u; qi < qn; ++qi) {
+                const uint64_t asid = q_asids[qi];
+                const auto& as_meta = asses_[asid];
+                const uint64_t ser_sz = q_sizes[qi];
+                if (!mid_snap_as_serialization_size_valid(as_meta.built, as_meta.size, ser_sz)) {
+                    if (logged_skips < 16ull) {
+                        fprintf(stderr, "[MidSnap] skipping aliased/corrupt AS id=0x%llx ser_size=%llu as_size=%llu\n",
+                                (unsigned long long)asid, (unsigned long long)ser_sz, (unsigned long long)as_meta.size);
+                    }
+                    ++logged_skips;
+                    ++skipped_as_cnt;
+                    continue;
+                }
+                valid_as_work.push_back({asid, as_meta.handle, as_meta.size, as_meta.as_type, ser_sz, 0ull});
             }
         }
-        if (skipped_as > 0ull) {
-            fprintf(stderr, "[MidSnap] skipped %llu unbuilt/aliased AS handle(s) during Section 12 export\n",
-                    (unsigned long long)skipped_as);
+
+        // 12b. Reusable 2x32 MiB BDA staging buffers + double-buffered batched serialization
+        if (!valid_as_work.empty()) {
+            MidStagingBuf as_stgs[2];
+            if (!as_stgs[0].init_with_fallback(&d, kMidSnapStagingBytes, kMidSnapStagingMin, /*want_bda=*/true, err_out)) {
+                return false;
+            }
+            if (as_stgs[0].bda == 0ull) {
+                if (err_out) *err_out = "failed obtaining BDA for AS serialization staging buffer";
+                return false;
+            }
+            int num_as_stgs = 1;
+            {
+                std::string stg2_err;
+                if (as_stgs[1].init_with_fallback(&d, as_stgs[0].cap, kMidSnapStagingMin, /*want_bda=*/true, &stg2_err) &&
+                    as_stgs[1].bda != 0ull) {
+                    num_as_stgs = 2;
+                } else {
+                    as_stgs[1].destroy();
+                }
+            }
+            const uint64_t as_stg_cap = (num_as_stgs == 2)
+                ? std::min<uint64_t>(as_stgs[0].cap, as_stgs[1].cap)
+                : as_stgs[0].cap;
+
+            auto validate_and_write_as = [&](const AsSerWork& w, const uint8_t* ptr) -> bool {
+                SnapAsSerializedHeader sh{};
+                const SnapAsBlobRejectReason rr = smrast::replay::snap_validate_as_serialized_blob(
+                    ptr, w.ser_sz, w.as_size, w.as_type,
+                    d.has_driver_uuid ? d.driver_uuid : nullptr, &sh);
+                if (rr != SnapAsBlobRejectReason::Ok) {
+                    if (logged_skips < 16ull) {
+                        fprintf(stderr, "[MidSnap] skipping invalid serialized AS id=0x%llx reason=%s ser_size=%llu as_size=%llu\n",
+                                (unsigned long long)w.asid, smrast::replay::snap_as_blob_reject_str(rr),
+                                (unsigned long long)w.ser_sz, (unsigned long long)w.as_size);
+                    }
+                    ++logged_skips;
+                    ++skipped_as_cnt;
+                    return true;
+                }
+                if (d.GetDeviceAccelerationStructureCompatibilityKHR) {
+                    VkAccelerationStructureVersionInfoKHR vi{
+                        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR, nullptr, ptr};
+                    VkAccelerationStructureCompatibilityKHR compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+                    d.GetDeviceAccelerationStructureCompatibilityKHR(d.device, &vi, &compat);
+                    if (compat != VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR) {
+                        if (logged_skips < 16ull) {
+                            fprintf(stderr, "[MidSnap] skipping incompatible serialized AS id=0x%llx compat=%d ser_size=%llu\n",
+                                    (unsigned long long)w.asid, (int)compat, (unsigned long long)w.ser_sz);
+                        }
+                        ++logged_skips;
+                        ++skipped_as_cnt;
+                        return true;
+                    }
+                }
+                std::vector<uint8_t> pref;
+                put_u64(pref, w.asid);
+                put_u64(pref, w.ser_sz);
+                if (!writer.write_section(kSnapSecAsBlob, pref.data(), pref.size(),
+                                          ptr, static_cast<size_t>(w.ser_sz), false, err_out)) {
+                    return false;
+                }
+                ++saved_as_cnt;
+                return true;
+            };
+
+            std::vector<AsSerWork> slot_batches[2];
+            bool slot_inflight[2] = {false, false};
+            int cur_slot = 0;
+
+            auto drain_as_slot = [&](int slot) -> bool {
+                if (!slot_inflight[slot]) return true;
+                if (!wait_aux_cb(slot)) {
+                    if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR batch wait failed";
+                    return false;
+                }
+                slot_inflight[slot] = false;
+                as_stgs[slot].invalidate();
+                for (const auto& item : slot_batches[slot]) {
+                    if (!validate_and_write_as(item, as_stgs[slot].ptr + item.stg_off)) return false;
+                }
+                slot_batches[slot].clear();
+                return true;
+            };
+
+            auto submit_as_batch = [&](int slot) -> bool {
+                if (slot_batches[slot].empty()) return true;
+                const uint64_t base_bda = as_stgs[slot].bda;
+                if (!submit_aux_cb(slot, [&](VkCommandBuffer cb) {
+                    for (const auto& item : slot_batches[slot]) {
+                        VkCopyAccelerationStructureToMemoryInfoKHR ci{
+                            VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
+                            item.handle, VkDeviceOrHostAddressKHR{base_bda + item.stg_off},
+                            VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
+                        d.CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
+                    }
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                                       VK_ACCESS_HOST_READ_BIT};
+                    d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+                })) {
+                    if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR batch submit failed";
+                    return false;
+                }
+                slot_inflight[slot] = true;
+                return true;
+            };
+
+            size_t wi = 0u;
+            while (wi < valid_as_work.size()) {
+                if (valid_as_work[wi].ser_sz > as_stg_cap) {
+                    // Preserve strict BLAS->TLAS file ordering: drain any in-flight slot before big AS.
+                    const int other = (num_as_stgs == 2) ? (1 - cur_slot) : 0;
+                    if (!drain_as_slot(other)) return false;
+                    if (!drain_as_slot(cur_slot)) return false;
+
+                    const AsSerWork& w = valid_as_work[wi++];
+                    MidStagingBuf big_as_buf;
+                    if (!big_as_buf.init(&d, w.ser_sz, /*want_bda=*/true, err_out)) return false;
+                    if (big_as_buf.bda == 0ull) {
+                        if (err_out) *err_out = "failed obtaining BDA for oversized AS serialization buffer";
+                        return false;
+                    }
+                    if (!run_aux_cb([&](VkCommandBuffer cb) {
+                        VkCopyAccelerationStructureToMemoryInfoKHR ci{
+                            VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, nullptr,
+                            w.handle, VkDeviceOrHostAddressKHR{big_as_buf.bda},
+                            VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR};
+                        d.CmdCopyAccelerationStructureToMemoryKHR(cb, &ci);
+                        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                                           VK_ACCESS_HOST_READ_BIT};
+                        d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+                    })) {
+                        if (err_out) *err_out = "CmdCopyAccelerationStructureToMemoryKHR failed for as_id=" + std::to_string(w.asid);
+                        return false;
+                    }
+                    big_as_buf.invalidate();
+                    if (!validate_and_write_as(w, big_as_buf.ptr)) return false;
+                    continue;
+                }
+
+                // Pack up to kSnapAsMaxCopyBatch ASes at 256-byte aligned offsets into cur_slot
+                if (!drain_as_slot(cur_slot)) return false;
+                slot_batches[cur_slot].clear();
+                uint64_t cursor = 0ull;
+                while (wi < valid_as_work.size() && slot_batches[cur_slot].size() < kSnapAsMaxCopyBatch) {
+                    const uint64_t aligned = (cursor + 255ull) & ~255ull;
+                    if (aligned + valid_as_work[wi].ser_sz > as_stg_cap) break;
+                    AsSerWork item = valid_as_work[wi++];
+                    item.stg_off = aligned;
+                    cursor = aligned + item.ser_sz;
+                    slot_batches[cur_slot].push_back(item);
+                }
+                if (!submit_as_batch(cur_slot)) return false;
+                if (num_as_stgs == 2) {
+                    const int prev_slot = 1 - cur_slot;
+                    if (!drain_as_slot(prev_slot)) return false;
+                    cur_slot = prev_slot;
+                } else {
+                    if (!drain_as_slot(cur_slot)) return false;
+                }
+            }
+
+            // Drain final in-flight slot in order
+            if (num_as_stgs == 2) {
+                if (!drain_as_slot(1 - cur_slot)) return false;
+            }
+            if (!drain_as_slot(cur_slot)) return false;
+        }
+
+        if (dedup_dropped_as > 0ull || skipped_as_cnt > 0ull) {
+            fprintf(stderr, "[MidSnap] Section 12 AS export: saved=%llu dedup_dropped=%llu invalid_skipped=%llu (total_asses=%zu)\n",
+                    (unsigned long long)saved_as_cnt, (unsigned long long)dedup_dropped_as,
+                    (unsigned long long)skipped_as_cnt, asses_.size());
         }
     }
 #endif
@@ -2608,7 +2991,7 @@ bool MidSessionTracker::export_snapshot(const std::string& snap_path,
             (double)mem_total_bytes / (1024.0 * 1024.0), (double)mem_zero_bytes / (1024.0 * 1024.0), (unsigned long long)mem_chunks_written,
             (double)img_total_bytes / (1024.0 * 1024.0), (double)img_zero_bytes / (1024.0 * 1024.0), (unsigned long long)img_subres_written,
             (unsigned long long)live_ds_slots, (unsigned long long)pruned_ds_slots,
-            live_built_as.size(), (unsigned long long)saved_qpool_slots, sha_hex.c_str());
+            (size_t)saved_as_cnt, (unsigned long long)saved_qpool_slots, sha_hex.c_str());
     return true;
 }
 

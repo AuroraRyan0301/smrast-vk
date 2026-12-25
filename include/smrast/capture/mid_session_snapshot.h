@@ -28,6 +28,7 @@ struct CbSnapOp {
         QueryReset    = 2,
         QueryWrite    = 3,
         ExecSecondary = 4,
+        ImageUse      = 5,
     };
     Kind kind = Kind::ImageBarrier;
     VkImage image = VK_NULL_HANDLE;
@@ -61,6 +62,7 @@ struct RpAttFinalLayout {
     bool has_separate_stencil = false;
     VkImageLayout stencil_final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool load_clear = false;
+    bool store_dont_care = false;
 };
 
 struct DepthPassHit {
@@ -68,6 +70,21 @@ struct DepthPassHit {
     uint32_t draws = 0u;
     float clear_z = 0.0f;
     bool has_clear = false;
+    uint32_t max_area_w = 0u;
+    uint32_t max_area_h = 0u;
+};
+
+struct ActiveDepthAttInfo {
+    VkImage img = VK_NULL_HANDLE;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    VkImageLayout end_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageAspectFlags barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    float clear_z = 0.0f;
+    bool has_clear = false;
+    bool store_dont_care = false;
+    bool can_mid_capture = false;
 };
 
 struct MainDepthSnapInfo {
@@ -94,6 +111,8 @@ struct MidSnapDeviceCtx {
     bool is_sw_icd = false;
     std::string gpu_name;
     std::string device_uuid_hex;
+    uint8_t driver_uuid[VK_UUID_SIZE]{};
+    bool has_driver_uuid = false;
     std::string driver_version_str;
     uint32_t driver_version = 0u;
     std::mutex* headless_q_mtx = nullptr;
@@ -166,6 +185,7 @@ struct MidSnapDeviceCtx {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
     PFN_vkCmdCopyAccelerationStructureToMemoryKHR CmdCopyAccelerationStructureToMemoryKHR = nullptr;
+    PFN_vkGetDeviceAccelerationStructureCompatibilityKHR GetDeviceAccelerationStructureCompatibilityKHR = nullptr;
 #endif
 };
 
@@ -180,10 +200,7 @@ struct MidSnapMappedView {
 // Unbuilt AS handles or aliased D3D12/vkd3d-proton placed-heap AS buffers overwritten by
 // non-AS data can return 0 or multi-exabyte garbage (e.g. 0x99f3376900000022 in Silent Hill 2).
 inline bool mid_snap_as_serialization_size_valid(bool built, uint64_t as_size, uint64_t ser_size) noexcept {
-    if (!built || ser_size == 0ull) return false;
-    const uint64_t scaled = (as_size <= (UINT64_MAX / 4ull)) ? (as_size * 4ull) : UINT64_MAX;
-    const uint64_t max_allowed = (scaled > (512ull << 20)) ? scaled : (512ull << 20);
-    return ser_size <= max_allowed;
+    return smrast::replay::snap_as_serialization_size_valid(built, as_size, ser_size);
 }
 
 class MidSessionTracker {
@@ -225,7 +242,7 @@ public:
     void on_create_img_meta(VkImage img, const VkImageCreateInfo& ci);
     void on_swapchain_img_meta(VkImage img, VkFormat fmt, uint32_t w, uint32_t h,
                                bool can_xfer_src);
-    void on_bind_img_meta(VkImage img, VkDeviceMemory mem, VkDeviceSize offset);
+    void on_bind_img_meta(VkImage img, VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSize mem_req_size = 0ull);
     void on_create_iview_meta(VkImageView view, VkImage img, const VkImageSubresourceRange& range);
     void on_create_rp_meta(VkRenderPass rp, std::vector<RpAttFinalLayout> finals);
     void on_create_fb_meta(VkFramebuffer fb, std::vector<VkImageView> atts);
@@ -233,7 +250,9 @@ public:
                               VkQueryPipelineStatisticFlags pstats);
     void on_host_reset_qpool(VkQueryPool qp, uint32_t first_q, uint32_t q_cnt);
     void on_create_sem_meta(VkSemaphore sem, bool is_timeline);
-    void on_create_as_meta(VkAccelerationStructureKHR as, VkDeviceSize size, VkDeviceAddress bda);
+    void on_create_as_meta(VkAccelerationStructureKHR as, VkDeviceSize size, VkDeviceAddress bda,
+                           VkBuffer buf = VK_NULL_HANDLE, VkDeviceSize buf_offset = 0ull,
+                           uint32_t as_type = smrast::replay::kSnapAsTypeGeneric);
     void on_get_as_bda_meta(VkAccelerationStructureKHR as, VkDeviceAddress bda);
     void on_alloc_ds_pool(VkDescriptorPool pool, VkDescriptorSet ds);
     void on_free_ds_pool(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets);
@@ -243,6 +262,7 @@ public:
     void resolve_render_pass_end_ops(VkRenderPass rp, VkFramebuffer fb,
                                      const VkImageView* imageless_views, uint32_t imageless_cnt,
                                      std::vector<CbSnapOp>& out_ops);
+    void resolve_rendering_use_ops(const VkRenderingInfo* ri, std::vector<CbSnapOp>& out_ops) const;
 
     // Submission-order state mutation (called at vkQueueSubmit / vkQueueSubmit2 / Present / Acquire)
     void on_submit_apply(const uint64_t* wait_bin_sems, uint32_t wait_cnt,
@@ -252,10 +272,17 @@ public:
     void on_present_apply(VkImage pimg, const VkSemaphore* wait_sems, uint32_t wait_cnt);
 
     // Per-frame main scene depth attachment resolution & scoring for hardware Z-Buffer snap.
+    bool resolve_rp_depth_att_ex(VkRenderPass rp, VkFramebuffer fb,
+                                 const VkImageView* imageless_views, uint32_t imageless_cnt,
+                                 uint32_t clear_cnt, const VkClearValue* clears,
+                                 ActiveDepthAttInfo& out) const;
     bool resolve_rp_depth_att(VkRenderPass rp, VkFramebuffer fb,
                               const VkImageView* imageless_views, uint32_t imageless_cnt,
                               uint32_t clear_cnt, const VkClearValue* clears,
                               VkImage& out_img, float& out_clear_z, bool& out_has_clear) const;
+    bool resolve_iview_depth_info(VkImageView iv, VkImageLayout depth_layout,
+                                  bool has_stencil_att, VkImageLayout stencil_layout,
+                                  bool store_dont_care, ActiveDepthAttInfo& out) const;
     VkImage resolve_iview_depth_img(VkImageView iv) const;
     bool pick_main_scene_depth(const std::unordered_map<VkImage, DepthPassHit>& cands,
                                uint32_t sw_w, uint32_t sw_h,
@@ -299,6 +326,9 @@ private:
         bool can_sample = false;
         bool is_swapchain = false;
         uint64_t bound_mem_id = 0ull;
+        VkDeviceSize bind_offset = 0ull;
+        VkDeviceSize mem_req_size = 0ull;
+        uint64_t last_use_seq = 0ull;
     };
     struct ViewMeta {
         VkImage img = VK_NULL_HANDLE;
@@ -319,8 +349,12 @@ private:
     };
     struct AsMeta {
         VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+        uint64_t buf_id = 0ull;
+        VkDeviceSize buf_offset = 0ull;
         VkDeviceSize size = 0ull;
+        uint32_t as_type = smrast::replay::kSnapAsTypeGeneric;
         bool built = false;
+        uint64_t build_seq = 0ull;
     };
     struct SpvKey {
         uint64_t h0 = 0ull, h1 = 0ull;
@@ -360,6 +394,8 @@ private:
     std::unordered_map<uint64_t, QPoolMeta> qpools_;
     std::unordered_map<uint64_t, SemMeta> sems_;
     std::unordered_map<uint64_t, AsMeta> asses_;
+    uint64_t as_build_seq_ = 0ull;
+    uint64_t img_use_seq_ = 0ull;
     std::unordered_set<uint64_t> micromaps_;
 
     // Track which memories have optimal images bound (for mixed-heap buffer readback safety)

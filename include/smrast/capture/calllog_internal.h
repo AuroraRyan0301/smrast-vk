@@ -16,6 +16,7 @@
 #include <chrono>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -654,6 +655,15 @@ struct CallLogState {
     // Mapped HOST_VISIBLE memory regions + persistent shadows across map/unmap
     struct BufBinding { VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize size; VkBufferUsageFlags usage; };
     struct DsBufEntry { VkBuffer buf; VkDeviceSize off; VkDeviceSize range; bool is_dyn; };
+    struct DslDynBinding {
+        uint32_t binding = 0u;
+        uint32_t count = 0u;
+        uint32_t dyn_base = 0u; // cumulative starting index in pDynamicOffsets
+    };
+    struct DslDynLayout {
+        std::vector<DslDynBinding> bindings; // sorted ascending by binding
+        uint32_t total_dyn = 0u;
+    };
     struct CbBufSlice { VkBuffer buf; VkDeviceSize off; VkDeviceSize size; bool bounded; };
     struct CbDrawIdxVb {
         VkBuffer vb; VkDeviceSize vb_off; VkDeviceSize vb_stride;
@@ -714,6 +724,10 @@ struct CallLogState {
     std::unordered_map<VkPipeline, PipeVtxInfo> pipe_vtx_info;
     std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, DsBufEntry>> ds_bufs;
     std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, VkImageView>> ds_imgs;
+    std::unordered_map<VkDescriptorSetLayout, std::shared_ptr<const DslDynLayout>> dsl_dyn_layouts;
+    std::unordered_map<VkDescriptorSet, std::shared_ptr<const DslDynLayout>> ds_dyn_layouts;
+    std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> pool_ds_sets;
+    std::unordered_map<VkDescriptorSet, VkDescriptorPool> ds_to_pool;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
     std::unordered_map<VkDeviceMemory, MappedRegion> mapped;
     std::unordered_map<VkDeviceMemory, ShadowMem> shadows;

@@ -24,6 +24,8 @@ struct VkDeviceCtx {
     uint32_t qf_idx = 0;
     std::string gpu_name;
     std::string device_uuid_hex;
+    uint8_t driver_uuid[VK_UUID_SIZE]{};
+    bool has_driver_uuid = false;
     uint32_t vendor_id = 0u;
     uint32_t device_id = 0u;
     uint32_t driver_version = 0u;
@@ -174,6 +176,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(CmdBuildAccelerationStructuresKHR); SM_DECL_VK(CmdBuildAccelerationStructuresIndirectKHR);
     SM_DECL_VK(CmdCopyAccelerationStructureKHR); SM_DECL_VK(CmdWriteAccelerationStructuresPropertiesKHR);
     SM_DECL_VK(CmdCopyAccelerationStructureToMemoryKHR); SM_DECL_VK(CmdCopyMemoryToAccelerationStructureKHR);
+    SM_DECL_VK(GetDeviceAccelerationStructureCompatibilityKHR);
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     SM_DECL_VK(CreateRayTracingPipelinesKHR); SM_DECL_VK(GetRayTracingShaderGroupHandlesKHR);

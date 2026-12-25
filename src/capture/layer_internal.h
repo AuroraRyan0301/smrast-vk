@@ -147,19 +147,35 @@ struct CbRec {
     };
     std::vector<ActiveRp> active_rps;
     uint32_t total_draws = 0u;
-    VkImage active_depth_img = VK_NULL_HANDLE;
+    smrast::capture::ActiveDepthAttInfo active_depth{};
     uint32_t active_depth_draws = 0u;
-    float active_depth_clear_z = 0.0f;
-    bool active_depth_has_clear = false;
+    uint32_t active_depth_area_w = 0u;
+    uint32_t active_depth_area_h = 0u;
+    bool active_depth_suspending = false;
     std::vector<smrast::capture::DepthPassHit> depth_passes;
+    bool wrote_zsnap_mid = false;
+    bool wrote_zsnap_mid_exact = false;
+    uint32_t zsnap_mid_w = 0u;
+    uint32_t zsnap_mid_h = 0u;
+    VkFormat zsnap_mid_fmt = VK_FORMAT_UNDEFINED;
+    float zsnap_mid_clear_z = 0.0f;
+    bool zsnap_mid_has_clear = false;
 
     void reset_depth_tracking() {
         total_draws = 0u;
-        active_depth_img = VK_NULL_HANDLE;
+        active_depth = {};
         active_depth_draws = 0u;
-        active_depth_clear_z = 0.0f;
-        active_depth_has_clear = false;
+        active_depth_area_w = 0u;
+        active_depth_area_h = 0u;
+        active_depth_suspending = false;
         depth_passes.clear();
+        wrote_zsnap_mid = false;
+        wrote_zsnap_mid_exact = false;
+        zsnap_mid_w = 0u;
+        zsnap_mid_h = 0u;
+        zsnap_mid_fmt = VK_FORMAT_UNDEFINED;
+        zsnap_mid_clear_z = 0.0f;
+        zsnap_mid_has_clear = false;
     }
 };
 
@@ -214,6 +230,8 @@ struct DevData {
     uint32_t rt_handle_size = 32;
     std::string gpu_name;
     std::string device_uuid_hex;
+    uint8_t driver_uuid[VK_UUID_SIZE]{};
+    bool has_driver_uuid = false;
     std::string driver_version_str;
     uint32_t driver_version = 0u;
     bool is_sw_icd = false;
@@ -269,6 +287,33 @@ struct DevData {
     std::mutex depth_cand_mtx;
     std::unordered_map<VkImage, smrast::capture::DepthPassHit> frame_depth_cands;
     std::unordered_map<VkImage, smrast::capture::DepthPassHit> last_frame_depth_cands;
+    bool frame_wrote_zsnap_mid = false;
+    uint32_t frame_zsnap_mid_w = 0u;
+    uint32_t frame_zsnap_mid_h = 0u;
+    VkFormat frame_zsnap_mid_fmt = VK_FORMAT_UNDEFINED;
+    float frame_zsnap_mid_clear_z = 0.0f;
+    bool frame_zsnap_mid_has_clear = false;
+    bool zsnap_pending_valid = false;
+    std::string zsnap_pending_rgb_path;
+    std::string zsnap_pending_depth_path;
+
+    // Mid-frame EndRenderPass/EndRendering Z-Buffer capture (immune to post-pass RDG aliasing & subrect overwrites)
+    static constexpr VkDeviceSize kZsnapMidBufSize = 16ull * 1024ull * 1024ull;
+    static constexpr uint32_t kZsnapRecentTargetCap = 4u;
+    std::atomic<bool> zsnap_mid_active{false};
+    std::atomic<uint64_t> zsnap_active_until_frame{0};
+    std::mutex zsnap_mid_mtx;
+    VkBuffer zsnap_mid_buf = VK_NULL_HANDLE;
+    VkDeviceMemory zsnap_mid_mem = VK_NULL_HANDLE;
+    bool zsnap_mid_alloc_failed = false;
+    VkImage zsnap_recent_targets[kZsnapRecentTargetCap]{};
+    uint32_t zsnap_recent_target_cnt = 0u;
+    uint32_t zsnap_target_w = 0u;
+    uint32_t zsnap_target_h = 0u;
+    VkFormat zsnap_target_fmt = VK_FORMAT_UNDEFINED;
+    uint32_t zsnap_target_prev_draws = 0u;
+    float zsnap_target_clear_z = 0.0f;
+    bool zsnap_target_has_clear = false;
 
     struct LiveDumpSlot {
         VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -590,6 +635,7 @@ struct DevData {
     PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR = nullptr;
     PFN_vkCmdCopyAccelerationStructureToMemoryKHR CmdCopyAccelerationStructureToMemoryKHR = nullptr;
     PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
+    PFN_vkGetDeviceAccelerationStructureCompatibilityKHR GetDeviceAccelerationStructureCompatibilityKHR = nullptr;
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     PFN_vkCreateRayTracingPipelinesKHR CreateRayTracingPipelinesKHR = nullptr;
@@ -696,12 +742,14 @@ struct ExpandedDescWrites {
 uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags req);
 void drain_live_dumps(DevData* dd);
 void stop_and_destroy_live_dumps(DevData* dd, VkDevice d);
+bool ensure_zsnap_mid_buf(DevData* dd);
 bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, uint32_t h,
                                     VkFormat fmt, const std::string& path,
                                     uint32_t wait_cnt, const VkSemaphore* wait_sems,
                                     VkSemaphore* out_done_sem,
                                     const smrast::capture::MainDepthSnapInfo* depth_info = nullptr,
-                                    const std::string& depth_path = {});
+                                    const std::string& depth_path = {},
+                                    bool depth_from_mid_buf = false);
 uint8_t get_queue_slot(DevData* dd, VkQueue q);
 VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue(VkDevice d, uint32_t qf, uint32_t qi, VkQueue* q);
 VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2* info, VkQueue* q);

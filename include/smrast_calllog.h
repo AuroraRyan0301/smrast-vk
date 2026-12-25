@@ -160,6 +160,7 @@ void sm_calllog_shutdown();
 bool sm_calllog_is_recording();
 bool sm_calllog_is_snapshot_mode();
 void sm_calllog_on_free_ds(uint64_t ds_id);
+void sm_calllog_on_reset_or_destroy_ds_pool(VkDescriptorPool pool);
 SmCaptureSessionState sm_calllog_session_state();
 uint64_t sm_calllog_capture_errors();
 uint64_t sm_calllog_next_frame_id();
@@ -189,7 +190,7 @@ void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateI
 void sm_calllog_on_create_framebuffer(VkFramebuffer fb, const VkFramebufferCreateInfo* ci);
 void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCreateInfo* ci);
 void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCreateInfo* ci);
-void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt = 0);
+void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt = 0, VkDescriptorPool pool = VK_NULL_HANDLE);
 void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt = 0, const VkCopyDescriptorSet* copies = nullptr);
 
 // v4.0 QueryPool, Acceleration Structure, RT Pipeline, SBT & Micromap hooks

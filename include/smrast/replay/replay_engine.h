@@ -1475,6 +1475,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkDeviceSize> mem_sizes;
     std::unordered_map<uint64_t, uint32_t> mem_mtis;
     std::unordered_set<uint64_t> mem_is_ded_img;
+    std::unordered_set<uint64_t> mem_zero_filled;
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> live_oca_ranges;
     std::unordered_map<uint64_t, VkBuffer> bufs;
     std::unordered_map<uint64_t, VkDeviceSize> buf_sizes;
@@ -1614,6 +1615,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> asses;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
+    std::unordered_map<uint64_t, uint32_t> as_types;
+    std::unordered_map<uint64_t, uint64_t> as_buf_ids;
+    std::unordered_map<uint64_t, uint64_t> as_buf_offs;
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     std::unordered_map<uint64_t, VkMicromapEXT> micromaps;
@@ -2299,6 +2303,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, SnapBdaVerifyEntry> snap_buf_bda_recs;
     std::unordered_map<uint64_t, SnapBdaVerifyEntry> snap_as_bda_recs;
     std::unordered_set<uint64_t> snap_as_built_ids;
+    std::unordered_map<uint64_t, uint64_t> snap_as_build_seq;
+    uint64_t snap_as_build_seq_cur = 0ull;
     std::string snap_unsupported_reason;
     bool export_init_snapshot(const std::string& path, uint64_t fid, uint32_t init_chunk_count,
                               std::string* err_out = nullptr);

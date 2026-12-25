@@ -153,6 +153,11 @@ static void apply_cb_snap_ops_submit(DevData* dd,
     if (!sm_calllog_is_snapshot_mode()) return;
     std::vector<const std::vector<smrast::capture::CbSnapOp>*> op_ptrs;
     std::vector<smrast::capture::DepthPassHit> sub_depth_hits;
+    bool sub_wrote_zsnap = false;
+    uint32_t sub_zsnap_w = 0u, sub_zsnap_h = 0u;
+    VkFormat sub_zsnap_fmt = VK_FORMAT_UNDEFINED;
+    float sub_zsnap_clear_z = 0.0f;
+    bool sub_zsnap_has_clear = false;
     {
         std::shared_lock<std::shared_mutex> clk(dd->cb_mtx);
         if (cbs && cb_cnt > 0u) {
@@ -168,6 +173,20 @@ static void apply_cb_snap_ops_submit(DevData* dd,
                                               it->second->depth_passes.begin(),
                                               it->second->depth_passes.end());
                     }
+                    if (it->second->wrote_zsnap_mid) {
+                        const bool same_shape = sub_wrote_zsnap &&
+                            sub_zsnap_w == it->second->zsnap_mid_w &&
+                            sub_zsnap_h == it->second->zsnap_mid_h &&
+                            sub_zsnap_fmt == it->second->zsnap_mid_fmt;
+                        sub_wrote_zsnap = true;
+                        sub_zsnap_w = it->second->zsnap_mid_w;
+                        sub_zsnap_h = it->second->zsnap_mid_h;
+                        sub_zsnap_fmt = it->second->zsnap_mid_fmt;
+                        if (it->second->zsnap_mid_has_clear || !same_shape) {
+                            sub_zsnap_clear_z = it->second->zsnap_mid_clear_z;
+                            sub_zsnap_has_clear = it->second->zsnap_mid_has_clear;
+                        }
+                    }
                 }
             }
         }
@@ -176,7 +195,7 @@ static void apply_cb_snap_ops_submit(DevData* dd,
             op_ptrs.empty() ? nullptr : op_ptrs.data(), (uint32_t)op_ptrs.size(),
             sig_bin, sig_cnt);
     }
-    if (!sub_depth_hits.empty()) {
+    if (!sub_depth_hits.empty() || sub_wrote_zsnap) {
         std::lock_guard<std::mutex> dlk(dd->depth_cand_mtx);
         for (const auto& h : sub_depth_hits) {
             if (!h.img || h.draws == 0u) continue;
@@ -185,11 +204,29 @@ static void apply_cb_snap_ops_submit(DevData* dd,
                 dd->frame_depth_cands.emplace(h.img, h);
             } else {
                 auto& dst = it->second;
-                if (h.has_clear && (!dst.has_clear || h.draws >= dst.draws)) {
+                const uint64_t h_area = static_cast<uint64_t>(h.max_area_w) * static_cast<uint64_t>(h.max_area_h);
+                const uint64_t d_area = static_cast<uint64_t>(dst.max_area_w) * static_cast<uint64_t>(dst.max_area_h);
+                if (h.has_clear && (!dst.has_clear || (h_area >= d_area && h.draws >= dst.draws))) {
                     dst.clear_z = h.clear_z;
                     dst.has_clear = true;
                 }
+                if (h.max_area_w > dst.max_area_w) dst.max_area_w = h.max_area_w;
+                if (h.max_area_h > dst.max_area_h) dst.max_area_h = h.max_area_h;
                 dst.draws += h.draws;
+            }
+        }
+        if (sub_wrote_zsnap) {
+            const bool same_shape = dd->frame_wrote_zsnap_mid &&
+                dd->frame_zsnap_mid_w == sub_zsnap_w &&
+                dd->frame_zsnap_mid_h == sub_zsnap_h &&
+                dd->frame_zsnap_mid_fmt == sub_zsnap_fmt;
+            dd->frame_wrote_zsnap_mid = true;
+            dd->frame_zsnap_mid_w = sub_zsnap_w;
+            dd->frame_zsnap_mid_h = sub_zsnap_h;
+            dd->frame_zsnap_mid_fmt = sub_zsnap_fmt;
+            if (sub_zsnap_has_clear || !same_shape) {
+                dd->frame_zsnap_mid_clear_z = sub_zsnap_clear_z;
+                dd->frame_zsnap_mid_has_clear = sub_zsnap_has_clear;
             }
         }
     }

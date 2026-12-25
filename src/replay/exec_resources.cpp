@@ -37,6 +37,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             res_versions.on_free_mem(id);
         mem_shadows.erase(id);
             mem_sizes.erase(id);
+            mem_zero_filled.erase(id);
             mem_alias_sizes.erase(id);
             mem_ded_buf_id.erase(id);
             mem_alias_failed.erase(id);
@@ -193,6 +194,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             mem_alias_failed.erase(id);
             if (live_ded_img) mem_is_ded_img.insert(id);
             else mem_is_ded_img.erase(id);
+            mem_zero_filled.erase(id);
             if (live_ded_buf) mem_ded_buf_id[id] = ded_buf_id;
             else mem_ded_buf_id.erase(id);
             if (hv) {
@@ -200,6 +202,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 if (MapMemory(dev, m, 0, sz, 0, &ptr) == VK_SUCCESS && ptr) {
                     std::memset(ptr, 0, (size_t)sz);
                     mapped_ptrs[id] = reinterpret_cast<uint8_t*>(ptr);
+                    mem_zero_filled.insert(id);
                 }
             } else if (sz >= 4 && sz <= 1024ull * 1024ull * 1024ull && !live_ded_img) {
                 // Zero-initialize DEVICE_LOCAL heaps (matches DX12 WDDM zero-page guarantee for deterministic replay!)
@@ -215,6 +218,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                         // unresolved MQ submits, never lingers in slots[cur_slot].cbs across MQ mode switch, and
                         // costs ~0.01 ms/frame amortized since Kyoto steady-state has <0.05 allocs/frame).
                         VkQueue zq = q_slots[3] ? q_slots[3] : q;
+                        bool filled_ok = false;
                         if (!sync_mode && seen_mq) {
                             auto ztick = submit_mq_upload_cmd([&](VkCommandBuffer zcb) {
                                 CmdFillBuffer(zcb, zb, 0, sz & ~3ull, 0u);
@@ -225,8 +229,9 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                             });
                             if (ztick && !device_lost && WaitSemaphores && upload_sem) {
                                 wait_upload_ticket_bounded(*ztick, "ALLOC_MEM zero-fill");
+                                filled_ok = !device_lost;
                             } else if (ztick && !device_lost) {
-                                QueueWaitIdle(zq);
+                                filled_ok = (QueueWaitIdle(zq) == VK_SUCCESS) && !device_lost;
                             }
                         } else {
                             ResetCommandBuffer(aux_cb, 0);
@@ -241,8 +246,11 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                             EndCommandBuffer(aux_cb);
                             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                             si.commandBufferCount = 1; si.pCommandBuffers = &aux_cb;
-                            QueueSubmit(zq, 1, &si, VK_NULL_HANDLE);
-                            QueueWaitIdle(zq);
+                            filled_ok = (QueueSubmit(zq, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
+                                        (QueueWaitIdle(zq) == VK_SUCCESS) && !device_lost;
+                        }
+                        if (filled_ok && (sz & 3ull) == 0ull) {
+                            mem_zero_filled.insert(id);
                         }
                     }
                     if (zb) DestroyBuffer(dev, zb, nullptr);
@@ -309,6 +317,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         mem_mtis.erase(id);
         mem_img_ranges.erase(id);
         mem_is_ded_img.erase(id);
+        mem_zero_filled.erase(id);
         mem_alias_sizes.erase(id);
         mem_ded_buf_id.erase(id);
         mem_full_buf_id.erase(id);
@@ -620,8 +629,12 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     asses.erase(it);
                 }
                 as_sizes.erase(oid);
+                as_types.erase(oid);
+                as_buf_ids.erase(oid);
+                as_buf_offs.erase(oid);
                 snap_as_bda_recs.erase(oid);
                 snap_as_built_ids.erase(oid);
+                snap_as_build_seq.erase(oid);
                 break;
             }
 #endif

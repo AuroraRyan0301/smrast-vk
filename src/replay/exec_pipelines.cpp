@@ -471,7 +471,11 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (r == VK_SUCCESS && las) {
                     asses[as_id] = las;
                     as_sizes[as_id] = sz;
+                    as_types[as_id] = ty;
+                    as_buf_ids[as_id] = bid;
+                    as_buf_offs[as_id] = off;
                     snap_as_built_ids.erase(as_id);
+                    snap_as_build_seq.erase(as_id);
                     VkDeviceAddress live_da_rec = 0ull;
                     if (GetAccelerationStructureDeviceAddressKHR) {
                         VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, las};

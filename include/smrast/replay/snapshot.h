@@ -10,10 +10,13 @@
 #include "smrast/replay/zstd_pool.h"
 
 #include <vulkan/vulkan.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -231,8 +234,11 @@ public:
                                    uint64_t* out_live_slots = nullptr,
                                    uint64_t* out_pruned_dead_slots = nullptr) const;
 
-    const std::unordered_map<uint64_t, std::vector<SnapSparseMemBind>>& sparse_buf_binds() const noexcept { return sparse_buf_binds_; }
-    const std::unordered_map<uint64_t, std::vector<SnapSparseMemBind>>& sparse_img_opaque_binds() const noexcept { return sparse_img_opaque_binds_; }
+    // Canonical strictly-disjoint sparse memory interval map keyed by (domain_flags, res_offset).
+    using SparseMemIntervalMap = std::map<std::pair<uint32_t, uint64_t>, SnapSparseMemBind>;
+
+    const std::unordered_map<uint64_t, SparseMemIntervalMap>& sparse_buf_binds() const noexcept { return sparse_buf_binds_; }
+    const std::unordered_map<uint64_t, SparseMemIntervalMap>& sparse_img_opaque_binds() const noexcept { return sparse_img_opaque_binds_; }
     const std::unordered_map<uint64_t, std::vector<SnapSparseImgBind>>& sparse_img_tile_binds() const noexcept { return sparse_img_tile_binds_; }
 
     size_t retained_node_count() const noexcept { return nodes_.size(); }
@@ -265,13 +271,14 @@ private:
     void release_ref(uint64_t nid);
     void release_sparse_for_buf(uint64_t buf_id);
     void release_sparse_for_img(uint64_t img_id);
+    void apply_sparse_mem_interval(SparseMemIntervalMap& imap, SnapSparseMemBind b);
 
     uint64_t next_seq_ = 1ull;
     std::unordered_map<uint64_t, Node> nodes_;
     std::array<std::unordered_map<uint64_t, uint64_t>, static_cast<size_t>(SnapObjKind::Count)> live_;
 
-    std::unordered_map<uint64_t, std::vector<SnapSparseMemBind>> sparse_buf_binds_;
-    std::unordered_map<uint64_t, std::vector<SnapSparseMemBind>> sparse_img_opaque_binds_;
+    std::unordered_map<uint64_t, SparseMemIntervalMap> sparse_buf_binds_;
+    std::unordered_map<uint64_t, SparseMemIntervalMap> sparse_img_opaque_binds_;
     std::unordered_map<uint64_t, std::vector<SnapSparseImgBind>> sparse_img_tile_binds_;
     struct DsBindingSlots {
         static constexpr uint32_t kDenseLimit = 4u << 20;
@@ -470,5 +477,319 @@ bool verify_replay_snapshot_file(const std::string& path, SnapshotHeader& out_hd
 
 // Detect whether `path` starts with SMSN01 snapshot magic (vs legacy SMCK01 checkpoint magic).
 bool is_replay_snapshot_file(const std::string& path);
+
+// =============================================================================
+// Ray-Tracing Acceleration Structure Snapshot Helpers (Shared Capture + Replay)
+// =============================================================================
+inline constexpr uint64_t kSnapAsHeaderBytes        = 56ull; // Vulkan §36.7: 16B driverUUID + 16B compatUUID + 3*8B sizes/count
+inline constexpr uint32_t kSnapAsTypeTopLevel       = 0u;    // VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+inline constexpr uint32_t kSnapAsTypeBottomLevel    = 1u;    // VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+inline constexpr uint32_t kSnapAsTypeGeneric        = 2u;    // VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR
+inline constexpr uint32_t kSnapAsMaxQueryBatch      = 4096u;
+inline constexpr uint32_t kSnapAsMaxCopyBatch       = 512u;
+
+struct SnapAsIntervalCandidate {
+    uint64_t as_id = 0ull;
+    uint64_t mem_id = 0ull;
+    uint64_t mem_off = 0ull;
+    uint64_t size = 0ull;
+    uint32_t as_type = kSnapAsTypeGeneric;
+    uint64_t build_seq = 0ull;
+};
+
+inline uint32_t snap_as_type_order(uint32_t as_type) noexcept {
+    if (as_type == kSnapAsTypeBottomLevel) return 0u;
+    if (as_type == kSnapAsTypeTopLevel) return 2u;
+    return 1u; // GENERIC or unknown
+}
+
+// O(N log N) per-mem_id interval overlap deduplication (keeps the newest build_seq for any
+// overlapping [mem_off, mem_off + size) range in placed/suballocated RT heaps) followed by
+// deterministic BLAS -> GENERIC -> TLAS (then build_seq ASC, as_id ASC) ordering.
+inline std::vector<uint64_t> snap_dedup_and_order_as_intervals(
+    std::vector<SnapAsIntervalCandidate> cands,
+    uint64_t* out_dropped = nullptr) {
+    uint64_t dropped = 0ull;
+    if (cands.empty()) {
+        if (out_dropped) *out_dropped = 0ull;
+        return {};
+    }
+
+    // Group by mem_id; within each mem_id process newest build_seq first.
+    std::sort(cands.begin(), cands.end(), [](const SnapAsIntervalCandidate& a, const SnapAsIntervalCandidate& b) {
+        if (a.mem_id != b.mem_id) return a.mem_id < b.mem_id;
+        if (a.build_seq != b.build_seq) return a.build_seq > b.build_seq;
+        return a.as_id > b.as_id;
+    });
+
+    std::vector<SnapAsIntervalCandidate> kept;
+    kept.reserve(cands.size());
+
+    size_t i = 0u;
+    while (i < cands.size()) {
+        const uint64_t cur_mem = cands[i].mem_id;
+        size_t j = i;
+        while (j < cands.size() && cands[j].mem_id == cur_mem) ++j;
+
+        if (cur_mem == 0ull) {
+            // Unbound / sparse backing: cannot deduplicate by mem_id.
+            for (size_t k = i; k < j; ++k) {
+                if (cands[k].size == 0ull) { ++dropped; continue; }
+                kept.push_back(cands[k]);
+            }
+        } else {
+            // Disjoint accepted intervals [start, end) keyed by start; O(log K) overlap query.
+            std::map<uint64_t, uint64_t> active;
+            for (size_t k = i; k < j; ++k) {
+                const auto& c = cands[k];
+                if (c.size == 0ull) { ++dropped; continue; }
+                const uint64_t s = c.mem_off;
+                const uint64_t e = (s <= (UINT64_MAX - c.size)) ? (s + c.size) : UINT64_MAX;
+                auto it = active.lower_bound(s);
+                bool overlaps = false;
+                if (it != active.end() && it->first < e) overlaps = true;
+                if (!overlaps && it != active.begin()) {
+                    auto prev = std::prev(it);
+                    if (prev->second > s) overlaps = true;
+                }
+                if (overlaps) {
+                    ++dropped;
+                    continue;
+                }
+                active.emplace(s, e);
+                kept.push_back(c);
+            }
+        }
+        i = j;
+    }
+
+    std::sort(kept.begin(), kept.end(), [](const SnapAsIntervalCandidate& a, const SnapAsIntervalCandidate& b) {
+        const uint32_t oa = snap_as_type_order(a.as_type);
+        const uint32_t ob = snap_as_type_order(b.as_type);
+        if (oa != ob) return oa < ob;
+        if (a.build_seq != b.build_seq) return a.build_seq < b.build_seq;
+        return a.as_id < b.as_id;
+    });
+
+    std::vector<uint64_t> out;
+    out.reserve(kept.size());
+    for (const auto& c : kept) out.push_back(c.as_id);
+    if (out_dropped) *out_dropped = dropped;
+    return out;
+}
+
+struct SnapImgIntervalCandidate {
+    uint64_t img_id = 0ull;
+    uint64_t mem_id = 0ull;
+    uint64_t bind_offset = 0ull;
+    uint64_t mem_req_size = 0ull;
+    uint64_t last_use_seq = 0ull;
+    bool is_swapchain = false;
+    bool is_sparse = false;
+};
+
+// O(N log N) per-mem_id interval-overlap deduplication for placed/aliased VkImages
+// (e.g. D3D12/vkd3d-proton transient heaps). Keeps ONLY the most-recently-used image per
+// overlapping [bind_offset, bind_offset + mem_req_size) range; swapchain, sparse, and
+// unbound (mem_id == 0) images are always preserved. Output is sorted by img_id ASC.
+inline std::vector<uint64_t> snap_dedup_placed_images(
+    std::vector<SnapImgIntervalCandidate> cands,
+    uint64_t* out_dropped = nullptr) {
+    uint64_t dropped = 0ull;
+    if (cands.empty()) {
+        if (out_dropped) *out_dropped = 0ull;
+        return {};
+    }
+
+    std::vector<uint64_t> kept;
+    kept.reserve(cands.size());
+    std::vector<SnapImgIntervalCandidate> placed;
+    placed.reserve(cands.size());
+
+    for (const auto& c : cands) {
+        if (c.is_swapchain || c.is_sparse || c.mem_id == 0ull) {
+            kept.push_back(c.img_id);
+        } else {
+            placed.push_back(c);
+        }
+    }
+
+    // Group by mem_id; within each mem_id process newest last_use_seq first.
+    std::sort(placed.begin(), placed.end(), [](const SnapImgIntervalCandidate& a, const SnapImgIntervalCandidate& b) {
+        if (a.mem_id != b.mem_id) return a.mem_id < b.mem_id;
+        if (a.last_use_seq != b.last_use_seq) return a.last_use_seq > b.last_use_seq;
+        return a.img_id > b.img_id;
+    });
+
+    size_t i = 0u;
+    while (i < placed.size()) {
+        const uint64_t cur_mem = placed[i].mem_id;
+        size_t j = i;
+        while (j < placed.size() && placed[j].mem_id == cur_mem) ++j;
+
+        // Disjoint accepted intervals [start, end) keyed by start; O(log K) overlap query.
+        std::map<uint64_t, uint64_t> active;
+        for (size_t k = i; k < j; ++k) {
+            const auto& c = placed[k];
+            const uint64_t sz = (c.mem_req_size > 0ull) ? c.mem_req_size : 1ull;
+            const uint64_t s = c.bind_offset;
+            const uint64_t e = (s <= (UINT64_MAX - sz)) ? (s + sz) : UINT64_MAX;
+            auto it = active.lower_bound(s);
+            bool overlaps = false;
+            if (it != active.end() && it->first < e) overlaps = true;
+            if (!overlaps && it != active.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second > s) overlaps = true;
+            }
+            if (overlaps) {
+                ++dropped;
+                continue;
+            }
+            active.emplace(s, e);
+            kept.push_back(c.img_id);
+        }
+        i = j;
+    }
+
+    std::sort(kept.begin(), kept.end());
+    if (out_dropped) *out_dropped = dropped;
+    return kept;
+}
+
+// Validate vkCmdWriteAccelerationStructuresPropertiesKHR(SERIALIZATION_SIZE_KHR) output.
+// Rejects unbuilt handles, sizes smaller than the 56-byte Vulkan AS header, and garbage/aliased
+// sizes above max(4 * as_size + 1 MiB, 16 MiB) (no 512 MiB floor for tiny aliased handles!).
+inline bool snap_as_serialization_size_valid(bool built, uint64_t as_size, uint64_t ser_size) noexcept {
+    if (!built || as_size == 0ull || ser_size < kSnapAsHeaderBytes) return false;
+    const uint64_t scaled = (as_size <= ((UINT64_MAX - (1ull << 20)) / 4ull))
+        ? (as_size * 4ull + (1ull << 20))
+        : UINT64_MAX;
+    const uint64_t max_allowed = (scaled > (16ull << 20)) ? scaled : (16ull << 20);
+    return ser_size <= max_allowed;
+}
+
+struct SnapAsSerializedHeader {
+    uint8_t driver_uuid[16]{};
+    uint8_t compat_uuid[16]{};
+    uint64_t serialized_size = 0ull;
+    uint64_t deserialized_size = 0ull;
+    uint64_t blas_count = 0ull;
+};
+
+enum class SnapAsBlobRejectReason : uint8_t {
+    Ok = 0,
+    TooSmall = 1,
+    AllZero = 2,
+    ZeroUuid = 3,
+    DriverUuidMismatch = 4,
+    SerializedSizeMismatch = 5,
+    DeserializedSizeInvalid = 6,
+    BlasCountOverflow = 7,
+    BlasHasSubPointers = 8,
+    UnalignedBlasPointer = 9,
+};
+
+inline const char* snap_as_blob_reject_str(SnapAsBlobRejectReason r) noexcept {
+    switch (r) {
+        case SnapAsBlobRejectReason::Ok:                      return "ok";
+        case SnapAsBlobRejectReason::TooSmall:                return "too_small(<56B)";
+        case SnapAsBlobRejectReason::AllZero:                 return "all_zero_header";
+        case SnapAsBlobRejectReason::ZeroUuid:                return "zero_driver_or_compat_uuid";
+        case SnapAsBlobRejectReason::DriverUuidMismatch:      return "driver_uuid_mismatch";
+        case SnapAsBlobRejectReason::SerializedSizeMismatch:  return "serialized_size_mismatch";
+        case SnapAsBlobRejectReason::DeserializedSizeInvalid: return "deserialized_size_invalid_or_overflows_as";
+        case SnapAsBlobRejectReason::BlasCountOverflow:       return "blas_count_overflows_blob";
+        case SnapAsBlobRejectReason::BlasHasSubPointers:      return "blas_has_nonzero_sub_pointers";
+        case SnapAsBlobRejectReason::UnalignedBlasPointer:    return "unaligned_blas_pointer";
+    }
+    return "unknown";
+}
+
+inline bool snap_parse_as_serialized_header(const uint8_t* data, uint64_t len, SnapAsSerializedHeader& out) noexcept {
+    if (!data || len < kSnapAsHeaderBytes) return false;
+    std::memcpy(out.driver_uuid, data + 0u, 16u);
+    std::memcpy(out.compat_uuid, data + 16u, 16u);
+    std::memcpy(&out.serialized_size, data + 32u, 8u);
+    std::memcpy(&out.deserialized_size, data + 40u, 8u);
+    std::memcpy(&out.blas_count, data + 48u, 8u);
+    return true;
+}
+
+inline SnapAsBlobRejectReason snap_validate_as_serialized_blob(
+    const uint8_t* data,
+    uint64_t ser_sz,
+    uint64_t dst_as_size,
+    uint32_t as_type = kSnapAsTypeGeneric,
+    const uint8_t* expected_driver_uuid = nullptr,
+    SnapAsSerializedHeader* out_hdr = nullptr) noexcept {
+    if (!data || ser_sz < kSnapAsHeaderBytes) return SnapAsBlobRejectReason::TooSmall;
+
+    bool any_hdr_nz = false;
+    for (size_t i = 0u; i < kSnapAsHeaderBytes; ++i) {
+        if (data[i] != 0u) { any_hdr_nz = true; break; }
+    }
+    if (!any_hdr_nz) return SnapAsBlobRejectReason::AllZero;
+
+    SnapAsSerializedHeader h{};
+    snap_parse_as_serialized_header(data, ser_sz, h);
+
+    bool drv_nz = false, cmp_nz = false;
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (h.driver_uuid[i] != 0u) drv_nz = true;
+        if (h.compat_uuid[i] != 0u) cmp_nz = true;
+    }
+    if (!drv_nz || !cmp_nz) return SnapAsBlobRejectReason::ZeroUuid;
+
+    if (expected_driver_uuid != nullptr) {
+        bool exp_nz = false;
+        for (size_t i = 0u; i < 16u; ++i) if (expected_driver_uuid[i] != 0u) { exp_nz = true; break; }
+        if (exp_nz && std::memcmp(h.driver_uuid, expected_driver_uuid, 16u) != 0) {
+            return SnapAsBlobRejectReason::DriverUuidMismatch;
+        }
+    }
+
+    if (h.serialized_size < kSnapAsHeaderBytes || h.serialized_size > ser_sz) {
+        return SnapAsBlobRejectReason::SerializedSizeMismatch;
+    }
+    if (h.deserialized_size == 0ull || (dst_as_size > 0ull && h.deserialized_size > dst_as_size)) {
+        return SnapAsBlobRejectReason::DeserializedSizeInvalid;
+    }
+    const uint64_t max_blas = (h.serialized_size - kSnapAsHeaderBytes) / 8ull;
+    if (h.blas_count > max_blas) {
+        return SnapAsBlobRejectReason::BlasCountOverflow;
+    }
+    if (as_type == kSnapAsTypeBottomLevel && h.blas_count != 0ull) {
+        return SnapAsBlobRejectReason::BlasHasSubPointers;
+    }
+    for (uint64_t bi = 0ull; bi < h.blas_count; ++bi) {
+        uint64_t ptr = 0ull;
+        std::memcpy(&ptr, data + kSnapAsHeaderBytes + bi * 8ull, 8u);
+        if (ptr != 0ull && (ptr & 255ull) != 0ull) {
+            return SnapAsBlobRejectReason::UnalignedBlasPointer;
+        }
+    }
+    if (out_hdr) *out_hdr = h;
+    return SnapAsBlobRejectReason::Ok;
+}
+
+template <typename TranslateFn>
+inline uint64_t snap_relocate_tlas_serialized_bdas(uint8_t* data, uint64_t ser_sz, TranslateFn&& translate_fn) noexcept {
+    SnapAsSerializedHeader h{};
+    if (!snap_parse_as_serialized_header(data, ser_sz, h) || h.blas_count == 0ull) return 0ull;
+    const uint64_t max_blas = (ser_sz - kSnapAsHeaderBytes) / 8ull;
+    if (h.blas_count > max_blas) return 0ull;
+    uint64_t patched = 0ull;
+    for (uint64_t bi = 0ull; bi < h.blas_count; ++bi) {
+        uint64_t old_bda = 0ull;
+        std::memcpy(&old_bda, data + kSnapAsHeaderBytes + bi * 8ull, 8u);
+        if (old_bda == 0ull) continue;
+        const uint64_t new_bda = translate_fn(old_bda);
+        if (new_bda != old_bda) {
+            std::memcpy(data + kSnapAsHeaderBytes + bi * 8ull, &new_bda, 8u);
+            ++patched;
+        }
+    }
+    return patched;
+}
 
 } // namespace smrast::replay
